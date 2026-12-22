@@ -11,6 +11,7 @@
 pub const MIN_OPEN_FILE_LIMIT: u64 = 16_384;
 
 /// Compute the new soft limit from the current soft and hard limits.
+#[cfg(any(unix, test))]
 fn open_file_limit_target(soft: u64, hard: u64) -> u64 {
     if soft >= MIN_OPEN_FILE_LIMIT {
         return soft;
@@ -19,11 +20,13 @@ fn open_file_limit_target(soft: u64, hard: u64) -> u64 {
 }
 
 /// Convert a platform limit value to `u64` without useless-conversion lints.
+#[cfg(unix)]
 fn to_u64<T: TryInto<u64>>(value: T) -> Option<u64> {
     value.try_into().ok()
 }
 
 /// Convert a `u64` target back to the platform limit type.
+#[cfg(unix)]
 fn from_u64<T: TryFrom<u64>>(value: u64) -> Option<T> {
     T::try_from(value).ok()
 }

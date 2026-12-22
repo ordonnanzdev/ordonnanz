@@ -7,6 +7,7 @@
 mod control;
 #[cfg(not(target_os = "android"))]
 mod inbound_tls;
+#[cfg(not(target_os = "android"))]
 mod observatory;
 
 use std::process::ExitCode;
