@@ -1,0 +1,23 @@
+# source: builtin-adult
+# licence: AGPL-3.0-or-later
+! Curated opt-in seed for the adult blocklist profile.
+||pornhub.com^
+||xvideos.com^
+||xnxx.com^
+||redtube.com^
+||youporn.com^
+||tube8.com^
+||spankbang.com^
+||chaturbate.com^
+||stripchat.com^
+||livejasmin.com^
+||bongacams.com^
+||onlyfans.com^
+||fansly.com^
+||xhamster.com^
+||eporner.com^
+||beeg.com^
+||brazzers.com^
+||bangbros.com^
+||realitykings.com^
+||naughtyamerica.com^

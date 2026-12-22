@@ -1,0 +1,28 @@
+{
+  "profiles": [
+    {
+      "id": "p-01J8",
+      "group": "provider-a",
+      "type": "trojan",
+      "engine": "ordonnanz",
+      "outbound": { "server": "a.example.net", "port": 443, "password": "a-secret" },
+      "routing_profile": "rp-default",
+      "dns_profile": "dp-strict",
+      "chain": [],
+      "revision": 1,
+      "updated_at": "2026-12-14T09:12:00+03:30",
+      "origin": { "kind": "manual" }
+    },
+    {
+      "id": "p-02",
+      "group": "provider-a",
+      "type": "trojan",
+      "engine": "ordonnanz",
+      "outbound": { "server": "b.example.net", "port": 443, "password": "b-secret" },
+      "chain": [],
+      "revision": 1,
+      "updated_at": "2026-12-14T09:12:00+03:30",
+      "origin": { "kind": "manual" }
+    }
+  ]
+}

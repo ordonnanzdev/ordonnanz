@@ -1,0 +1,29 @@
+#!/sbin/openrc-run
+# ordonnanz privileged network helper (OpenRC / Alpine). Runs as the dedicated
+# ordonnanz-helper user; file capabilities CAP_NET_ADMIN and CAP_NET_RAW must be applied to
+# /usr/libexec/ordonnanz-helper at package install (setcap). Without those capabilities the
+# service fails closed with an explicit permission error; there is no implicit root
+# fallback. The helper socket is /run/ordonnanz/helper.sock (reachable for the polkit
+# authorization step); the directory is owned by ordonnanz-helper and mode 0755.
+
+description="ordonnanz privileged network helper"
+supervisor="supervise-daemon"
+command="/usr/libexec/ordonnanz-helper"
+command_args="/run/ordonnanz/helper.sock"
+pidfile="/run/ordonnanz-helper.pid"
+command_user="ordonnanz-helper:ordonnanz-helper"
+respawn_delay=2
+respawn_max=0
+output_log="/var/log/ordonnanz/helper.log"
+error_log="/var/log/ordonnanz/helper.log"
+
+depend() {
+    need net
+    after firewall
+}
+
+start_pre() {
+    checkpath --directory --owner ordonnanz-helper:ordonnanz-helper --mode 0755 /run/ordonnanz
+    checkpath --directory --owner ordonnanz-helper:ordonnanz-helper --mode 0700 /var/lib/ordonnanz-helper
+    checkpath --directory --owner root:ordonnanz --mode 0750 /var/log/ordonnanz
+}

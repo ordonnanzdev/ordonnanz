@@ -1,0 +1,430 @@
+{
+  "api_prefix": "/v1",
+  "socket_mode": "0600",
+  "transport": "HTTP/1.1 over Unix domain socket, JSON bodies, Connection: close",
+  "peer_auth": "SO_PEERCRED uid equals daemon euid",
+  "endpoints": [
+    {
+      "method": "GET",
+      "path": "/v1/status",
+      "request": "none",
+      "response": "StatusResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/up",
+      "request": "UpRequest",
+      "response": "StatusResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/down",
+      "request": "DownRequest",
+      "response": "StatusResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/apply",
+      "request": "ApplyRequest",
+      "response": "ApplyResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/profiles",
+      "request": "none",
+      "response": "ProfileView[]"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/profiles/groups",
+      "request": "none",
+      "response": "ProfileGroupsResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/profiles/groups",
+      "request": "ProfileGroupRequest",
+      "response": "ProfileGroupsResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/profiles/{name}/group",
+      "request": "ProfileGroupRequest",
+      "response": "ProfileView"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/profiles/import",
+      "request": "ImportRequest",
+      "response": "ImportResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/profiles/preview-link",
+      "request": "CheckRequest",
+      "response": "ProfileLinkPreview"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/profiles/{name}",
+      "request": "none",
+      "response": "deleted"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/profiles/check",
+      "request": "CheckRequest",
+      "response": "CheckResponse"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/profiles/{name}",
+      "request": "UpdateProfileRequest",
+      "response": "ImportResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/profiles/format",
+      "request": "FormatProfileRequest",
+      "response": "FormatProfileResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/profiles/{name}/export",
+      "request": "none (query: format)",
+      "response": "ExportResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/subscriptions",
+      "request": "none",
+      "response": "SubscriptionListResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/subscriptions",
+      "request": "CreateSubscriptionRequest",
+      "response": "SubscriptionView"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/subscriptions/{name}",
+      "request": "UpdateSubscriptionRequest",
+      "response": "SubscriptionView"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/subscriptions/{name}",
+      "request": "none",
+      "response": "SubscriptionListResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/subscriptions/{name}/update",
+      "request": "none",
+      "response": "SubscriptionUpdateResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/subscriptions/{name}/cancel",
+      "request": "none",
+      "response": "SubscriptionCancelResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/settings",
+      "request": "none",
+      "response": "SettingsResponse"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/settings",
+      "request": "SettingsDocument",
+      "response": "SettingsResponse"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/settings/security/tip",
+      "request": "SecurityTipUpdate",
+      "response": "SettingsResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/settings/reset",
+      "request": "none",
+      "response": "SettingsResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/settings/backup",
+      "request": "none",
+      "response": "SettingsBackup"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/settings/backup",
+      "request": "SettingsBackupRequest",
+      "response": "SettingsBackupDocument"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/settings/restore",
+      "request": "SettingsRestoreRequest",
+      "response": "SettingsResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/system/monitoring",
+      "request": "none",
+      "response": "SystemMonitoringResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/routing/config",
+      "request": "none",
+      "response": "RoutingConfigResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/settings/capabilities",
+      "request": "none",
+      "response": "SettingsCapabilitiesResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/traffic",
+      "request": "none",
+      "response": "TrafficSnapshot"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/traffic/usage",
+      "request": "none",
+      "response": "TrafficUsageResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/connections",
+      "request": "none",
+      "response": "ConnectionsResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/stream/status",
+      "request": "none (query: interval_ms, limit)",
+      "response": "StatusResponse NDJSON stream"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/stream/logs",
+      "request": "none (query: since, follow, interval_ms, limit)",
+      "response": "LogEntry NDJSON stream"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/stream/events",
+      "request": "none (query: since, follow, interval_ms, limit)",
+      "response": "EventEntry NDJSON stream"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/stream/traffic",
+      "request": "none (query: interval_ms, limit)",
+      "response": "TrafficSample NDJSON stream"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/stream/connections",
+      "request": "none (query: interval_ms, limit)",
+      "response": "ConnectionsResponse NDJSON stream"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/proxy",
+      "request": "none",
+      "response": "ProxyStatusResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/tests",
+      "request": "none",
+      "response": "TestListResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/tests",
+      "request": "TestRequest",
+      "response": "TestJobView"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/tests/{id}",
+      "request": "none",
+      "response": "TestJobView"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/tests/{id}/cancel",
+      "request": "none",
+      "response": "TestJobView"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/outbounds/test",
+      "request": "OutboundTestRequest",
+      "response": "OutboundTestResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/routes/resolve",
+      "request": "none (query: target, network, port)",
+      "response": "RouteResolveResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/routes/trace",
+      "request": "none (query: target, network, port)",
+      "response": "RouteTraceResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/routes/balancers",
+      "request": "none",
+      "response": "BalancerStatusResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/network/map",
+      "request": "none",
+      "response": "NetworkMapResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/import/sources",
+      "request": "none",
+      "response": "ImportSourcesResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/import/clients",
+      "request": "ImportFromClientRequest",
+      "response": "ImportFromClientResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/routing/bypass/catalog",
+      "request": "none",
+      "response": "BypassCatalogResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/routing/bypass",
+      "request": "BypassResolveRequest",
+      "response": "BypassResolveResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/routing/bypass/jobs",
+      "request": "BypassResolveRequest",
+      "response": "BypassJobView"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/routing/bypass/jobs/{id}",
+      "request": "none",
+      "response": "BypassJobView"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/dns",
+      "request": "none",
+      "response": "DnsStatusResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/dns/query",
+      "request": "DnsQueryRequest",
+      "response": "DnsQueryResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/dns/flush",
+      "request": "none",
+      "response": "DnsFlushResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/dns/probe",
+      "request": "DnsProbeRequest",
+      "response": "DnsProbeResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/dns/preferences",
+      "request": "DnsPreferencesRequest",
+      "response": "DnsStatusResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/probe",
+      "request": "ProbeRequest",
+      "response": "ProbeResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/logs",
+      "request": "none (query: follow, since)",
+      "response": "LogEntry NDJSON"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/routing/logs",
+      "request": "none (query: since)",
+      "response": "RoutingLogEntry NDJSON"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/logs/clear",
+      "request": "none",
+      "response": "LogClearResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/routing/logs/clear",
+      "request": "none",
+      "response": "LogClearResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/events",
+      "request": "none",
+      "response": "EventEntry NDJSON"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/events/clear",
+      "request": "none",
+      "response": "LogClearResponse"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/spans",
+      "request": "none",
+      "response": "FlowSpan[]"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/stream/spans",
+      "request": "none (query: interval_ms, limit)",
+      "response": "FlowSpan[] NDJSON stream"
+    }
+  ],
+  "error_envelope": {
+    "error": {
+      "code": "EPRIV",
+      "message": "peer uid 1001 is not the daemon owner (1000)",
+      "hint": "run the client as the same user that started ordonnanzd",
+      "exit": 77
+    }
+  }
+}

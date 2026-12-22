@@ -1,0 +1,85 @@
+{
+  "schema": 1,
+  "bundle": {
+    "version": 1,
+    "generated_at": "2026-12-14"
+  },
+  "countries": [
+    { "iso": "CZ", "name": "Czechia" }
+  ],
+  "resolvers": [
+    {
+      "id": "cz-nic-odvr",
+      "role": "national",
+      "country": "CZ",
+      "operator": "CZ.NIC",
+      "source_url": "https://www.nic.cz/odvr/",
+      "observed_at": "2026-12-14",
+      "confidence": "high",
+      "coverage": "L1",
+      "endpoints": [
+        { "ip": "193.17.47.1", "proto": "udp53", "port": 53 },
+        { "ip": "185.43.135.1", "proto": "udp53", "port": 53 },
+        { "ip": "2001:148f:ffff::1", "proto": "udp53", "port": 53 },
+        { "ip": "2001:148f:fffe::1", "proto": "udp53", "port": 53 },
+        { "ip": "odvr.nic.cz", "proto": "dot", "port": 853, "sni": "odvr.nic.cz" },
+        { "ip": "odvr.nic.cz", "proto": "doh", "port": 443, "http_path": "/dns-query" }
+      ],
+      "notes": "DNSSEC-validating; registry-operated, not an ISP resolver"
+    },
+    {
+      "id": "global-cloudflare",
+      "role": "global",
+      "country": null,
+      "operator": "Cloudflare",
+      "source_url": "https://developers.cloudflare.com/1.1.1.1/ip-addresses/",
+      "observed_at": "2026-12-14",
+      "confidence": "high",
+      "coverage": "L0",
+      "endpoints": [
+        { "ip": "1.1.1.1", "proto": "udp53", "port": 53 },
+        { "ip": "1.0.0.1", "proto": "udp53", "port": 53 },
+        { "ip": "cloudflare-dns.com", "proto": "doh", "port": 443, "http_path": "/dns-query" }
+      ],
+      "notes": "Anycast; not country-specific"
+    },
+    {
+      "id": "global-google",
+      "role": "global",
+      "country": null,
+      "operator": "Google",
+      "source_url": "https://developers.google.com/speed/public-dns/docs/using",
+      "observed_at": "2026-12-14",
+      "confidence": "high",
+      "coverage": "L0",
+      "endpoints": [
+        { "ip": "8.8.8.8", "proto": "udp53", "port": 53 },
+        { "ip": "8.8.4.4", "proto": "udp53", "port": 53 },
+        { "ip": "2001:4860:4860::8888", "proto": "udp53", "port": 53 },
+        { "ip": "2001:4860:4860::8844", "proto": "udp53", "port": 53 },
+        { "ip": "dns.google", "proto": "dot", "port": 853, "sni": "dns.google" },
+        { "ip": "dns.google", "proto": "doh", "port": 443, "http_path": "/dns-query" }
+      ],
+      "notes": "Anycast; not country-specific"
+    },
+    {
+      "id": "global-quad9",
+      "role": "global",
+      "country": null,
+      "operator": "Quad9",
+      "source_url": "https://www.quad9.net/service/service-addresses-and-features/",
+      "observed_at": "2026-12-14",
+      "confidence": "high",
+      "coverage": "L0",
+      "endpoints": [
+        { "ip": "9.9.9.9", "proto": "udp53", "port": 53 },
+        { "ip": "149.112.112.112", "proto": "udp53", "port": 53 },
+        { "ip": "2620:fe::fe", "proto": "udp53", "port": 53 },
+        { "ip": "2620:fe::9", "proto": "udp53", "port": 53 },
+        { "ip": "dns.quad9.net", "proto": "dot", "port": 853, "sni": "dns.quad9.net" },
+        { "ip": "dns.quad9.net", "proto": "doh", "port": 443, "http_path": "/dns-query" }
+      ],
+      "notes": "Anycast; not country-specific"
+    }
+  ]
+}

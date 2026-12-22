@@ -1,0 +1,49 @@
+[package]
+name = "ordonnanz-control"
+description = "The HTTP control API and its generated OpenAPI document."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+utoipa.workspace = true
+ordonnanz-core.workspace = true
+ordonnanz-observe.workspace = true
+ordonnanz-protocols.workspace = true
+ordonnanz-route.workspace = true
+axum.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+
+# The server is not an Android artifact, so the bundled SQLite C build is kept out of the
+# Android target instead of forcing a cross C toolchain into the mobile build.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rusqlite.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

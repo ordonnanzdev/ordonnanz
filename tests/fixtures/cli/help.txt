@@ -1,0 +1,31 @@
+The ordonnanz command-line interface: check, explain, import, status
+
+Usage: ordonnanz <COMMAND>
+
+Commands:
+  check        Parse and validate a configuration file
+  fmt          Rewrite a configuration file in canonical form, keeping every comment
+  migrate      Migrate a configuration file to the current `config_version`
+  template     List the shipped templates, or print one
+  explain      Trace where a flow would go under a configuration
+  import       Import a share link into a canonical configuration profile
+  paths        Print the XDG paths ordonnanz uses
+  dns          Inspect the resolver catalog and run resolver measurements
+  route        Update the split routing policy database
+  lsp          Speak the Language Server Protocol over stdio; editors launch this
+  status       Query or control the running client daemon
+  up           Ask the daemon to activate a profile
+  down         Ask the daemon to tear the tunnel down
+  apply        Validate and apply a configuration through the daemon
+  profile      List profiles through the daemon
+  logs         Read daemon logs over the control socket
+  probe        Run daemon probes
+  events       Read daemon state-change events over the control socket
+  completions  Generate shell completion scripts
+  tui          Open the terminal dashboard over the daemon control socket
+  version      Print the build version
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version

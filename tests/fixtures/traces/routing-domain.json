@@ -1,0 +1,48 @@
+{
+  "decision": {
+    "final": "proxy",
+    "matched_rule": 1,
+    "outbound": "proxy",
+    "stage": "domain"
+  },
+  "diagnostics": [],
+  "query": {
+    "domain": "api.example.com",
+    "ip": null,
+    "network": "tcp",
+    "port": 443,
+    "process": null,
+    "protocol": null
+  },
+  "trace": {
+    "counters": {
+      "candidates": 1,
+      "rules_checked": 1
+    },
+    "decision": {
+      "action": "route",
+      "final": false,
+      "outbound": "proxy",
+      "rule": 1,
+      "stage": "domain"
+    },
+    "flow": {
+      "domain": "api.example.com",
+      "ip": null,
+      "network": "tcp",
+      "port": 443,
+      "process": null,
+      "protocol": null
+    },
+    "generation": 1,
+    "matches": [
+      {
+        "outbound": "proxy",
+        "result": "hit",
+        "rule": 1,
+        "stage": "domain"
+      }
+    ],
+    "version": 1
+  }
+}

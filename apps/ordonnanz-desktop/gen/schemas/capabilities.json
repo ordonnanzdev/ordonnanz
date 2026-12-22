@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Least-privilege capability for the ordonnanz desktop main window. No shell, filesystem, HTTP or process permissions are granted to the webview.","local":true,"windows":["main"],"permissions":["core:default"]}}

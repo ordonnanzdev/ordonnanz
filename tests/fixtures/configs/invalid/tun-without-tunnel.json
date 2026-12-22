@@ -1,0 +1,5 @@
+{
+  "config_version": 1,
+  "inbounds": [{ "type": "tun", "tag": "tun0", "listen": "172.19.0.1" }],
+  "route": { "rules": [], "final": "direct" }
+}

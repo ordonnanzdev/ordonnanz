@@ -1,0 +1,12 @@
+{
+  "config_version": 1,
+  "dns": {
+    "servers": [{ "tag": "remote", "address": "udp://192.0.2.53:53" }],
+    "final": "remote"
+  },
+  "outbounds": [{ "type": "vless", "tag": "proxy", "server": "edge.example.com", "server_port": 443 }],
+  "route": {
+    "rules": [{ "outbound": "proxy", "domain_suffix": [".example"] }],
+    "final": "proxy"
+  }
+}

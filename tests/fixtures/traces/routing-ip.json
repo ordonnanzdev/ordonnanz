@@ -1,0 +1,60 @@
+{
+  "decision": {
+    "final": "proxy",
+    "matched_rule": 2,
+    "outbound": "direct",
+    "stage": "ip"
+  },
+  "diagnostics": [],
+  "query": {
+    "domain": null,
+    "ip": "203.0.113.9",
+    "network": "udp",
+    "port": 53,
+    "process": null,
+    "protocol": null
+  },
+  "trace": {
+    "counters": {
+      "candidates": 3,
+      "rules_checked": 3
+    },
+    "decision": {
+      "action": "route",
+      "final": false,
+      "outbound": "direct",
+      "rule": 2,
+      "stage": "ip"
+    },
+    "flow": {
+      "domain": null,
+      "ip": "203.0.113.9",
+      "network": "udp",
+      "port": 53,
+      "process": null,
+      "protocol": null
+    },
+    "generation": 1,
+    "matches": [
+      {
+        "outbound": "direct",
+        "result": "miss",
+        "rule": 0,
+        "stage": "ip"
+      },
+      {
+        "outbound": "proxy",
+        "result": "miss",
+        "rule": 1,
+        "stage": "ip"
+      },
+      {
+        "outbound": "direct",
+        "result": "hit",
+        "rule": 2,
+        "stage": "ip"
+      }
+    ],
+    "version": 1
+  }
+}

@@ -1,0 +1,9952 @@
+//! The daemon's local control socket backend.
+//!
+//! State is owned under one mutex: active runtime snapshot, DNS config, `ProfileStore`,
+//! subscription groups, applied configuration, persisted `EventLog`, logs/events and
+//! metrics. State is written atomically to `daemon-state.json` (mode `0600`) and recovered
+//! at startup, including rebuilding the active runtime from its profile file. Profile names
+//! and outbound tags are logged; credentials never are.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use ordonnanz_client_core::connector::{OutboundConfig, connect_outbound, connect_outbound_udp};
+use ordonnanz_client_core::dns_server::{
+    OutboundDnsUpstream, SplitDnsUpstream, probe_encrypted_dns_endpoint,
+};
+
+use ordonnanz_client_core::probes::stun_binding_through_outbound;
+use ordonnanz_client_core::subscriptions::{
+    Provider, ProviderReply, SubscriptionError, parse_feed,
+};
+use ordonnanz_client_core::{
+    ActiveProfile, ENGINE, Profile, ProfileOrigin, ProfileOutbound, ProfileStore, Runtime,
+    SubscriptionGroup,
+};
+use ordonnanz_config::{
+    Loss, LossSeverity, RootConfig, RouteConfig, Severity, check_str, export_share_link,
+    format_source, import_share_link,
+};
+use ordonnanz_control::daemon::{
+    ApplyRequest, ApplyResponse, BypassCatalogResponse, BypassJobView, BypassResolveRequest,
+    BypassResolveResponse, CapabilityView, CheckRequest, CheckResponse, ConnectionsResponse,
+    CreateSubscriptionRequest, DaemonBackend, DaemonError, DiagnosticView, DnsEndpointProbeView,
+    DnsFlushResponse, DnsPreferencesRequest, DnsProbeRequest, DnsProbeResponse, DnsQueryRequest,
+    DnsQueryResponse, DnsResolverOptionView, DnsRuleView, DnsServerView, DnsStatusResponse,
+    DownRequest, EventEntry, ExportResponse, FormatProfileRequest, FormatProfileResponse,
+    ImportFromClientRequest, ImportFromClientResponse, ImportRequest, ImportResponse,
+    ImportSourcesResponse, LogClearResponse, LogEntry, LossView, NetworkMapResponse,
+    OutboundTestRequest, OutboundTestResponse, OutboundTlsStatus, ProbeRequest, ProbeResponse,
+    ProfileGroupRequest, ProfileGroupView, ProfileGroupsResponse, ProfileLinkPreview, ProfileView,
+    ProxyStatusResponse, RouteResolveQuery, RouteResolveResponse, RouteTraceMatchView,
+    RouteTraceResponse, RoutingConfigResponse, RoutingLogEntry, SecurityTipUpdate,
+    ServiceResultView, SettingsBackup, SettingsCapabilitiesResponse, SettingsDocument,
+    SettingsResponse, StatusResponse, SubscriptionCancelResponse, SubscriptionFilters,
+    SubscriptionListResponse, SubscriptionUpdateResponse, SubscriptionView,
+    SystemMonitoringResponse, TestJobView, TestListResponse, TestRequest, TestResultView,
+    TlsKeyExchangeStatus, TrafficSnapshot, TrafficUsageResponse, UpRequest, UpdateProfileRequest,
+    UpdateSubscriptionRequest, serve_control_socket,
+};
+use ordonnanz_core::crypto::{HashAlgorithm, hash as crypto_hash};
+use ordonnanz_core::{Host, Target};
+use ordonnanz_dns::{
+    AnswerSource, DnsError, DnsPreferences, LOCAL_DNS_PRESETS, Pipeline, PipelineConfig, Question,
+    REMOTE_DNS_PRESETS, RecordType, RouteDisposition, Server, is_encrypted_dns_address,
+    normalize_local_dns_preference, normalize_remote_dns_preference, server_path_label,
+};
+use ordonnanz_observe::{Event, EventLog, FlowSpan, MetricSample, MetricsRegistry};
+use ordonnanz_route::{Network, Query, TraceResult, TraceStage};
+use ordonnanz_transport::tls::TlsKeyExchange;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use crate::local_proxy::{LocalProxyHandle, routed_dialer, start_local_proxy_with_ledger};
+use crate::profile::{
+    DaemonProfile, load_profile, load_profile_with_options_and_dns, resolve_outbound_server,
+};
+use crate::reload::runtime_from_parts;
+use crate::routing_log::{MAX_ROUTING_LOG_ENTRIES, RoutingLogSink, RoutingLogStore};
+use crate::subscription_feed::{
+    materialize_profile_config, normalize_subscription_body, profile_config, remove_profile_config,
+    remove_subscription_configs, subscription_profile_path,
+};
+use crate::traffic::{ConnectionSink, PersistedTraffic, TrafficCounters, TrafficSink};
+use crate::{ServeArgs, UpArgs};
+
+#[cfg(target_os = "linux")]
+use ordonnanz_platform::linux::network::TRANSPORT_MARK;
+
+const STATE_SCHEMA: u32 = 1;
+const STATE_FILE_NAME: &str = "daemon-state.json";
+const CORRUPT_BACKUP_NAME: &str = "daemon-state.corrupt.json";
+const MAX_LOG_ENTRIES: usize = 500;
+const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
+const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_SUBSCRIPTION_INTERVAL: u64 = 3600;
+const MIN_SUBSCRIPTION_INTERVAL: u64 = 60;
+const MAX_SUBSCRIPTION_INTERVAL: u64 = 604_800;
+
+fn mode_uses_tun(mode: &str) -> bool {
+    matches!(
+        mode,
+        "tun" | "tun+system-proxy" | "tun+local-proxy" | "native"
+    )
+}
+
+fn mode_uses_local_proxy(mode: &str) -> bool {
+    matches!(
+        mode,
+        "local-proxy" | "system-proxy" | "tun+local-proxy" | "tun+system-proxy"
+    )
+}
+
+fn mode_uses_os_proxy(mode: &str) -> bool {
+    matches!(mode, "system-proxy" | "tun+system-proxy")
+}
+
+const METRIC_STATE_TRANSITIONS: &str = "ordennanz_daemon_state_transitions_total";
+const METRIC_CONFIG_APPLIES: &str = "ordennanz_daemon_config_applies_total";
+const METRIC_PROFILE_SWITCHES: &str = "ordennanz_daemon_profile_switches_total";
+const METRIC_ACTIVE: &str = "ordennanz_daemon_active";
+const METRIC_GENERATION: &str = "ordennanz_daemon_generation";
+const METRIC_CONFIG_GENERATION: &str = "ordennanz_daemon_config_generation";
+const METRIC_PROFILES: &str = "ordennanz_daemon_profiles";
+const METRIC_EVENTS: &str = "ordennanz_daemon_events";
+const METRIC_BYTES_UP: &str = "ordennanz_daemon_bytes_up";
+const METRIC_BYTES_DOWN: &str = "ordennanz_daemon_bytes_down";
+
+#[cfg(target_os = "linux")]
+type PlatformTunnel = crate::driver::RunningTunnel;
+#[cfg(target_os = "macos")]
+type PlatformTunnel = crate::driver_macos::RunningTunnel;
+#[cfg(target_os = "windows")]
+type PlatformTunnel = crate::driver_windows::RunningTunnel;
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+struct PlatformTunnel;
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+impl PlatformTunnel {
+    fn stop(self) {}
+}
+
+/// Keep control-plane and local-proxy dials on Linux TUN out of the tunnel's policy route.
+///
+/// The tunnel routes all unmarked traffic into the TUN device while marked transport sockets
+/// look up the physical `main` table. Control requests (network tests, DNS queries, local
+/// proxy) must use the same marked transport as the tunnel dialer after the TUN session and
+/// helper socket marker are active.
+fn mark_tunnel_outbound(outbound: &mut OutboundConfig, tunnel_started: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        if tunnel_started {
+            outbound.set_mark(Some(TRANSPORT_MARK));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (outbound, tunnel_started);
+    }
+}
+
+fn start_platform_tunnel(
+    args: &UpArgs,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    options: crate::driver_session::SessionOptions,
+) -> Result<PlatformTunnel, DaemonError> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::driver::start_session(args, options).map_err(|error| {
+            DaemonError::new(
+                "ETUNNEL",
+                redact(&format!("{error:#}")),
+                Some("check the helper authorization, firewall permits and probe endpoints"),
+                3,
+            )
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::driver_macos::start_session(args, options).map_err(|error| {
+            let message = redact(&format!("{error:#}"));
+            let hint = macos_tunnel_error_hint(&message);
+            DaemonError::new("ETUNNEL", message, Some(hint), 3)
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::driver_windows::start_session(args, options).map_err(|error| {
+            let message = redact(&format!("{error:#}"));
+            let hint = windows_tunnel_error_hint(&message);
+            DaemonError::new("ETUNNEL", message, Some(hint), 3)
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = args;
+        Err(DaemonError::new(
+            "ETUNNEL",
+            "TUN helper lifecycle is not implemented on this platform; use system-proxy mode",
+            None,
+            4,
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_tunnel_error_hint(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("owner") {
+        "install and start the Windows helper service once with administrator approval, then reconnect"
+    } else if lower.contains("cannot connect to helper") || lower.contains("helper pipe") {
+        "the Windows helper service is not reachable; start `ordonnanz-helper` and check the configured helper pipe"
+    } else if lower.contains("wintun") {
+        "verify the signed Wintun DLL path configured for the helper service and reconnect"
+    } else if lower.contains("probe") || lower.contains("not connected") {
+        "the leak probes did not pass; the helper tore the tunnel down and restored the network state"
+    } else {
+        "check the Windows helper service status and reconnect"
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_tunnel_error_hint(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("authorize") {
+        "open Permissions and authorize the privileged utun helper, then reconnect"
+    } else if lower.contains("cannot connect to helper") {
+        "the privileged utun helper is not running; reconnect so the desktop app can start it"
+    } else if lower.contains("cannot resolve") {
+        "the server name could not be resolved; check internet/DNS and the profile server address"
+    } else if lower.contains("no default route") || lower.contains("default route") {
+        "no active network path; check Wi-Fi or Ethernet and reconnect"
+    } else if lower.contains("pfctl") || lower.contains("pf ") || lower.contains("firewall") {
+        "the helper could not apply firewall rules; disconnect other VPNs and retry"
+    } else if lower.contains("route") {
+        "the helper could not install the tunnel route; check your network and retry"
+    } else {
+        "check helper authorization, macOS route/DNS permissions and network connectivity"
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct OsProxy {
+    inner: ordonnanz_platform::macos::MacosSystemProxy,
+}
+
+#[cfg(target_os = "macos")]
+impl OsProxy {
+    fn enable(port: u16, _state_dir: &Path) -> Result<Self, DaemonError> {
+        let inner = ordonnanz_platform::macos::MacosSystemProxy::new();
+        inner.enable("127.0.0.1", port).map_err(|error| {
+            DaemonError::new(
+                "ESYSPROXY",
+                format!("cannot configure macOS system proxy: {error}"),
+                Some("check networksetup permissions and network services"),
+                1,
+            )
+        })?;
+        Ok(Self { inner })
+    }
+
+    fn disable(self) {
+        let _ = self.inner.disable();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_desktop_session() -> ordonnanz_platform::linux_system_proxy::DesktopSession {
+    ordonnanz_platform::linux_system_proxy::DesktopSession {
+        current_desktop: std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct OsProxy {
+    inner: ordonnanz_platform::linux_system_proxy::LinuxSystemProxy,
+}
+
+#[cfg(target_os = "linux")]
+impl OsProxy {
+    fn enable(port: u16, state_dir: &Path) -> Result<Self, DaemonError> {
+        let mut inner = ordonnanz_platform::linux_system_proxy::LinuxSystemProxy::new(
+            state_dir.to_path_buf(),
+            linux_desktop_session(),
+        );
+        inner.enable("127.0.0.1", port).map_err(|error| {
+            DaemonError::new(
+                "ESYSPROXY",
+                format!("cannot configure Linux system proxy: {error}"),
+                Some("use a runtime-detected GNOME or KDE Plasma session, or local-proxy mode on other desktops/headless sessions"),
+                1,
+            )
+        })?;
+        Ok(Self { inner })
+    }
+
+    fn disable(mut self) {
+        if let Err(error) = self.inner.disable() {
+            eprintln!(
+                "ordonnanzd: Linux system proxy restore failed: {}",
+                ordonnanz_observe::redaction::redact(&error.to_string())
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct OsProxy {
+    inner: ordonnanz_platform::windows_system_proxy::WindowsSystemProxy,
+}
+
+#[cfg(target_os = "windows")]
+impl OsProxy {
+    fn enable(port: u16, state_dir: &Path) -> Result<Self, DaemonError> {
+        let mut inner = ordonnanz_platform::windows_system_proxy::WindowsSystemProxy::new(
+            state_dir.to_path_buf(),
+        );
+        inner.enable("127.0.0.1", port).map_err(|error| {
+            DaemonError::new(
+                "ESYSPROXY",
+                format!("cannot configure Windows system proxy: {error}"),
+                Some("check per-user WinINET registration and machine-wide proxy policy; use local-proxy mode when system proxy is policy-managed"),
+                1,
+            )
+        })?;
+        Ok(Self { inner })
+    }
+
+    fn disable(mut self) {
+        if let Err(error) = self.inner.disable() {
+            eprintln!(
+                "ordonnanzd: Windows system proxy restore failed: {}",
+                ordonnanz_observe::redaction::redact(&error.to_string())
+            );
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+struct OsProxy;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+impl OsProxy {
+    fn enable(_port: u16, _state_dir: &Path) -> Result<Self, DaemonError> {
+        Err(DaemonError::new(
+            "ENOTSUP",
+            "OS system-proxy integration is not implemented on this platform",
+            None,
+            4,
+        ))
+    }
+
+    fn disable(self) {}
+}
+
+struct ControlState {
+    cleanup_pending: bool,
+    attempt: u64,
+    startup_stage: &'static str,
+    status: StatusResponse,
+    runtime: Option<Arc<Runtime>>,
+    dns: Option<PipelineConfig>,
+    dns_preferences: DnsPreferences,
+    applied_config: Option<serde_json::Value>,
+    bypass_route: Option<RouteConfig>,
+    config_generation: u64,
+    profiles: ProfileStore,
+    profile_groups: Vec<String>,
+    local_profile_groups: BTreeMap<String, String>,
+    subscription_groups: Vec<SubscriptionGroup>,
+    subscriptions: Vec<SubscriptionMeta>,
+    subscription_cancels: HashMap<String, Arc<AtomicBool>>,
+    event_log: EventLog,
+    logs: Vec<LogEntry>,
+    events: Vec<EventEntry>,
+    settings: SettingsDocument,
+    outbound: Option<OutboundConfig>,
+    test_jobs: Vec<TestJob>,
+    next_test_id: u64,
+    bypass_jobs: BTreeMap<u64, BypassJobView>,
+    next_bypass_job_id: u64,
+    tunnel: Option<PlatformTunnel>,
+    local_proxy: Option<LocalProxyHandle>,
+    os_proxy: Option<OsProxy>,
+}
+
+impl ControlState {
+    fn requires_hybrid_key_exchange(&self) -> bool {
+        self.settings.requires_hybrid_key_exchange()
+            || self
+                .outbound
+                .as_ref()
+                .is_some_and(OutboundConfig::requires_hybrid_key_exchange)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TestJob {
+    id: u64,
+    request: TestRequest,
+    status: String,
+    created_at: i64,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+    result: Option<TestResultView>,
+    error: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SubscriptionMeta {
+    name: String,
+    url: String,
+    interval_secs: u64,
+    enabled: bool,
+    allow_private: bool,
+    filters: SubscriptionFilters,
+    status: String,
+    last_checked_at: Option<i64>,
+    last_revision: u64,
+    last_error: Option<String>,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedState {
+    #[serde(default)]
+    cleanup_pending: bool,
+    schema: u32,
+    status: StatusResponse,
+    profiles: ProfileStore,
+    #[serde(default)]
+    profile_groups: Vec<String>,
+    #[serde(default)]
+    local_profile_groups: BTreeMap<String, String>,
+    #[serde(default)]
+    subscription_groups: Vec<SubscriptionGroup>,
+    #[serde(default)]
+    subscriptions: Vec<SubscriptionMeta>,
+    #[serde(default)]
+    logs: Vec<LogEntry>,
+    #[serde(default)]
+    events: Vec<EventEntry>,
+    #[serde(default)]
+    routing_logs: Vec<RoutingLogEntry>,
+    event_log: EventLog,
+    #[serde(default)]
+    config_generation: u64,
+    #[serde(default)]
+    applied_config: Option<serde_json::Value>,
+    #[serde(default)]
+    bypass_route: Option<RouteConfig>,
+    #[serde(default)]
+    metrics: Vec<MetricSample>,
+    #[serde(default)]
+    settings: SettingsDocument,
+    #[serde(default)]
+    dns_preferences: DnsPreferences,
+    #[serde(default)]
+    traffic: PersistedTraffic,
+}
+
+#[cfg(target_os = "macos")]
+const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 5;
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone)]
+struct PendingReconnect {
+    profile: String,
+    reason: String,
+    attempts: u32,
+    next_attempt: Instant,
+    waiting_offline: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+struct ReconnectControl {
+    pending: Option<PendingReconnect>,
+    next_probe: Option<Instant>,
+    probe_failures: u32,
+}
+
+#[cfg(target_os = "macos")]
+fn reconnect_backoff(attempts: u32) -> Duration {
+    Duration::from_secs(match attempts {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 4,
+        4 => 8,
+        _ => 15,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn connection_failure_detail(error: &DaemonError) -> String {
+    match error.hint.as_deref() {
+        Some(hint) => format!("{} — {hint}", error.message),
+        None => error.message.clone(),
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ControlBackend {
+    profiles_dir: PathBuf,
+    state_dir: PathBuf,
+    state_path: PathBuf,
+    state: Arc<Mutex<ControlState>>,
+    metrics: Arc<MetricsRegistry>,
+    test_condvar: Arc<Condvar>,
+    tunnel_template: Option<UpArgs>,
+    manage_os_proxy: bool,
+    ne_ipc_available: bool,
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ne_mach_service: Option<String>,
+    ne_shutdown: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    routing_logs: Arc<RoutingLogStore>,
+    traces: Arc<crate::traces::FlowLedger>,
+    traffic: Arc<TrafficCounters>,
+    // Serialize admission with down, but release before blocking platform setup.
+    admission: Arc<Mutex<()>>,
+    stop_attempt: tokio::sync::watch::Sender<()>,
+    lifecycle: Arc<Mutex<()>>,
+    #[cfg(target_os = "macos")]
+    reconnect: Arc<Mutex<ReconnectControl>>,
+}
+
+struct PreparedUp {
+    name: String,
+    profile_path: PathBuf,
+    outbound_tag: String,
+    outbound: OutboundConfig,
+    dns: PipelineConfig,
+    runtime: Runtime,
+    previous_state: String,
+    post_quantum_warnings: std::collections::BTreeSet<&'static str>,
+}
+
+struct PreparedBypassRuntime {
+    profile: String,
+    runtime: Arc<Runtime>,
+    router: ordonnanz_route::Router,
+    pipeline: Pipeline,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct NeSessionSpec {
+    pub outbound: OutboundConfig,
+    pub netstack: ordonnanz_client_core::netstack::NetstackConfig,
+    pub server_ip: String,
+}
+
+// Keep the owned session intact for guarded disconnect and restart recovery.
+// Only the live response changes. Never forward raw helper errors to the UI.
+#[cfg(any(target_os = "windows", test))]
+fn windows_packet_status(mut status: StatusResponse, stopped: bool) -> StatusResponse {
+    if stopped && status.state == "active" {
+        status.state = "error".into();
+        status.resolver = None;
+        status.last_exit_reason = Some(
+            "Windows tunnel packet processing stopped. Check the helper service and reconnect."
+                .into(),
+        );
+    }
+    status
+}
+
+impl ControlBackend {
+    fn open(
+        profiles_dir: PathBuf,
+        state_dir: PathBuf,
+        tunnel_template: Option<UpArgs>,
+        manage_os_proxy: bool,
+        ne_ipc_available: bool,
+        ne_mach_service: Option<String>,
+    ) -> Result<Self> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = ne_mach_service;
+        std::fs::create_dir_all(&state_dir)
+            .with_context(|| format!("cannot create state directory {}", state_dir.display()))?;
+        crate::fs_secure::restrict_dir(&state_dir);
+        let state_path = state_dir.join(STATE_FILE_NAME);
+        let metrics = Arc::new(new_metrics());
+        let mut state = fresh_state();
+        let mut recovered = false;
+        let mut restored_routing_logs: Vec<RoutingLogEntry> = Vec::new();
+        let mut restored_traffic = PersistedTraffic::default();
+        if state_path.exists() {
+            match load_persisted(&state_path) {
+                Ok(persisted) => {
+                    validate_tun_resources(&persisted.settings)
+                        .map_err(|error| anyhow::anyhow!(error.message))?;
+                    if let Err(error) = metrics.restore(&persisted.metrics) {
+                        let backup = state_dir.join(CORRUPT_BACKUP_NAME);
+                        let _ = std::fs::copy(&state_path, &backup);
+                        push_log(
+                            &mut state,
+                            "warn",
+                            format!(
+                                "state recovery failed ({error}); previous file copied to {}",
+                                backup.display()
+                            ),
+                        );
+                        state.status.last_exit_reason =
+                            Some("recovered from invalid persisted metrics".to_string());
+                        push_event(&mut state, "recovery", "invalid persisted metrics");
+                        recovered = true;
+                    } else {
+                        restored_routing_logs = persisted.routing_logs;
+                        restored_traffic = persisted.traffic;
+                        if restored_traffic.lifetime_bytes_up == 0
+                            && restored_traffic.lifetime_bytes_down == 0
+                        {
+                            restored_traffic.lifetime_bytes_up = persisted.status.bytes_up;
+                            restored_traffic.lifetime_bytes_down = persisted.status.bytes_down;
+                        }
+                        state = ControlState {
+                            cleanup_pending: persisted.cleanup_pending,
+                            attempt: 0,
+                            startup_stage: "preparing",
+                            status: persisted.status,
+                            runtime: None,
+                            dns: None,
+                            dns_preferences: persisted.dns_preferences,
+                            applied_config: persisted.applied_config,
+                            bypass_route: persisted.bypass_route,
+                            config_generation: persisted.config_generation,
+                            profiles: persisted.profiles,
+                            profile_groups: persisted.profile_groups,
+                            local_profile_groups: persisted.local_profile_groups,
+                            subscription_groups: persisted.subscription_groups,
+                            subscriptions: persisted.subscriptions,
+                            subscription_cancels: HashMap::new(),
+                            event_log: persisted.event_log,
+                            logs: persisted.logs,
+                            events: persisted.events,
+                            settings: persisted.settings,
+                            outbound: None,
+                            test_jobs: Vec::new(),
+                            next_test_id: 1,
+                            bypass_jobs: BTreeMap::new(),
+                            next_bypass_job_id: 1,
+                            tunnel: None,
+                            local_proxy: None,
+                            os_proxy: None,
+                        };
+                    }
+                }
+                Err(error) => {
+                    let backup = state_dir.join(CORRUPT_BACKUP_NAME);
+                    let _ = std::fs::copy(&state_path, &backup);
+                    push_log(
+                        &mut state,
+                        "warn",
+                        format!(
+                            "corrupt daemon state ({error}); previous file copied to {}",
+                            backup.display()
+                        ),
+                    );
+                    state.status.last_exit_reason =
+                        Some("recovered from corrupt daemon state".to_string());
+                    push_event(&mut state, "recovery", "corrupt daemon state");
+                    recovered = true;
+                }
+            }
+        }
+
+        let mut migrated_iran_route = false;
+        if let Some(route) = state.bypass_route.as_mut() {
+            migrated_iran_route |=
+                crate::routing_bypass::ensure_iran_direct_suffix(&mut route.rules);
+        }
+        if let Some(applied) = state.applied_config.as_mut() {
+            if let Some(route_value) = applied.get_mut("route") {
+                if let Ok(mut route) = serde_json::from_value::<RouteConfig>(route_value.clone()) {
+                    if crate::routing_bypass::ensure_iran_direct_suffix(&mut route.rules) {
+                        if let Ok(updated) = serde_json::to_value(&route) {
+                            *route_value = updated;
+                            migrated_iran_route = true;
+                        }
+                    }
+                }
+            }
+        }
+        if migrated_iran_route {
+            push_log(
+                &mut state,
+                "info",
+                "upgraded direct Iranian bypass rule to include .ir domains".to_string(),
+            );
+            push_event(
+                &mut state,
+                "bypass",
+                "migrated direct Iranian rule with .ir suffix".to_string(),
+            );
+        }
+
+        let timestamp = rfc3339(now_seconds());
+        if let Err(error) = sync_profile_store(&mut state.profiles, &profiles_dir, &timestamp) {
+            push_log(
+                &mut state,
+                "warn",
+                format!(
+                    "profile directory sync failed: {}",
+                    redact(&error.to_string())
+                ),
+            );
+        }
+        if state.profile_groups.is_empty() {
+            state.profile_groups.push("local".to_string());
+        }
+        if state.subscription_groups.is_empty() {
+            if let Err(error) = load_subscription_seed(&state_dir, &mut state.subscription_groups) {
+                push_log(
+                    &mut state,
+                    "warn",
+                    format!("subscription seed failed: {}", redact(&error.to_string())),
+                );
+            }
+        }
+
+        if recovered {
+            let revision = state
+                .profiles
+                .current_pointer()
+                .map_or(0, |pointer| pointer.revision);
+            record_state_event(
+                &mut state,
+                revision,
+                "startup",
+                "idle",
+                "recovered from corrupt state".to_string(),
+            );
+            let _ = metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
+        }
+
+        if matches!(state.status.state.as_str(), "starting" | "stopping") || state.cleanup_pending {
+            let cleanup = cleanup_interrupted_session(
+                &state.settings,
+                tunnel_template.as_ref(),
+                manage_os_proxy,
+                &state_dir,
+            );
+            state.cleanup_pending = cleanup.is_err();
+            let (phase, reason) = if cleanup.is_ok() {
+                (
+                    "idle",
+                    "Connection interrupted by core restart. Check network settings before reconnecting.",
+                )
+            } else {
+                ("error", CLEANUP_PENDING)
+            };
+            state.profiles.deactivate();
+            state.status = StatusResponse {
+                state: phase.into(),
+                last_profile: state.status.last_profile.take(),
+                last_exit_reason: Some(reason.into()),
+                ..StatusResponse::default()
+            };
+            push_event(&mut state, "recovery", reason);
+        }
+
+        // Rebuild the active runtime if the previous process left an active profile.
+        if state.status.state == "active" {
+            let profile_name = state.status.profile.clone();
+            let generation = state.status.generation.max(1);
+            let recovered_runtime = match profile_name.as_deref() {
+                Some(name) => {
+                    let recovery_path = profile_files(&profiles_dir)
+                        .ok()
+                        .and_then(|files| {
+                            files
+                                .into_iter()
+                                .find(|(candidate, _)| candidate == name)
+                                .map(|(_, path)| path)
+                        })
+                        .or_else(|| subscription_profile_path_for_state(&state, &state_dir, name));
+                    match recovery_path {
+                        Some(path) => recover_runtime(
+                            &path,
+                            name,
+                            generation,
+                            &mut state.profiles,
+                            state.bypass_route.as_ref(),
+                            &state_dir.join("rule-sets"),
+                            (
+                                &state.dns_preferences,
+                                state.settings.requires_hybrid_key_exchange(),
+                            ),
+                        ),
+                        None => Err(anyhow::anyhow!("profile `{name}` file is missing")),
+                    }
+                }
+                None => Err(anyhow::anyhow!("active state has no profile name")),
+            };
+            match recovered_runtime {
+                Ok((runtime, dns, outbound)) => {
+                    let generation = runtime.generation();
+                    state.status.generation = generation;
+                    state.runtime = Some(Arc::new(runtime));
+                    state.dns = Some(dns);
+                    state.outbound = Some(outbound);
+                    let revision = state
+                        .profiles
+                        .current_pointer()
+                        .map_or(0, |pointer| pointer.revision);
+                    push_log(
+                        &mut state,
+                        "info",
+                        format!(
+                            "recovered active profile `{}` at generation {}",
+                            profile_name.as_deref().unwrap_or("unknown"),
+                            generation
+                        ),
+                    );
+                    record_state_event(
+                        &mut state,
+                        revision,
+                        "restart",
+                        "active",
+                        format!(
+                            "recovered profile {}",
+                            profile_name.as_deref().unwrap_or("unknown")
+                        ),
+                    );
+                }
+                Err(error) => {
+                    let reason = format!(
+                        "recovery failed for profile `{}`: {}",
+                        profile_name.as_deref().unwrap_or("unknown"),
+                        redact(&format!("{error:#}"))
+                    );
+                    state.runtime = None;
+                    state.dns = None;
+                    state.outbound = None;
+                    state.status.state = "error".to_string();
+                    state.status.generation = 0;
+                    state.status.since = Some(now_seconds());
+                    state.status.last_exit_reason = Some(reason.clone());
+                    push_log(&mut state, "error", reason.clone());
+                    push_event(&mut state, "recovery_failed", reason.clone());
+                    record_state_event(&mut state, 0, "restart", "error", reason);
+                }
+            }
+        }
+
+        if (tunnel_template.is_some() || ne_ipc_available) && state.status.state == "active" {
+            state.runtime = None;
+            state.dns = None;
+            state.outbound = None;
+            state.status.state = "error".to_string();
+            state.status.generation = 0;
+            state.status.last_exit_reason =
+                Some("active tunnel requires a new session after daemon restart".to_string());
+            push_log(
+                &mut state,
+                "warn",
+                "tunnel sessions are not recovered automatically after restart",
+            );
+        }
+        #[cfg(target_os = "macos")]
+        if manage_os_proxy
+            && state.status.state == "active"
+            && state.settings.connection.mode == "system-proxy"
+        {
+            let port = state.settings.connection.proxy_port;
+            let cleanup = ordonnanz_platform::macos::MacosSystemProxy::new()
+                .clear_matching("127.0.0.1", port);
+            let reason = "system-proxy session was interrupted by a daemon restart; stale proxy settings were cleared and the profile must reconnect".to_string();
+            state.runtime = None;
+            state.dns = None;
+            state.outbound = None;
+            state.status.state = "error".to_string();
+            state.status.generation = 0;
+            state.status.resolver = None;
+            state.status.since = Some(now_seconds());
+            state.status.last_exit_reason = Some(reason.clone());
+            push_log(&mut state, "warn", reason);
+            push_event(
+                &mut state,
+                "recovery",
+                "interrupted system-proxy session".to_string(),
+            );
+            if let Err(error) = cleanup {
+                push_log(
+                    &mut state,
+                    "warn",
+                    format!(
+                        "stale system proxy cleanup failed: {}",
+                        redact(&error.to_string())
+                    ),
+                );
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if manage_os_proxy && mode_uses_os_proxy(&state.settings.connection.mode) {
+            let was_active = state.status.state == "active";
+            let port = state.settings.connection.proxy_port;
+            let cleanup =
+                ordonnanz_platform::windows_system_proxy::clear_matching_current("127.0.0.1", port);
+            if let Err(error) = cleanup {
+                push_log(
+                    &mut state,
+                    "warn",
+                    format!(
+                        "stale Windows system proxy cleanup failed: {}",
+                        redact(&error.to_string())
+                    ),
+                );
+            }
+            if was_active {
+                let reason = "system-proxy session was interrupted by a daemon restart; stale proxy settings were cleared and the profile must reconnect".to_string();
+                state.runtime = None;
+                state.dns = None;
+                state.outbound = None;
+                state.status.state = "error".to_string();
+                state.status.generation = 0;
+                state.status.resolver = None;
+                state.status.since = Some(now_seconds());
+                state.status.last_exit_reason = Some(reason.clone());
+                push_log(&mut state, "warn", reason);
+                push_event(
+                    &mut state,
+                    "recovery",
+                    "interrupted system-proxy session".to_string(),
+                );
+            }
+        }
+
+        let routing_logs = Arc::new(RoutingLogStore::from_entries(
+            MAX_ROUTING_LOG_ENTRIES,
+            restored_routing_logs,
+        ));
+        let traffic = Arc::new(TrafficCounters::from_persisted(restored_traffic));
+        let traces = Arc::new(crate::traces::FlowLedger::new(
+            Some(Arc::clone(&routing_logs)),
+            Some(traffic.decision_sink()),
+        ));
+        traces.install_attribution(Arc::new(ordonnanz_platform::attribution::default_resolver()));
+        let backend = Self {
+            profiles_dir,
+            state_dir,
+            state_path,
+            state: Arc::new(Mutex::new(state)),
+            metrics,
+            test_condvar: Arc::new(Condvar::new()),
+            tunnel_template,
+            manage_os_proxy,
+            ne_ipc_available,
+            #[cfg(target_os = "macos")]
+            ne_mach_service,
+            ne_shutdown: Arc::new(Mutex::new(None)),
+            traces,
+            routing_logs,
+            traffic,
+            admission: Arc::new(Mutex::new(())),
+            stop_attempt: tokio::sync::watch::channel(()).0,
+            lifecycle: Arc::new(Mutex::new(())),
+            #[cfg(target_os = "macos")]
+            reconnect: Arc::new(Mutex::new(ReconnectControl::default())),
+        };
+        {
+            let guard = backend.lock();
+            backend.persist(&guard)?;
+        }
+        Ok(backend)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ControlState> {
+        match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn lock_reconnect(&self) -> MutexGuard<'_, ReconnectControl> {
+        match self.reconnect.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_reconnect_intent(&self) {
+        *self.lock_reconnect() = ReconnectControl::default();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn begin_auto_reconnect(&self, profile: &str, reason: &str) {
+        let _lifecycle = self.lifecycle_lock();
+        let (os_proxy, tunnel, proxy) = {
+            let mut state = self.lock();
+            if state.status.state != "active" || state.status.profile.as_deref() != Some(profile) {
+                return;
+            }
+            let from = state.status.state.clone();
+            let revision = state
+                .profiles
+                .current_pointer()
+                .map_or(0, |pointer| pointer.revision);
+            let os_proxy = state.os_proxy.take();
+            let tunnel = state.tunnel.take();
+            let proxy = state.local_proxy.take();
+            state.status.state = "error".to_string();
+            state.status.profile = Some(profile.to_string());
+            state.status.since = Some(now_seconds());
+            state.status.resolver = None;
+            state.status.generation = 0;
+            state.status.last_exit_reason = Some(format!("{reason}; reconnecting automatically"));
+            state.runtime = None;
+            state.dns = None;
+            state.outbound = None;
+            state.profiles.deactivate();
+            self.traffic.deactivate_profile();
+            push_log(
+                &mut state,
+                "warn",
+                format!("connection interrupted: {reason}; reconnecting automatically"),
+            );
+            self.routing_logs.record(
+                "warn",
+                "router",
+                format!("router: connection interrupted ({reason}); reconnecting"),
+            );
+            push_event(
+                &mut state,
+                "reconnect",
+                format!("profile={profile} reason={reason}"),
+            );
+            record_state_event(
+                &mut state,
+                revision,
+                &from,
+                "error",
+                format!("reconnecting: {reason}"),
+            );
+            let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
+            let _ = self.persist(&state);
+            (os_proxy, tunnel, proxy)
+        };
+        if let Some(tunnel) = tunnel {
+            tunnel.stop();
+        }
+        if let Some(os_proxy) = os_proxy {
+            os_proxy.disable();
+        }
+        if let Some(proxy) = proxy {
+            proxy.stop();
+        }
+        *self.lock_reconnect() = ReconnectControl {
+            pending: Some(PendingReconnect {
+                profile: profile.to_string(),
+                reason: reason.to_string(),
+                attempts: 0,
+                next_attempt: Instant::now(),
+                waiting_offline: false,
+            }),
+            ..ReconnectControl::default()
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reconnect_failed(&self, pending: &PendingReconnect, error: &DaemonError) {
+        let attempts = pending.attempts.saturating_add(1);
+        let delay = reconnect_backoff(attempts);
+        let exhausted = attempts >= MAX_AUTO_RECONNECT_ATTEMPTS;
+        let detail = connection_failure_detail(error);
+        let mut state = self.lock();
+        state.status.state = "error".to_string();
+        state.status.profile = Some(pending.profile.clone());
+        state.status.since = Some(now_seconds());
+        state.status.resolver = None;
+        state.status.generation = 0;
+        state.status.last_exit_reason = Some(if exhausted {
+            format!("{detail} (auto reconnect stopped after {attempts} attempts)")
+        } else {
+            format!(
+                "{detail}; retrying in {}s (attempt {attempts}/{MAX_AUTO_RECONNECT_ATTEMPTS})",
+                delay.as_secs()
+            )
+        });
+        push_log(
+            &mut state,
+            "warn",
+            format!("reconnect attempt {attempts} failed: {detail}"),
+        );
+        push_event(
+            &mut state,
+            "reconnect_failed",
+            format!(
+                "profile={} attempt={attempts} reason={detail}",
+                pending.profile
+            ),
+        );
+        let _ = self.persist(&state);
+        drop(state);
+        let mut control = self.lock_reconnect();
+        if exhausted {
+            control.pending = None;
+        } else if let Some(current) = control.pending.as_mut()
+            && current.profile == pending.profile
+            && current.attempts == pending.attempts
+        {
+            current.attempts = attempts;
+            current.next_attempt = Instant::now() + delay;
+            current.waiting_offline = false;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn health_tick(&self) {
+        let active = {
+            let state = self.lock();
+            if state.status.state == "active" {
+                state.status.profile.clone().and_then(|profile| {
+                    state.tunnel.as_ref().map(|tunnel| {
+                        let quic = state
+                            .outbound
+                            .as_ref()
+                            .filter(|config| config.uses_quic())
+                            .cloned();
+                        (profile, tunnel.fault(), tunnel.permit_server(), quic)
+                    })
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((profile, fault, server, quic)) = active {
+            if let Some(reason) = fault {
+                self.begin_auto_reconnect(&profile, &reason);
+                return;
+            }
+            let now = Instant::now();
+            let probe_due = {
+                let mut control = self.lock_reconnect();
+                if control.pending.is_some() {
+                    false
+                } else if control.next_probe.is_none_or(|at| now >= at) {
+                    control.next_probe = Some(now + Duration::from_secs(8));
+                    true
+                } else {
+                    false
+                }
+            };
+            if probe_due {
+                let timeout = Duration::from_millis(1500);
+                let reachable = if let Some(quic) = quic {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .is_ok_and(|runtime| {
+                            runtime
+                                .block_on(crate::driver_session::check_transport_endpoint(
+                                    server,
+                                    Some(&quic),
+                                    timeout,
+                                ))
+                                .is_ok()
+                        })
+                } else {
+                    std::net::TcpStream::connect_timeout(&server, timeout).is_ok()
+                };
+                if reachable {
+                    let previous = {
+                        let mut control = self.lock_reconnect();
+                        let previous = control.probe_failures;
+                        control.probe_failures = 0;
+                        previous
+                    };
+                    if previous > 0 {
+                        let mut state = self.lock();
+                        push_log(&mut state, "info", "VPN server reachability restored");
+                        let _ = self.persist(&state);
+                    }
+                } else {
+                    let failures = {
+                        let mut control = self.lock_reconnect();
+                        control.probe_failures = control.probe_failures.saturating_add(1);
+                        control.probe_failures
+                    };
+                    if failures >= 2 {
+                        self.begin_auto_reconnect(
+                            &profile,
+                            "VPN server unreachable after a network change",
+                        );
+                        return;
+                    }
+                    let mut state = self.lock();
+                    push_log(
+                        &mut state,
+                        "warn",
+                        format!(
+                            "VPN server reachability probe failed ({failures}/2); checking again before reconnecting"
+                        ),
+                    );
+                    let _ = self.persist(&state);
+                }
+            }
+            return;
+        }
+        let Some(pending) = self.lock_reconnect().pending.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        if now < pending.next_attempt {
+            return;
+        }
+        let route = ordonnanz_platform::macos::default_route_snapshot().unwrap_or_default();
+        if !route.is_available() {
+            let first_wait = {
+                let mut control = self.lock_reconnect();
+                match control.pending.as_mut() {
+                    Some(current)
+                        if current.profile == pending.profile
+                            && current.attempts == pending.attempts =>
+                    {
+                        current.next_attempt = now + Duration::from_secs(2);
+                        let first = !current.waiting_offline;
+                        current.waiting_offline = true;
+                        first
+                    }
+                    _ => false,
+                }
+            };
+            if first_wait {
+                let mut state = self.lock();
+                if state.status.state == "error" {
+                    state.status.last_exit_reason = Some(format!(
+                        "network offline (no default route); waiting to reconnect — {}",
+                        pending.reason
+                    ));
+                    push_log(
+                        &mut state,
+                        "warn",
+                        format!(
+                            "network offline; waiting for a route to reconnect profile `{}`",
+                            pending.profile
+                        ),
+                    );
+                    push_event(
+                        &mut state,
+                        "network_offline",
+                        format!("profile={} waiting for a default route", pending.profile),
+                    );
+                    let _ = self.persist(&state);
+                }
+            }
+            return;
+        }
+        if pending.waiting_offline {
+            let still_same = {
+                let mut control = self.lock_reconnect();
+                match control.pending.as_mut() {
+                    Some(current)
+                        if current.profile == pending.profile
+                            && current.attempts == pending.attempts =>
+                    {
+                        current.waiting_offline = false;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !still_same {
+                return;
+            }
+            let mut state = self.lock();
+            push_log(
+                &mut state,
+                "info",
+                format!(
+                    "network route restored ({}); reconnecting profile `{}`",
+                    route.summary(),
+                    pending.profile
+                ),
+            );
+            push_event(
+                &mut state,
+                "network_restored",
+                format!("profile={} route={}", pending.profile, route.summary()),
+            );
+            let _ = self.persist(&state);
+        }
+        let prepared = match self.prepare_up(&UpRequest {
+            profile: Some(pending.profile.clone()),
+            wait: Some(true),
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.reconnect_failed(&pending, &error);
+                return;
+            }
+        };
+        let Ok(admission) = self.admission.try_lock() else {
+            return;
+        };
+        let still_pending = {
+            let state = self.lock();
+            let control = self.lock_reconnect();
+            (state.status.state == "error"
+                && state.status.profile.as_deref() == Some(pending.profile.as_str()))
+                && control.pending.as_ref().is_some_and(|current| {
+                    current.profile == pending.profile && current.attempts == pending.attempts
+                })
+        };
+        if !still_pending {
+            return;
+        }
+        let attempt = match self.mark_starting(&pending.profile) {
+            Ok((_, attempt)) => attempt,
+            Err(error) => {
+                self.reconnect_failed(&pending, &error);
+                return;
+            }
+        };
+        drop(admission);
+        match self.activate_prepared(prepared, attempt) {
+            Ok(_) => {
+                *self.lock_reconnect() = ReconnectControl::default();
+                let mut state = self.lock();
+                push_log(
+                    &mut state,
+                    "info",
+                    format!(
+                        "reconnected after {} (attempt {})",
+                        pending.reason,
+                        pending.attempts + 1
+                    ),
+                );
+                push_event(
+                    &mut state,
+                    "reconnected",
+                    format!(
+                        "profile={} attempts={}",
+                        pending.profile,
+                        pending.attempts + 1
+                    ),
+                );
+                let _ = self.persist(&state);
+            }
+            Err(error) => self.reconnect_failed(&pending, &error),
+        }
+    }
+
+    fn live_status(&self, state: &ControlState) -> StatusResponse {
+        let status = self.status_snapshot(state);
+        #[cfg(target_os = "windows")]
+        let status = windows_packet_status(
+            status,
+            state
+                .tunnel
+                .as_ref()
+                .is_some_and(PlatformTunnel::packet_loop_stopped),
+        );
+        status
+    }
+
+    fn status_snapshot(&self, state: &ControlState) -> StatusResponse {
+        let mut status = state.status.clone();
+        let (session_up, session_down) = self.traffic.session_snapshot();
+        let (lifetime_up, lifetime_down) = self.traffic.snapshot();
+        status.bytes_up = session_up;
+        status.bytes_down = session_down;
+        status.lifetime_bytes_up = lifetime_up;
+        status.lifetime_bytes_down = lifetime_down;
+        status.startup_stage =
+            (status.state == "starting").then(|| state.startup_stage.to_string());
+        status.active_connections = self.traces.active_count();
+        status.tls_negotiations.clear();
+        status.post_quantum = None;
+        if let Some(runtime) = state.runtime.as_ref().filter(|_| status.state == "active") {
+            let snapshot = runtime.snapshot();
+            status.post_quantum =
+                crate::post_quantum::summarize(snapshot.outbounds().map(|(_, config)| config));
+            status.tls_negotiations = snapshot
+                .outbounds()
+                .filter_map(|(outbound, config)| {
+                    let observed = config.tls()?.latest_negotiation()?;
+                    let key_exchange = match observed.key_exchange {
+                        TlsKeyExchange::X25519 | TlsKeyExchange::OtherClassical => {
+                            TlsKeyExchangeStatus::Classical
+                        }
+                        TlsKeyExchange::X25519MlKem768 => TlsKeyExchangeStatus::Hybrid,
+                    };
+                    Some(OutboundTlsStatus {
+                        outbound: outbound.to_string(),
+                        key_exchange,
+                        reality_pqv_verified: observed.reality_pqv_verified,
+                    })
+                })
+                .collect();
+        }
+        if status.state == "active" && status.post_quantum.is_none() {
+            status.post_quantum = crate::post_quantum::summarize(state.outbound.iter());
+        }
+        status
+    }
+
+    fn report_startup(&self, attempt: u64, stage: &'static str) {
+        let mut state = self.lock();
+        if state.attempt == attempt && state.status.state == "starting" {
+            state.startup_stage = stage;
+        }
+    }
+
+    fn lifecycle_lock(&self) -> MutexGuard<'_, ()> {
+        match self.lifecycle.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn prepare_up(&self, request: &UpRequest) -> Result<PreparedUp, DaemonError> {
+        let files = profile_files(&self.profiles_dir)?;
+        let (
+            name,
+            previous_state,
+            path,
+            bypass_route,
+            dns_preferences,
+            proxy_only,
+            routed_tunnel,
+            require_hybrid,
+        ) = {
+            let state = self.lock();
+            let name =
+                if let Some(name) = request.profile.as_ref().or(state.status.profile.as_ref()) {
+                    name.clone()
+                } else {
+                    let mut known: BTreeSet<_> = files.iter().map(|(id, _)| id.as_str()).collect();
+                    known.extend(
+                        state
+                            .profiles
+                            .profiles()
+                            .filter(|profile| {
+                                matches!(profile.origin, ProfileOrigin::Subscription { .. })
+                            })
+                            .map(|profile| profile.id.as_str()),
+                    );
+                    state.status.last_profile.as_ref()
+                    .filter(|last| known.contains(last.as_str()))
+                    .cloned()
+                    .or_else(|| known.first().filter(|_| known.len() == 1).map(|id| id.to_string()))
+                    .ok_or_else(|| DaemonError::new(
+                        "EINVAL",
+                        "a profile name is required when there is zero or more than one profile",
+                        Some("pass {\"profile\":\"<name>\"} or add one profile"),
+                        64,
+                    ))?
+                };
+            let path = files
+                .iter()
+                .find(|(candidate, _)| candidate == &name)
+                .map(|(_, path)| path.clone())
+                .or_else(|| subscription_profile_path_for_state(&state, &self.state_dir, &name))
+                .ok_or_else(|| {
+                    DaemonError::not_found(format!("profile `{name}` does not exist"))
+                })?;
+            let mode = state.settings.connection.mode.as_str();
+            (
+                name,
+                state.status.state.clone(),
+                path,
+                state.bypass_route.clone(),
+                state.dns_preferences.clone(),
+                mode_uses_local_proxy(mode) && !mode_uses_tun(mode),
+                cfg!(any(target_os = "linux", target_os = "macos"))
+                    && mode_uses_tun(mode)
+                    && mode != "native"
+                    && self.tunnel_template.is_some(),
+                state.settings.requires_hybrid_key_exchange(),
+            )
+        };
+        let rule_sets_dir = self.state_dir.join("rule-sets");
+        ensure_profile_rule_sets(&path, bypass_route.as_ref(), &rule_sets_dir, require_hybrid)
+            .map_err(|error| {
+                DaemonError::config(format!(
+                    "profile `{name}` rule-sets failed: {}",
+                    redact(&error.message)
+                ))
+            })?;
+        let profile = load_profile_with_options_and_dns(
+            &path,
+            None,
+            bypass_route.as_ref(),
+            Some(&rule_sets_dir),
+            &dns_preferences,
+            require_hybrid,
+        )
+        .map_err(|error| {
+            DaemonError::config(format!(
+                "profile `{name}` is invalid: {}",
+                redact(&format!("{error:#}"))
+            ))
+        })?;
+        if (profile.outbounds.len() > 1
+            || !profile.balancers.is_empty()
+            || profile.observatory.is_some())
+            && !routed_tunnel
+            && !proxy_only
+        {
+            return Err(DaemonError::config(
+                "this connection mode cannot activate the profile's outbound routing",
+            ));
+        }
+        // Directory-wide reconciliation belongs to listing/import. Refresh just the
+        // selected local file, including files added or edited after daemon startup.
+        if path.parent() == Some(self.profiles_dir.as_path()) {
+            let mut state = self.lock();
+            let existing = state.profiles.get(&name);
+            let candidate = profile_entry(&name, &profile, existing, &rfc3339(now_seconds()));
+            if existing != Some(&candidate) {
+                state.profiles.upsert(candidate).map_err(|error| {
+                    DaemonError::config(format!("profile store refused `{name}`: {error}"))
+                })?;
+            }
+        }
+        let DaemonProfile {
+            outbound_tag,
+            outbound,
+            outbounds,
+            post_quantum_warnings,
+            balancers,
+            observatory,
+            dns,
+            router,
+            ..
+        } = profile;
+        let dns_config = dns.clone();
+        let runtime = runtime_from_parts(router, dns, outbounds, balancers, observatory)
+            .map_err(|error| DaemonError::config(redact(&format!("{error:#}"))))?;
+        Ok(PreparedUp {
+            name,
+            profile_path: path,
+            outbound_tag,
+            outbound,
+            dns: dns_config,
+            runtime,
+            previous_state,
+            post_quantum_warnings,
+        })
+    }
+
+    fn mark_starting(&self, name: &str) -> Result<(StatusResponse, u64), DaemonError> {
+        let mut state = self.lock();
+        let previous = state.status.clone();
+        state.startup_stage = "preparing";
+        state.status.state = "starting".to_string();
+        state.status.profile = Some(name.to_string());
+        state.status.since = Some(now_seconds());
+        state.status.resolver = None;
+        state.status.generation = 0;
+        state.status.last_exit_reason = None;
+        if let Err(error) = self.persist(&state) {
+            state.status = previous;
+            return Err(error);
+        }
+        state.attempt = state.attempt.wrapping_add(1);
+        self.traffic.start_session();
+        self.routing_logs.clear();
+        self.routing_logs.record(
+            "info",
+            "router",
+            format!("router: starting profile `{name}`"),
+        );
+        push_log(&mut state, "info", format!("starting profile `{name}`"));
+        push_event(&mut state, "up_starting", format!("profile={name}"));
+        Ok((self.status_snapshot(&state), state.attempt))
+    }
+
+    fn fail_activation(
+        &self,
+        name: &str,
+        error: DaemonError,
+        log_message: String,
+        event_kind: &str,
+    ) -> DaemonError {
+        self.traffic.deactivate_profile();
+        self.routing_logs
+            .record("error", "router", log_message.clone());
+        let mut state = self.lock();
+        state.runtime = None;
+        state.dns = None;
+        state.outbound = None;
+        state.profiles.deactivate();
+        state.status.state = "error".to_string();
+        state.status.profile = Some(name.to_string());
+        state.status.since = Some(now_seconds());
+        state.status.resolver = None;
+        state.status.generation = 0;
+        state.status.last_exit_reason = Some(error.message.clone());
+        push_log(&mut state, "error", log_message);
+        push_event(&mut state, event_kind, format!("profile={name}"));
+        if let Err(persist_error) = self.persist(&state) {
+            return persist_error;
+        }
+        error
+    }
+
+    fn activate_prepared(
+        &self,
+        prepared: PreparedUp,
+        attempt: u64,
+    ) -> Result<StatusResponse, DaemonError> {
+        let _lifecycle = self.lifecycle_lock();
+        let stop = self.stop_attempt.subscribe();
+        let cancelled = || DaemonError::new("ECANCELLED", "Connection cancelled", None, 1);
+        if self.lock().attempt != attempt {
+            return Err(cancelled());
+        }
+        let PreparedUp {
+            name,
+            profile_path,
+            outbound_tag,
+            outbound,
+            dns: dns_config,
+            runtime,
+            previous_state,
+            post_quantum_warnings,
+        } = prepared;
+        let runtime = Arc::new(runtime);
+        let generation = runtime.generation();
+        let route_label = if runtime.snapshot().has_balancers() {
+            "balanced routing".to_string()
+        } else {
+            format!("outbound {outbound_tag}")
+        };
+        let (old_os, old_tunnel, old_proxy, settings, bypass_route, dns_preferences) = {
+            let mut state = self.lock();
+            (
+                state.os_proxy.take(),
+                state.tunnel.take(),
+                state.local_proxy.take(),
+                state.settings.clone(),
+                state.bypass_route.clone(),
+                state.dns_preferences.clone(),
+            )
+        };
+        if let Some(old_os) = old_os {
+            old_os.disable();
+        }
+        if let Some(old_tunnel) = old_tunnel {
+            old_tunnel.stop();
+        }
+        if let Some(old_proxy) = old_proxy {
+            old_proxy.stop();
+        }
+        self.traffic.activate_profile(&name);
+
+        let native_mode = self.ne_ipc_available && settings.connection.mode == "native";
+        let tunnel_mode = mode_uses_tun(&settings.connection.mode) && !native_mode;
+        let mut effective_outbound = outbound;
+        if self.lock().attempt != attempt {
+            return Err(cancelled());
+        }
+        let tunnel = if tunnel_mode {
+            if let Some(template) = &self.tunnel_template {
+                let mut launch = template.clone();
+                launch.profile = Some(profile_path);
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                let progress = self.clone();
+                match start_platform_tunnel(
+                    &launch,
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    crate::driver_session::SessionOptions {
+                        observer: Some(self.flow_observer()),
+                        prepared: Some(crate::driver_session::PreparedSession {
+                            report: Box::new(move |stage| progress.report_startup(attempt, stage)),
+                            #[cfg(target_os = "macos")]
+                            dns_timeout: Duration::from_secs(u64::from(
+                                settings.connection.macos_tun_dns_timeout_secs,
+                            )),
+                            netstack: tun_config(&settings),
+                            runtime: Arc::clone(&runtime),
+                            outbound_tag: outbound_tag.clone(),
+                            dns: dns_config.clone(),
+                        }),
+                        route_overlay: bypass_route,
+                        rule_sets_dir: Some(self.state_dir.join("rule-sets")),
+                        report_proxy_readback: false,
+                        linux_networkmanager_connectivity_workaround: settings
+                            .connection
+                            .linux_networkmanager_connectivity_workaround,
+                        dns_preferences,
+                        ipv6_policy: ordonnanz_client_core::platform::Ipv6Policy::from_name(
+                            &settings.connection.ipv6_policy,
+                        )
+                        .unwrap_or(ordonnanz_client_core::platform::Ipv6Policy::Block),
+                        windows_bypass_prefixes: settings
+                            .connection
+                            .windows_bypass_prefixes
+                            .clone(),
+                        strict_route: settings.connection.strict_route,
+                        stop: Some(stop),
+                    },
+                ) {
+                    Ok(tunnel) => Some(tunnel),
+                    Err(_) if self.lock().attempt != attempt => return Err(cancelled()),
+                    Err(error) => {
+                        let log = format!("profile `{name}` failed to start: {}", error.message);
+                        return Err(self.fail_activation(&name, error, log, "up_failed"));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if self.lock().attempt != attempt {
+            if let Some(tunnel) = tunnel {
+                tunnel.stop();
+            }
+            return Err(cancelled());
+        }
+        // Pin local proxy and test dials to the exact endpoint permitted by the helper.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(session) = &tunnel {
+            effective_outbound.pin_server(session.permit_server());
+        }
+        mark_tunnel_outbound(&mut effective_outbound, tunnel.is_some());
+
+        if mode_uses_local_proxy(&settings.connection.mode) {
+            self.report_startup(attempt, "proxy");
+        }
+        let proxy = match if native_mode {
+            Ok(None)
+        } else {
+            start_proxy_for(
+                Some(&effective_outbound),
+                &settings,
+                Some(&runtime),
+                Some(self.routing_logs.sink()),
+                self.traffic.sink(),
+                Some(self.traffic.connection_sink()),
+                Some(Arc::clone(&self.traces)),
+            )
+        } {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                if let Some(tunnel) = tunnel {
+                    tunnel.stop();
+                }
+                let log = format!(
+                    "local proxy failed to start for `{name}`: {}",
+                    error.message
+                );
+                return Err(self.fail_activation(&name, error, log, "proxy_failed"));
+            }
+        };
+
+        if self.lock().attempt != attempt {
+            if let Some(proxy) = proxy {
+                proxy.stop();
+            }
+            if let Some(tunnel) = tunnel {
+                tunnel.stop();
+            }
+            return Err(cancelled());
+        }
+        let os_proxy = if self.manage_os_proxy
+            && !native_mode
+            && mode_uses_os_proxy(&settings.connection.mode)
+            && proxy.is_some()
+        {
+            self.report_startup(attempt, "system_proxy");
+            match OsProxy::enable(settings.connection.proxy_port, &self.state_dir) {
+                Ok(os) => Some(os),
+                Err(error) => {
+                    drop(proxy);
+                    if let Some(tunnel) = tunnel {
+                        tunnel.stop();
+                    }
+                    let log = format!(
+                        "OS system proxy failed to start for `{name}`: {}",
+                        error.message
+                    );
+                    return Err(self.fail_activation(&name, error, log, "proxy_failed"));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut state = self.lock();
+        if state.attempt != attempt {
+            drop(state);
+            if let Some(os_proxy) = os_proxy {
+                os_proxy.disable();
+            }
+            if let Some(tunnel) = tunnel {
+                tunnel.stop();
+            }
+            if let Some(proxy) = proxy {
+                proxy.stop();
+            }
+            return Err(cancelled());
+        }
+        let switch = state.profiles.switch(&name);
+        let pointer: ActiveProfile = match switch {
+            Ok(pointer) => pointer,
+            Err(error) => {
+                drop(state);
+                if let Some(os_proxy) = os_proxy {
+                    os_proxy.disable();
+                }
+                if let Some(tunnel) = tunnel {
+                    tunnel.stop();
+                }
+                drop(proxy);
+                let daemon_error = DaemonError::config(format!(
+                    "profile store refused switch to `{name}`: {error}"
+                ));
+                let log = format!("profile `{name}` failed to start: {}", daemon_error.message);
+                return Err(self.fail_activation(&name, daemon_error, log, "up_failed"));
+            }
+        };
+
+        state.tunnel = tunnel;
+        state.local_proxy = proxy;
+        state.os_proxy = os_proxy;
+        state.runtime = Some(Arc::clone(&runtime));
+        state.dns = Some(dns_config);
+        state.outbound = Some(effective_outbound);
+        state.status.state = "active".to_string();
+        state.status.profile = Some(name.clone());
+        state.status.since = Some(now_seconds());
+        state.status.resolver = Some("captured-local".to_string());
+        state.status.last_exit_reason = None;
+        state.status.last_profile = Some(name.clone());
+        state.status.generation = generation;
+        push_log(
+            &mut state,
+            "info",
+            format!("profile `{name}` activated ({route_label})"),
+        );
+        self.routing_logs.record(
+            "info",
+            "router",
+            format!("router: profile `{name}` connected ({route_label})"),
+        );
+        for warning in post_quantum_warnings {
+            push_log(&mut state, "warning", warning);
+            push_event(&mut state, "security_warning", warning);
+        }
+        push_event(&mut state, "up", format!("profile={name}"));
+        record_state_event(
+            &mut state,
+            pointer.revision,
+            &previous_state,
+            "active",
+            format!("profile={name}"),
+        );
+        let _ = self.metrics.increment(METRIC_PROFILE_SWITCHES, &[]);
+        let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
+        self.persist(&state)?;
+        Ok(self.live_status(&state))
+    }
+
+    fn sync_metrics(&self, state: &ControlState) {
+        let _ = self.metrics.set(
+            METRIC_ACTIVE,
+            &[],
+            u64::from(state.status.state == "active"),
+        );
+        let _ = self
+            .metrics
+            .set(METRIC_GENERATION, &[], state.status.generation);
+        let _ = self
+            .metrics
+            .set(METRIC_CONFIG_GENERATION, &[], state.config_generation);
+        let _ = self.metrics.set(
+            METRIC_PROFILES,
+            &[],
+            state.profiles.profiles().count() as u64,
+        );
+        let _ = self
+            .metrics
+            .set(METRIC_EVENTS, &[], state.event_log.snapshot().events);
+        let (bytes_up, bytes_down) = self.traffic.snapshot();
+        let _ = self.metrics.set(METRIC_BYTES_UP, &[], bytes_up);
+        let _ = self.metrics.set(METRIC_BYTES_DOWN, &[], bytes_down);
+    }
+
+    fn persist_profile_change(
+        &self,
+        state: &mut ControlState,
+        log: String,
+        kind: &str,
+        detail: String,
+    ) -> Result<(), DaemonError> {
+        let previous_history = (
+            state.logs.clone(),
+            state.events.clone(),
+            state.event_log.clone(),
+        );
+        push_log(state, "info", log);
+        push_event(state, kind, detail);
+        if let Err(error) = self.persist(state) {
+            (state.logs, state.events, state.event_log) = previous_history;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn persist(&self, state: &ControlState) -> Result<(), DaemonError> {
+        self.sync_metrics(state);
+        let persisted = PersistedState {
+            cleanup_pending: state.cleanup_pending,
+            schema: STATE_SCHEMA,
+            status: self.status_snapshot(state),
+            profiles: state.profiles.clone(),
+            profile_groups: state.profile_groups.clone(),
+            local_profile_groups: state.local_profile_groups.clone(),
+            subscription_groups: state.subscription_groups.clone(),
+            subscriptions: state.subscriptions.clone(),
+            logs: state.logs.clone(),
+            events: state.events.clone(),
+            routing_logs: self.routing_logs.snapshot(),
+            event_log: state.event_log.clone(),
+            config_generation: state.config_generation,
+            applied_config: state.applied_config.clone(),
+            bypass_route: state.bypass_route.clone(),
+            metrics: self.metrics.export(),
+            settings: state.settings.clone(),
+            dns_preferences: state.dns_preferences.clone(),
+            traffic: self.traffic.persisted_snapshot(),
+        };
+        let mut rendered = serde_json::to_string_pretty(&persisted).map_err(|error| {
+            DaemonError::new(
+                "EIO",
+                format!("cannot encode daemon state: {error}"),
+                None,
+                1,
+            )
+        })?;
+        rendered.push('\n');
+        let temporary = self.state_dir.join(format!("{STATE_FILE_NAME}.tmp"));
+        let _ = std::fs::remove_file(&temporary);
+        let mut file = crate::fs_secure::create_private_file(&temporary).map_err(|error| {
+            DaemonError::new(
+                "EIO",
+                format!("cannot create {}: {error}", temporary.display()),
+                None,
+                1,
+            )
+        })?;
+        file.write_all(rendered.as_bytes()).map_err(|error| {
+            DaemonError::new(
+                "EIO",
+                format!("cannot write {}: {error}", temporary.display()),
+                None,
+                1,
+            )
+        })?;
+        file.sync_all().map_err(|error| {
+            DaemonError::new(
+                "EIO",
+                format!("cannot sync {}: {error}", temporary.display()),
+                None,
+                1,
+            )
+        })?;
+        drop(file);
+        std::fs::rename(&temporary, &self.state_path).map_err(|error| {
+            DaemonError::new(
+                "EIO",
+                format!("cannot replace {}: {error}", self.state_path.display()),
+                None,
+                1,
+            )
+        })?;
+        Ok(())
+    }
+}
+
+fn new_metrics() -> MetricsRegistry {
+    let metrics = MetricsRegistry::new();
+    let _ = metrics.register_counter(
+        METRIC_STATE_TRANSITIONS,
+        "Daemon lifecycle state transitions.",
+    );
+    let _ = metrics.register_counter(
+        METRIC_CONFIG_APPLIES,
+        "Configurations applied through the daemon.",
+    );
+    let _ = metrics.register_counter(
+        METRIC_PROFILE_SWITCHES,
+        "Profile switches performed by the daemon.",
+    );
+    let _ = metrics.register_gauge(METRIC_ACTIVE, "1 when a profile runtime is active, else 0.");
+    let _ = metrics.register_gauge(METRIC_GENERATION, "Active runtime generation.");
+    let _ = metrics.register_gauge(
+        METRIC_CONFIG_GENERATION,
+        "Applied configuration generation.",
+    );
+    let _ = metrics.register_gauge(METRIC_PROFILES, "Profiles tracked in the ProfileStore.");
+    let _ = metrics.register_gauge(METRIC_EVENTS, "Monitoring events recorded.");
+    let _ = metrics.register_gauge(METRIC_BYTES_UP, "Aggregate client bytes up.");
+    let _ = metrics.register_gauge(METRIC_BYTES_DOWN, "Aggregate client bytes down.");
+    metrics
+}
+
+const CLEANUP_PENDING: &str = "Interrupted connection cleanup failed. Check the helper and network permissions, then retry Emergency recovery.";
+
+fn ensure_cleanup_complete(state: &ControlState) -> Result<(), DaemonError> {
+    if state.cleanup_pending {
+        return Err(DaemonError::new("EBUSY", CLEANUP_PENDING, None, 1));
+    }
+    Ok(())
+}
+
+fn cleanup_interrupted_session(
+    settings: &SettingsDocument,
+    template: Option<&UpArgs>,
+    manage_os_proxy: bool,
+    state_dir: &Path,
+) -> Result<(), DaemonError> {
+    #[cfg(target_os = "linux")]
+    if template.is_some() && mode_uses_tun(&settings.connection.mode) {
+        crate::driver::recover_stale_resolver(state_dir)
+            .map_err(|_| DaemonError::new("EDNS", CLEANUP_PENDING, None, 1))?;
+    }
+    #[cfg(target_os = "linux")]
+    if manage_os_proxy && mode_uses_os_proxy(&settings.connection.mode) {
+        ordonnanz_platform::linux_system_proxy::recover_stale(
+            &ordonnanz_platform::linux_resolver::SystemResolverRunner,
+            state_dir,
+        )
+        .map_err(|_| DaemonError::new("ESYSPROXY", CLEANUP_PENDING, None, 1))?;
+    }
+    #[cfg(target_os = "windows")]
+    if manage_os_proxy && mode_uses_os_proxy(&settings.connection.mode) {
+        ordonnanz_platform::windows_system_proxy::recover_stale(state_dir)
+            .map_err(|_| DaemonError::new("ESYSPROXY", CLEANUP_PENDING, None, 1))?;
+    }
+    #[cfg(target_os = "windows")]
+    if mode_uses_tun(&settings.connection.mode) {
+        if let Some(args) = template {
+            crate::driver_windows::repair_interrupted_session(args)
+                .map_err(|_| DaemonError::new("ETUNNEL", CLEANUP_PENDING, None, 1))?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if manage_os_proxy && mode_uses_os_proxy(&settings.connection.mode) {
+        ordonnanz_platform::macos::MacosSystemProxy::new()
+            .clear_matching("127.0.0.1", settings.connection.proxy_port)
+            .map_err(|_| DaemonError::new("ESYSPROXY", CLEANUP_PENDING, None, 1))?;
+    }
+    let _ = (settings, template, manage_os_proxy, state_dir);
+    Ok(())
+}
+
+fn fresh_state() -> ControlState {
+    ControlState {
+        cleanup_pending: false,
+        attempt: 0,
+        startup_stage: "preparing",
+        status: StatusResponse {
+            state: "idle".to_string(),
+            ..StatusResponse::default()
+        },
+        runtime: None,
+        dns: None,
+        dns_preferences: DnsPreferences::default(),
+        applied_config: None,
+        bypass_route: None,
+        config_generation: 0,
+        profiles: ProfileStore::new(),
+        profile_groups: vec!["local".to_string()],
+        local_profile_groups: BTreeMap::new(),
+        subscription_groups: Vec::new(),
+        subscriptions: Vec::new(),
+        subscription_cancels: HashMap::new(),
+        event_log: EventLog::new(512),
+        logs: Vec::new(),
+        events: Vec::new(),
+        settings: SettingsDocument::default(),
+        outbound: None,
+        test_jobs: Vec::new(),
+        next_test_id: 1,
+        bypass_jobs: BTreeMap::new(),
+        next_bypass_job_id: 1,
+        tunnel: None,
+        local_proxy: None,
+        os_proxy: None,
+    }
+}
+
+fn load_persisted(path: &Path) -> Result<PersistedState> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut persisted: PersistedState = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    if persisted.schema != STATE_SCHEMA {
+        anyhow::bail!(
+            "unsupported daemon state schema {} (expected {STATE_SCHEMA})",
+            persisted.schema
+        );
+    }
+    persisted.settings.shortcuts.migrate_legacy_sidebar();
+    Ok(persisted)
+}
+
+fn collect_standard_rule_set_tags_from_route(route: &RouteConfig, tags: &mut Vec<String>) {
+    for rule in &route.rules {
+        tags.extend(rule.geosite.iter().cloned());
+        tags.extend(rule.geoip.iter().cloned());
+    }
+}
+
+fn collect_standard_rule_set_tags_from_config(config: &serde_json::Value, tags: &mut Vec<String>) {
+    let Some(rules) = config
+        .get("route")
+        .and_then(|route| route.get("rules"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    for rule in rules {
+        for field in ["geosite", "geoip"] {
+            match rule.get(field) {
+                Some(serde_json::Value::String(tag)) => tags.push(tag.clone()),
+                Some(serde_json::Value::Array(items)) => tags.extend(
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string),
+                ),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn ensure_profile_rule_sets(
+    path: &Path,
+    overlay: Option<&RouteConfig>,
+    rule_sets_dir: &Path,
+    mut require_hybrid: bool,
+) -> Result<(), DaemonError> {
+    let mut tags = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(validated) = ordonnanz_config::load_str(&raw) {
+            collect_standard_rule_set_tags_from_route(&validated.config().route, &mut tags);
+            require_hybrid |= validated.config().requires_hybrid_key_exchange();
+        }
+    }
+    if let Some(route) = overlay {
+        collect_standard_rule_set_tags_from_route(route, &mut tags);
+    }
+    crate::routing_bypass::ensure_standard_rule_sets(rule_sets_dir, &tags, require_hybrid)
+        .map_err(|error| {
+            DaemonError::config(redact(&format!("cannot load profile rule-sets: {error}")))
+        })?;
+    Ok(())
+}
+
+fn load_subscription_seed(state_dir: &Path, groups: &mut Vec<SubscriptionGroup>) -> Result<()> {
+    let seed_path = state_dir.join("subscriptions.json");
+    if !seed_path.exists() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&seed_path)
+        .with_context(|| format!("cannot read {}", seed_path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", seed_path.display()))?;
+    let parsed: Vec<SubscriptionGroup> = match value {
+        serde_json::Value::Array(_) => serde_json::from_value(value)?,
+        serde_json::Value::Object(ref object) if object.contains_key("groups") => {
+            serde_json::from_value(object.get("groups").cloned().unwrap_or_default())?
+        }
+        _ => anyhow::bail!("subscriptions.json must be an array or an object with groups"),
+    };
+    *groups = parsed;
+    Ok(())
+}
+
+fn recover_runtime(
+    path: &Path,
+    name: &str,
+    generation: u64,
+    store: &mut ProfileStore,
+    bypass_route: Option<&RouteConfig>,
+    rule_sets_dir: &Path,
+    dns_policy: (&DnsPreferences, bool),
+) -> Result<(Runtime, PipelineConfig, OutboundConfig)> {
+    let profile = load_profile_with_options_and_dns(
+        path,
+        None,
+        bypass_route,
+        Some(rule_sets_dir),
+        dns_policy.0,
+        dns_policy.1,
+    )?;
+    let DaemonProfile {
+        outbound,
+        outbounds,
+        balancers,
+        observatory,
+        dns,
+        router,
+        ..
+    } = profile;
+    let dns_config = dns.clone();
+    let runtime = runtime_from_parts(
+        router.with_generation(generation.max(1)),
+        dns,
+        outbounds,
+        balancers,
+        observatory,
+    )?;
+    let current_matches = store
+        .current_pointer()
+        .is_some_and(|pointer| pointer.id == name);
+    if !current_matches {
+        store.switch(name)?;
+    }
+    if store.get(name).is_none() {
+        anyhow::bail!("recovered profile `{name}` is not in the profile store");
+    }
+    Ok((runtime, dns_config, outbound))
+}
+
+fn sync_profile_store(
+    store: &mut ProfileStore,
+    directory: &Path,
+    timestamp: &str,
+) -> Result<(), DaemonError> {
+    let files = profile_files(directory)?;
+    let mut seen = BTreeSet::new();
+    for (name, path) in &files {
+        let Ok(loaded) = load_profile(path, None) else {
+            continue;
+        };
+        seen.insert(name.clone());
+        let existing = store.get(name).cloned();
+        let candidate = profile_entry(name, &loaded, existing.as_ref(), timestamp);
+        if existing.as_ref() != Some(&candidate) {
+            store.upsert(candidate).map_err(|error| {
+                DaemonError::config(format!("profile store refused `{name}`: {error}"))
+            })?;
+        }
+    }
+    let stale: Vec<String> = store
+        .profiles()
+        .filter(|profile| {
+            !seen.contains(&profile.id)
+                && !matches!(profile.origin, ProfileOrigin::Subscription { .. })
+        })
+        .map(|profile| profile.id.clone())
+        .collect();
+    for id in stale {
+        let _ = store.remove(&id);
+    }
+    Ok(())
+}
+
+fn profile_entry(
+    name: &str,
+    loaded: &DaemonProfile,
+    existing: Option<&Profile>,
+    timestamp: &str,
+) -> Profile {
+    let kind = loaded.outbound.kind();
+    let uuid = loaded
+        .outbound
+        .as_vless()
+        .map(|config| config.uuid.as_str())
+        .or_else(|| {
+            loaded
+                .outbound
+                .as_proxy()
+                .and_then(|config| config.proxy_uuid.as_deref())
+        });
+    let mut fields = BTreeMap::new();
+    if let Some(uuid) = uuid {
+        fields.insert(
+            "uuid".to_string(),
+            serde_json::Value::String(uuid.to_owned()),
+        );
+    }
+    if let Some(config) = loaded.outbound.as_proxy() {
+        for (field, value) in [
+            ("method", config.method.as_ref()),
+            ("username", config.username.as_ref()),
+            ("password", config.password.as_ref()),
+        ] {
+            if let Some(value) = value {
+                fields.insert(field.to_string(), serde_json::Value::String(value.clone()));
+            }
+        }
+    }
+    fields.insert(
+        "outbound_tag".to_string(),
+        serde_json::Value::String(loaded.route_target().to_string()),
+    );
+    if let Some(existing) = existing {
+        if existing.kind == kind
+            && existing.outbound.server == loaded.outbound.server()
+            && existing.outbound.port == loaded.outbound.port()
+            && existing.outbound.fields == fields
+        {
+            return existing.clone();
+        }
+    }
+    Profile {
+        id: name.to_string(),
+        group: existing.map_or_else(|| "local".to_string(), |profile| profile.group.clone()),
+        kind: kind.to_string(),
+        engine: ENGINE.to_string(),
+        outbound: ProfileOutbound {
+            server: loaded.outbound.server().to_owned(),
+            port: loaded.outbound.port(),
+            fields,
+        },
+        routing_profile: None,
+        dns_profile: None,
+        chain: existing.map_or_else(Vec::new, |profile| profile.chain.clone()),
+        revision: existing.map_or(1, |profile| profile.revision.saturating_add(1)),
+        updated_at: timestamp.to_string(),
+        origin: ProfileOrigin::Manual,
+        pinned: existing.is_some_and(|profile| profile.pinned),
+        last_test: if existing.is_some_and(|profile| {
+            profile.outbound.server == loaded.outbound.server()
+                && profile.outbound.port == loaded.outbound.port()
+        }) {
+            existing.and_then(|profile| profile.last_test.clone())
+        } else {
+            None
+        },
+    }
+}
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+fn dns_route_disposition(outbound: &str) -> RouteDisposition {
+    if outbound == "direct" {
+        RouteDisposition::Direct
+    } else if outbound == "reject" {
+        RouteDisposition::Blocked
+    } else {
+        RouteDisposition::Proxy
+    }
+}
+
+fn dns_route_stage_label(stage: TraceStage) -> &'static str {
+    match stage {
+        TraceStage::Domain => "domain",
+        TraceStage::Ip => "ip",
+        TraceStage::Final => "final",
+    }
+}
+
+fn dns_resolver_options(udp_available: bool) -> Vec<DnsResolverOptionView> {
+    let mut options = Vec::with_capacity(REMOTE_DNS_PRESETS.len() + LOCAL_DNS_PRESETS.len() + 2);
+    for preset in &REMOTE_DNS_PRESETS {
+        let available = preset.protocol != "udp" || udp_available;
+        options.push(DnsResolverOptionView {
+            id: preset.id.to_string(),
+            label: preset.label.to_string(),
+            scope: "remote".to_string(),
+            address: preset.address.to_string(),
+            protocol: preset.protocol.to_string(),
+            available,
+            note: (!available).then(|| {
+                "The active profile carries TCP only (for example VLESS Vision); choose a DoH/DoT resolver or Automatic."
+                    .to_string()
+            }),
+        });
+    }
+    for preset in &LOCAL_DNS_PRESETS {
+        options.push(DnsResolverOptionView {
+            id: preset.id.to_string(),
+            label: preset.label.to_string(),
+            scope: "local".to_string(),
+            address: preset.address.to_string(),
+            protocol: preset.protocol.to_string(),
+            available: true,
+            note: None,
+        });
+    }
+    for scope in ["remote", "local"] {
+        options.push(DnsResolverOptionView {
+            id: "custom".to_string(),
+            label: "Custom DNS".to_string(),
+            scope: scope.to_string(),
+            address: String::new(),
+            protocol: "custom".to_string(),
+            available: true,
+            note: None,
+        });
+    }
+    options
+}
+
+fn dns_server_views(dns: &PipelineConfig) -> Vec<DnsServerView> {
+    dns.servers
+        .iter()
+        .map(|server| DnsServerView {
+            tag: server.tag.clone(),
+            address: server.address.clone(),
+            path: server_path_label(server, RouteDisposition::Proxy).to_string(),
+        })
+        .collect()
+}
+
+fn dns_rule_views(dns: &PipelineConfig) -> Vec<DnsRuleView> {
+    dns.rules
+        .iter()
+        .map(|rule| DnsRuleView {
+            server: rule.server.clone(),
+            domain_suffix: rule.domain_suffix.clone(),
+            domain_keyword: rule.domain_keyword.clone(),
+        })
+        .collect()
+}
+
+fn dns_local_server_tag(dns: &PipelineConfig) -> Option<String> {
+    dns.servers
+        .iter()
+        .find(|server| server_path_label(server, RouteDisposition::Proxy) == "local")
+        .map(|server| server.tag.clone())
+}
+
+fn dns_remote_server_tag(dns: &PipelineConfig) -> Option<String> {
+    let tunnel = |server: &&Server| server_path_label(server, RouteDisposition::Proxy) == "tunnel";
+    if let Some(final_server) = dns.final_server.as_deref() {
+        if let Some(server) = dns.servers.iter().find(|server| server.tag == final_server) {
+            if tunnel(&server) {
+                return Some(final_server.to_string());
+            }
+        }
+    }
+    dns.servers
+        .iter()
+        .find(tunnel)
+        .map(|server| server.tag.clone())
+}
+
+fn query_local_dns_servers() -> Vec<std::net::SocketAddr> {
+    #[cfg(target_os = "linux")]
+    let servers = ordonnanz_platform::linux_resolver::system_dns_servers(
+        &ordonnanz_platform::linux_resolver::SystemResolverRunner,
+    );
+    #[cfg(target_os = "macos")]
+    let servers = ordonnanz_platform::macos::system_dns_servers().unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    let servers = ordonnanz_platform::windows::system_dns_servers().unwrap_or_default();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let servers: Vec<IpAddr> = Vec::new();
+    servers
+        .into_iter()
+        .map(|address| std::net::SocketAddr::new(address, 53))
+        .collect()
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn rfc3339(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        remainder / 3_600,
+        (remainder % 3_600) / 60,
+        remainder % 60
+    )
+}
+
+fn redact(message: &str) -> String {
+    ordonnanz_observe::redaction::redact(message)
+}
+
+fn push_log(state: &mut ControlState, level: &str, message: impl Into<String>) {
+    state.logs.push(LogEntry {
+        at: now_seconds(),
+        level: level.to_string(),
+        message: message.into(),
+    });
+    if state.logs.len() > MAX_LOG_ENTRIES {
+        state.logs.remove(0);
+    }
+}
+
+fn push_event(state: &mut ControlState, kind: &str, detail: impl Into<String>) {
+    let at = now_seconds();
+    let detail = detail.into();
+    let revision = state
+        .profiles
+        .current_pointer()
+        .map_or(0, |pointer| pointer.revision);
+    let _ = state.event_log.record(
+        rfc3339(at),
+        revision,
+        Event::Daemon {
+            kind: kind.to_string(),
+            detail: detail.clone(),
+        },
+    );
+    state.events.push(EventEntry {
+        at,
+        kind: kind.to_string(),
+        detail,
+    });
+    if state.events.len() > MAX_LOG_ENTRIES {
+        state.events.remove(0);
+    }
+}
+
+fn record_state_event(
+    state: &mut ControlState,
+    revision: u64,
+    from: &str,
+    to: &str,
+    reason: String,
+) {
+    let timestamp = rfc3339(now_seconds());
+    let _ = state.event_log.record(
+        timestamp,
+        revision,
+        Event::State {
+            from: from.to_string(),
+            to: to.to_string(),
+            reason,
+        },
+    );
+}
+
+fn default_control_endpoint() -> PathBuf {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".local/state")));
+    let user = std::env::var("USERNAME")
+        .ok()
+        .or_else(|| std::env::var("USER").ok());
+    ordonnanz_control::daemon::control_endpoint(
+        runtime.as_deref(),
+        state.as_deref(),
+        home.as_deref(),
+        std::env::var("USERDOMAIN").ok().as_deref(),
+        user.as_deref(),
+    )
+}
+
+fn default_profiles_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        let roaming = std::env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        roaming.join("ordonnanz").join("profiles")
+    }
+    #[cfg(not(windows))]
+    {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        config.join("ordonnanz/profiles")
+    }
+}
+
+fn default_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        let local = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Local"));
+        local.join("ordonnanz").join("state")
+    }
+    #[cfg(not(windows))]
+    {
+        let state = std::env::var_os("XDG_STATE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        state.join("ordonnanz")
+    }
+}
+
+fn profile_files(directory: &Path) -> Result<Vec<(String, PathBuf)>, DaemonError> {
+    if !directory.exists() {
+        return Ok(Vec::new());
+    }
+    let entries = std::fs::read_dir(directory).map_err(|error| {
+        DaemonError::new(
+            "EIO",
+            format!(
+                "cannot read profiles directory {}: {error}",
+                directory.display()
+            ),
+            None,
+            1,
+        )
+    })?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            DaemonError::new("EIO", format!("profiles directory entry: {error}"), None, 1)
+        })?;
+        let path = entry.path();
+        let is_profile = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| matches!(extension, "ordn" | "json"));
+        if !is_profile || !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        files.push((name, path));
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn describe_diff(old: Option<&serde_json::Value>, new: &serde_json::Value) -> Vec<String> {
+    let Some(old) = old else {
+        return vec!["initial configuration".to_string()];
+    };
+    let old_map: BTreeMap<String, &serde_json::Value> = old
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .map(|(key, value)| (key.clone(), value))
+                .collect()
+        })
+        .unwrap_or_default();
+    let new_map: BTreeMap<String, &serde_json::Value> = new
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .map(|(key, value)| (key.clone(), value))
+                .collect()
+        })
+        .unwrap_or_default();
+    let keys: BTreeSet<String> = old_map.keys().chain(new_map.keys()).cloned().collect();
+    let mut diff = Vec::new();
+    for key in keys {
+        match (old_map.get(&key), new_map.get(&key)) {
+            (None, Some(_)) => diff.push(format!("{key}: added")),
+            (Some(_), None) => diff.push(format!("{key}: removed")),
+            (Some(before), Some(after)) if before != after => diff.push(format!("{key}: changed")),
+            _ => {}
+        }
+    }
+    if diff.is_empty() {
+        diff.push("unchanged".to_string());
+    }
+    diff
+}
+
+fn diagnostic_views(diagnostics: &[ordonnanz_config::Diagnostic]) -> Vec<DiagnosticView> {
+    diagnostics
+        .iter()
+        .map(|diagnostic| DiagnosticView {
+            code: diagnostic.code.as_str().to_string(),
+            severity: match diagnostic.severity {
+                Severity::Error => "error".to_string(),
+                Severity::Warning => "warning".to_string(),
+                _ => "info".to_string(),
+            },
+            pointer: diagnostic.pointer.clone(),
+            message: diagnostic.message.clone(),
+            detail: diagnostic.detail.clone(),
+        })
+        .collect()
+}
+
+fn loss_views(losses: &[Loss]) -> Vec<LossView> {
+    losses
+        .iter()
+        .map(|loss| LossView {
+            severity: match loss.severity {
+                LossSeverity::Lossy => "lossy",
+                LossSeverity::Approximated => "approximated",
+                LossSeverity::Ignored => "ignored",
+                LossSeverity::Rejected => "rejected",
+            }
+            .to_string(),
+            pointer: loss.pointer.clone(),
+            reason: loss.reason.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn sanitize_profile_name(raw: &str) -> String {
+    let mut safe = String::new();
+    for character in raw.trim().chars().take(64) {
+        if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+            safe.push(character);
+        } else {
+            safe.push('_');
+        }
+    }
+    let trimmed = safe.trim_matches('_');
+    if trimmed.is_empty() {
+        "profile".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_group_name(raw: &str) -> Result<String, DaemonError> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(DaemonError::invalid(
+            "group name must be 1 to 64 characters without control characters",
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn selected_config_tag(config: &RootConfig) -> Option<String> {
+    if let Some(tag) = config.route.final_outbound.as_deref() {
+        if let Some(outbound) = config.outbounds.iter().find(|outbound| outbound.tag == tag) {
+            if outbound.tag != ordonnanz_config::DIRECT_OUTBOUND
+                && outbound.tag != ordonnanz_config::REJECT_OUTBOUND
+            {
+                return Some(outbound.tag.clone());
+            }
+        }
+    }
+    config
+        .outbounds
+        .iter()
+        .find(|outbound| {
+            outbound.tag != ordonnanz_config::DIRECT_OUTBOUND
+                && outbound.tag != ordonnanz_config::REJECT_OUTBOUND
+        })
+        .or_else(|| config.outbounds.first())
+        .map(|outbound| outbound.tag.clone())
+}
+
+fn local_profile_group<'a>(state: &'a ControlState, name: &str) -> &'a str {
+    if let Some(group) = state.local_profile_groups.get(name) {
+        return group;
+    }
+    state
+        .profiles
+        .get(name)
+        .map_or("local", |profile| profile.group.as_str())
+}
+
+fn profile_groups_response(
+    state: &ControlState,
+    files: &[(String, PathBuf)],
+) -> ProfileGroupsResponse {
+    let mut groups: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+    for name in &state.profile_groups {
+        groups.entry(name.clone()).or_insert((0, false));
+    }
+    for (name, _) in files {
+        let entry = groups
+            .entry(local_profile_group(state, name).to_string())
+            .or_default();
+        entry.0 += 1;
+        entry.1 |= state.status.profile.as_ref() == Some(name);
+    }
+    for group in &state.subscription_groups {
+        let entry = groups.entry(group.name.clone()).or_default();
+        for profile in &group.profiles {
+            entry.0 += 1;
+            entry.1 |= state.status.profile.as_ref() == Some(&profile.id);
+        }
+    }
+    ProfileGroupsResponse {
+        groups: groups
+            .into_iter()
+            .map(|(name, (count, active))| ProfileGroupView {
+                subscription_managed: is_subscription_group(state, &name),
+                name,
+                count,
+                active,
+            })
+            .collect(),
+    }
+}
+
+fn is_subscription_group(state: &ControlState, name: &str) -> bool {
+    state
+        .subscription_groups
+        .iter()
+        .any(|group| group.name == name)
+}
+
+fn require_local_group(state: &ControlState, group: &str) -> Result<(), DaemonError> {
+    if is_subscription_group(state, group) {
+        return Err(DaemonError::invalid(
+            "subscription groups are updated through their subscription link",
+        ));
+    }
+    Ok(())
+}
+
+fn owning_subscription_group<'a>(
+    state: &'a ControlState,
+    profile_id: &str,
+) -> Option<&'a SubscriptionGroup> {
+    state.subscription_groups.iter().find(|group| {
+        group
+            .profiles
+            .iter()
+            .any(|profile| profile.id == profile_id)
+    })
+}
+
+fn subscription_profile_path_for_state(
+    state: &ControlState,
+    state_dir: &Path,
+    profile_id: &str,
+) -> Option<PathBuf> {
+    let group = owning_subscription_group(state, profile_id)?;
+    let profile = state.profiles.get(profile_id).or_else(|| {
+        group
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+    })?;
+    profile_config(profile)?;
+    Some(subscription_profile_path(
+        state_dir,
+        &group.name,
+        profile_id,
+    ))
+}
+
+fn subscription_profile_view(
+    state_dir: &Path,
+    subscription_name: &str,
+    profile: &Profile,
+    active: bool,
+) -> ProfileView {
+    let path = subscription_profile_path(state_dir, subscription_name, &profile.id);
+    if profile_config(profile).is_none() {
+        return ProfileView {
+            name: profile.id.clone(),
+            path: path.display().to_string(),
+            group: subscription_name.to_string(),
+            active,
+            valid: false,
+            outbound: None,
+            error: Some(
+                "profile has no runnable configuration; only share-link subscription profiles can connect"
+                    .to_string(),
+            ),
+        };
+    }
+    match load_profile(&path, None) {
+        Ok(loaded) => ProfileView {
+            name: profile.id.clone(),
+            path: path.display().to_string(),
+            group: subscription_name.to_string(),
+            active,
+            valid: true,
+            outbound: Some(loaded.route_target().to_string()),
+            error: None,
+        },
+        Err(error) => ProfileView {
+            name: profile.id.clone(),
+            path: path.display().to_string(),
+            group: subscription_name.to_string(),
+            active,
+            valid: false,
+            outbound: None,
+            error: Some(redact(&format!("{error:#}"))),
+        },
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn subscription_url_hash(url: &str) -> String {
+    format!(
+        "sha256:{}",
+        hex_encode(&crypto_hash(HashAlgorithm::Sha256, url.as_bytes()))
+    )
+}
+
+fn validate_subscription_name(raw: &str) -> Result<String, DaemonError> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.chars().count() > 64
+        || name.chars().any(char::is_control)
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(DaemonError::invalid(
+            "subscription name must be 1 to 64 characters without slashes or control characters",
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn validate_subscription_url(raw: &str) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err(DaemonError::invalid(
+            "subscription URL is empty or too long",
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| DaemonError::invalid("subscription URL is not a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(DaemonError::invalid(
+            "subscription URL scheme must be http or https",
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(DaemonError::invalid("subscription URL has no host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DaemonError::invalid(
+            "subscription URL must not embed credentials",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_subscription_interval(secs: u64) -> Result<u64, DaemonError> {
+    if !(MIN_SUBSCRIPTION_INTERVAL..=MAX_SUBSCRIPTION_INTERVAL).contains(&secs) {
+        return Err(DaemonError::invalid(format!(
+            "interval_secs must be between {MIN_SUBSCRIPTION_INTERVAL} and {MAX_SUBSCRIPTION_INTERVAL}"
+        )));
+    }
+    Ok(secs)
+}
+
+fn validate_subscription_filters(
+    filters: SubscriptionFilters,
+) -> Result<SubscriptionFilters, DaemonError> {
+    let validate_list = |values: Vec<String>, label: &str, allow_star: bool| {
+        if values.len() > 64 {
+            return Err(DaemonError::invalid(format!(
+                "filters.{label} may contain at most 64 entries"
+            )));
+        }
+        let mut out = Vec::with_capacity(values.len());
+        for value in values {
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 128
+                || trimmed.chars().any(char::is_control)
+                || (!allow_star && trimmed.contains('*'))
+            {
+                return Err(DaemonError::invalid(format!(
+                    "filters.{label} contains an invalid entry"
+                )));
+            }
+            out.push(trimmed.to_ascii_lowercase());
+        }
+        Ok(out)
+    };
+    let include = validate_list(filters.include, "include", true)?;
+    let exclude = validate_list(filters.exclude, "exclude", true)?;
+    if filters.protocols.len() > 32 {
+        return Err(DaemonError::invalid(
+            "filters.protocols may contain at most 32 entries",
+        ));
+    }
+    let mut protocols = Vec::with_capacity(filters.protocols.len());
+    for value in filters.protocols {
+        let normalized = value.trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || normalized.len() > 32
+            || !normalized
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(DaemonError::invalid(
+                "filters.protocols contains an invalid protocol name",
+            ));
+        }
+        protocols.push(normalized);
+    }
+    Ok(SubscriptionFilters {
+        include,
+        exclude,
+        protocols,
+    })
+}
+
+fn wildcard_match(pattern: &str, value: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return true;
+    }
+    let mut rest = value;
+    for part in parts {
+        let Some(index) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[index + part.len()..];
+    }
+    true
+}
+
+fn profile_matches_pattern(pattern: &str, profile: &Profile) -> bool {
+    let id = profile.id.to_ascii_lowercase();
+    let kind = profile.kind.to_ascii_lowercase();
+    let server = profile.outbound.server.to_ascii_lowercase();
+    wildcard_match(pattern, &id)
+        || wildcard_match(pattern, &kind)
+        || wildcard_match(pattern, &server)
+}
+
+fn filter_subscription_profiles(
+    profiles: Vec<Profile>,
+    filters: &SubscriptionFilters,
+) -> Vec<Profile> {
+    profiles
+        .into_iter()
+        .filter(|profile| {
+            if !filters.protocols.is_empty() {
+                let kind = profile.kind.to_ascii_lowercase();
+                if !filters.protocols.iter().any(|allowed| allowed == &kind) {
+                    return false;
+                }
+            }
+            if !filters.include.is_empty()
+                && !filters
+                    .include
+                    .iter()
+                    .any(|pattern| profile_matches_pattern(pattern, profile))
+            {
+                return false;
+            }
+            if filters
+                .exclude
+                .iter()
+                .any(|pattern| profile_matches_pattern(pattern, profile))
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+fn filters_empty(filters: &SubscriptionFilters) -> bool {
+    filters.include.is_empty() && filters.exclude.is_empty() && filters.protocols.is_empty()
+}
+
+struct SingleReplyProvider {
+    reply: ProviderReply,
+}
+
+impl Provider for SingleReplyProvider {
+    fn fetch(
+        &self,
+        _url_hash: &str,
+        _etag: Option<&str>,
+    ) -> Result<ProviderReply, SubscriptionError> {
+        Ok(self.reply.clone())
+    }
+}
+
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            if address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_broadcast()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || address.is_documentation()
+            {
+                return false;
+            }
+            // Carrier-grade NAT (100.64.0.0/10), IETF protocol assignments and benchmarking.
+            if octets[0] == 100 && (64..128).contains(&octets[1]) {
+                return false;
+            }
+            if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+                return false;
+            }
+            if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+                return false;
+            }
+            if octets[0] == 198 && octets[1] == 51 && octets[2] == 100 {
+                return false;
+            }
+            if octets[0] >= 240 {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            !(address.is_loopback()
+                || address.is_unspecified()
+                || address.is_unique_local()
+                || address.is_unicast_link_local()
+                || address.is_multicast())
+        }
+    }
+}
+
+async fn wait_for_cancel(flag: Arc<AtomicBool>) {
+    loop {
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+enum FetchOutcome {
+    NotModified,
+    Updated { etag: Option<String>, body: String },
+    Cancelled,
+}
+
+async fn fetch_subscription_feed(
+    url: &str,
+    etag: Option<&str>,
+    policy: crate::http_security::FetchPolicy,
+    cancel: Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<FetchOutcome, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "invalid subscription URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("subscription URL scheme must be http or https".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "subscription URL has no host".to_string())?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "subscription URL has no port".to_string())?;
+    let mut addresses = Vec::new();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        addresses.push(std::net::SocketAddr::new(ip, port));
+    } else {
+        let resolved = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|_| "cannot resolve subscription host".to_string())?;
+        addresses.extend(resolved);
+    }
+    if addresses.is_empty() {
+        return Err("subscription host has no addresses".to_string());
+    }
+    if !policy.allow_private && addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err(
+            "subscription destination resolves to a private or local address; set allow_private to allow it"
+                .to_string(),
+        );
+    }
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("ordonnanz-subscription/0.1");
+    if host.parse::<IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(&host, &addresses);
+    }
+    let is_https = parsed.scheme() == "https";
+    let (builder, tls) =
+        crate::http_security::configure_fetch_client(builder, policy.require_hybrid && is_https)
+            .await?;
+    let client = builder
+        .build()
+        .map_err(|_| "cannot create subscription HTTP client".to_string())?;
+    let mut request = client
+        .get(parsed)
+        .header("Accept", "application/json, text/plain;q=0.9, */*;q=0.1");
+    if let Some(etag) = etag {
+        request = request.header("If-None-Match", etag);
+    }
+    let mut response = tokio::select! {
+        result = request.send() => result.map_err(|error| {
+            let detail = redact(&error.without_url().to_string());
+            if policy.require_hybrid && is_https {
+                format!("subscription request failed with hybrid key exchange required: {detail}")
+            } else {
+                format!("subscription request failed: {detail}")
+            }
+        })?,
+        _ = wait_for_cancel(cancel.clone()) => return Ok(FetchOutcome::Cancelled),
+    };
+    if is_https {
+        tls.report("subscription");
+    }
+    if response.status().as_u16() == 304 {
+        return Ok(FetchOutcome::NotModified);
+    }
+    if !response.status().is_success() {
+        return Err(format!(
+            "subscription server answered HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_SUBSCRIPTION_BYTES as u64)
+    {
+        return Err("subscription response is too large".to_string());
+    }
+    let response_etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let deadline = Instant::now() + timeout;
+    let mut body = Vec::new();
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(FetchOutcome::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("subscription update timed out".to_string());
+        }
+        let chunk = tokio::select! {
+            result = tokio::time::timeout(remaining, response.chunk()) => {
+                result
+                    .map_err(|_| "subscription update timed out".to_string())?
+                    .map_err(|error| {
+                        format!("subscription body failed: {}", redact(&error.without_url().to_string()))
+                    })?
+            }
+            _ = wait_for_cancel(cancel.clone()) => return Ok(FetchOutcome::Cancelled),
+        };
+        match chunk {
+            Some(bytes) => {
+                if body.len() + bytes.len() > MAX_SUBSCRIPTION_BYTES {
+                    return Err("subscription response is too large".to_string());
+                }
+                body.extend_from_slice(&bytes);
+            }
+            None => break,
+        }
+    }
+    let body = String::from_utf8(body).map_err(|_| "subscription body is not UTF-8".to_string())?;
+    Ok(FetchOutcome::Updated {
+        etag: response_etag,
+        body,
+    })
+}
+
+fn subscription_view(
+    group: &SubscriptionGroup,
+    meta: Option<&SubscriptionMeta>,
+) -> SubscriptionView {
+    let profile_ids: Vec<String> = group
+        .profiles
+        .iter()
+        .map(|profile| profile.id.clone())
+        .collect();
+    match meta {
+        Some(meta) => SubscriptionView {
+            name: group.name.clone(),
+            url_hash: group.url_hash.clone(),
+            interval_secs: meta.interval_secs,
+            enabled: meta.enabled,
+            allow_private: meta.allow_private,
+            filters: meta.filters.clone(),
+            status: meta.status.clone(),
+            last_checked_at: meta.last_checked_at,
+            last_revision: meta.last_revision,
+            profile_count: profile_ids.len(),
+            profile_ids,
+            last_error: meta.last_error.clone(),
+        },
+        None => SubscriptionView {
+            name: group.name.clone(),
+            url_hash: group.url_hash.clone(),
+            interval_secs: DEFAULT_SUBSCRIPTION_INTERVAL,
+            enabled: false,
+            allow_private: false,
+            filters: SubscriptionFilters::default(),
+            status: "never_updated".to_string(),
+            last_checked_at: None,
+            last_revision: 0,
+            profile_count: profile_ids.len(),
+            profile_ids,
+            last_error: None,
+        },
+    }
+}
+
+fn subscription_list(state: &ControlState) -> SubscriptionListResponse {
+    let mut groups: Vec<&SubscriptionGroup> = state.subscription_groups.iter().collect();
+    groups.sort_by(|left, right| left.name.cmp(&right.name));
+    SubscriptionListResponse {
+        subscriptions: groups
+            .into_iter()
+            .map(|group| {
+                let meta = state
+                    .subscriptions
+                    .iter()
+                    .find(|meta| meta.name == group.name);
+                subscription_view(group, meta)
+            })
+            .collect(),
+    }
+}
+
+fn sync_subscription_profiles(
+    state: &mut ControlState,
+    state_dir: &Path,
+    group_name: &str,
+    profiles: &[Profile],
+    removed: &[String],
+) {
+    for profile in profiles {
+        let mut profile = profile.clone();
+        profile.group = group_name.to_string();
+        if let Some(config) = profile_config(&profile) {
+            if let Err(error) =
+                materialize_profile_config(state_dir, group_name, &profile.id, config)
+            {
+                push_log(
+                    state,
+                    "warn",
+                    format!(
+                        "subscription `{group_name}` profile `{}` config write failed: {}",
+                        profile.id,
+                        redact(&error)
+                    ),
+                );
+            }
+        } else {
+            remove_profile_config(state_dir, group_name, &profile.id);
+        }
+        let _ = state.profiles.upsert(profile);
+    }
+    for id in removed {
+        let owned = state
+            .profiles
+            .get(id)
+            .is_some_and(|profile| matches!(profile.origin, ProfileOrigin::Subscription { .. }));
+        if owned {
+            let _ = state.profiles.remove(id);
+        }
+        remove_profile_config(state_dir, group_name, id);
+    }
+}
+
+fn settings_choice(field: &str, value: &str, allowed: &[&str]) -> Result<(), DaemonError> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(DaemonError::invalid(format!(
+            "settings.{field} must be one of {}",
+            allowed.join(", ")
+        )))
+    }
+}
+
+fn tun_config(settings: &SettingsDocument) -> ordonnanz_client_core::netstack::NetstackConfig {
+    let connection = &settings.connection;
+    ordonnanz_client_core::netstack::NetstackConfig {
+        mtu: usize::from(connection.mtu),
+        tcp_buffer: usize::from(connection.tun_tcp_buffer_kib) * 1024,
+        tcp_queue_chunks: usize::from(connection.tun_tcp_queue_chunks),
+        poll_interval_ms: u64::from(connection.tun_poll_interval_ms),
+        ..Default::default()
+    }
+}
+
+fn validate_tun_resources(settings: &SettingsDocument) -> Result<(), DaemonError> {
+    let connection = &settings.connection;
+    if !matches!(connection.macos_tun_dns_timeout_secs, 3 | 5 | 10 | 15) {
+        return Err(DaemonError::invalid(
+            "settings.connection.macos_tun_dns_timeout_secs must be 3, 5, 10 or 15",
+        ));
+    }
+    if !matches!(connection.tun_tcp_buffer_kib, 16 | 32 | 64) {
+        return Err(DaemonError::invalid(
+            "settings.connection.tun_tcp_buffer_kib must be 16, 32 or 64",
+        ));
+    }
+    if !matches!(connection.tun_tcp_queue_chunks, 4 | 8 | 16 | 32) {
+        return Err(DaemonError::invalid(
+            "settings.connection.tun_tcp_queue_chunks must be 4, 8, 16 or 32",
+        ));
+    }
+    if !matches!(connection.tun_poll_interval_ms, 5 | 10 | 20) {
+        return Err(DaemonError::invalid(
+            "settings.connection.tun_poll_interval_ms must be 5, 10 or 20",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_settings(settings: &SettingsDocument) -> Result<(), DaemonError> {
+    let columns = &settings.appearance.profile_columns;
+    let unique: BTreeSet<_> = columns.iter().map(String::as_str).collect();
+    if !columns.is_empty()
+        && (unique.len() != columns.len()
+            || !unique.contains("profile")
+            || !unique.contains("group")
+            || !unique.iter().all(|id| {
+                matches!(
+                    *id,
+                    "profile" | "group" | "status" | "traffic" | "outbound" | "test" | "actions"
+                )
+            }))
+    {
+        return Err(DaemonError::invalid(
+            "profile table columns must be unique and include profile and group",
+        ));
+    }
+    if settings.schema_version != 1 {
+        return Err(DaemonError::invalid(format!(
+            "settings.schema_version {} is not supported (expected 1)",
+            settings.schema_version
+        )));
+    }
+    let appearance = &settings.appearance;
+    settings_choice(
+        "appearance.theme_pack",
+        &appearance.theme_pack,
+        &["system", "daylight", "midnight", "frost", "high-contrast"],
+    )?;
+    settings_choice(
+        "appearance.appearance",
+        &appearance.appearance,
+        &["light", "dark", "system"],
+    )?;
+    settings_choice(
+        "appearance.accent",
+        &appearance.accent,
+        &["gold", "blue", "teal"],
+    )?;
+    settings_choice(
+        "appearance.density",
+        &appearance.density,
+        &["comfortable", "compact"],
+    )?;
+    settings_choice(
+        "appearance.motion",
+        &appearance.motion,
+        &["full", "reduced"],
+    )?;
+    if !(10..=24).contains(&appearance.font_size) {
+        return Err(DaemonError::invalid(
+            "settings.appearance.font_size must be between 10 and 24",
+        ));
+    }
+    settings_choice(
+        "appearance.font_family",
+        &appearance.font_family,
+        &["system", "sans", "serif", "mono"],
+    )?;
+    settings_choice("locale.language", &settings.locale.language, &["en", "fa"])?;
+    settings_choice(
+        "locale.direction",
+        &settings.locale.direction,
+        &["auto", "ltr", "rtl"],
+    )?;
+    if settings.window.tray_actions.len() > 8 {
+        return Err(DaemonError::invalid(
+            "settings.window.tray_actions may contain at most 8 actions",
+        ));
+    }
+    let mut seen_actions = BTreeSet::new();
+    for action in &settings.window.tray_actions {
+        settings_choice(
+            "window.tray_actions",
+            action,
+            &["toggle_connection", "show", "profiles", "settings", "quit"],
+        )?;
+        if !seen_actions.insert(action) {
+            return Err(DaemonError::invalid(
+                "settings.window.tray_actions must not contain duplicates",
+            ));
+        }
+    }
+    settings_choice(
+        "connection.mode",
+        &settings.connection.mode,
+        ordonnanz_control::daemon::CONNECTION_MODES,
+    )?;
+    if !(1024..=65535).contains(&settings.connection.proxy_port) {
+        return Err(DaemonError::invalid(
+            "settings.connection.proxy_port must be between 1024 and 65535",
+        ));
+    }
+    if !(576..=9000).contains(&settings.connection.mtu) {
+        return Err(DaemonError::invalid(
+            "settings.connection.mtu must be between 576 and 9000",
+        ));
+    }
+    validate_tun_resources(settings)?;
+    if !(1..=4096).contains(&settings.connection.max_connections) {
+        return Err(DaemonError::invalid(
+            "settings.connection.max_connections must be between 1 and 4096",
+        ));
+    }
+    settings_choice(
+        "connection.ipv6_policy",
+        &settings.connection.ipv6_policy,
+        &["tunnel", "direct", "block"],
+    )?;
+    if settings.connection.windows_bypass_prefixes.len() > 128 {
+        return Err(DaemonError::invalid(
+            "settings.connection.windows_bypass_prefixes may contain at most 128 prefixes",
+        ));
+    }
+    let mut bypass_prefixes = BTreeSet::new();
+    for prefix in &settings.connection.windows_bypass_prefixes {
+        let Some((address, length)) = prefix.split_once('/') else {
+            return Err(DaemonError::invalid(
+                "settings.connection.windows_bypass_prefixes entries must be CIDR prefixes",
+            ));
+        };
+        let address: std::net::IpAddr = address.parse().map_err(|_| {
+            DaemonError::invalid(
+                "settings.connection.windows_bypass_prefixes contains an invalid address",
+            )
+        })?;
+        let length: u8 = length.parse().map_err(|_| {
+            DaemonError::invalid(
+                "settings.connection.windows_bypass_prefixes contains an invalid prefix length",
+            )
+        })?;
+        let max = if address.is_ipv4() { 32 } else { 128 };
+        if length == 0 || length > max {
+            return Err(DaemonError::invalid(
+                "settings.connection.windows_bypass_prefixes prefix length is out of range",
+            ));
+        }
+        if !bypass_prefixes.insert(prefix.clone()) {
+            return Err(DaemonError::invalid(
+                "settings.connection.windows_bypass_prefixes must not contain duplicates",
+            ));
+        }
+    }
+    let testing = &settings.testing;
+    if testing.url.is_empty() || testing.url.len() > 512 {
+        return Err(DaemonError::invalid(
+            "settings.testing.url must be 1 to 512 characters",
+        ));
+    }
+    let parsed = reqwest::Url::parse(&testing.url)
+        .map_err(|_| DaemonError::invalid("settings.testing.url must be a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(DaemonError::invalid(
+            "settings.testing.url must be an http or https URL with a host",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DaemonError::invalid(
+            "settings.testing.url must not embed credentials",
+        ));
+    }
+    if !(1..=120).contains(&testing.timeout_secs) {
+        return Err(DaemonError::invalid(
+            "settings.testing.timeout_secs must be between 1 and 120",
+        ));
+    }
+    if !(1..=32).contains(&testing.concurrency) {
+        return Err(DaemonError::invalid(
+            "settings.testing.concurrency must be between 1 and 32",
+        ));
+    }
+    if testing.service_checks.len() > 16 {
+        return Err(DaemonError::invalid(
+            "settings.testing.service_checks may contain at most 16 checks",
+        ));
+    }
+    let mut seen_checks = BTreeSet::new();
+    for check in &testing.service_checks {
+        settings_choice(
+            "testing.service_checks",
+            check,
+            &["dns", "stun", "canary", "latency", "exit_ip", "services"],
+        )?;
+        if !seen_checks.insert(check) {
+            return Err(DaemonError::invalid(
+                "settings.testing.service_checks must not contain duplicates",
+            ));
+        }
+    }
+    let subscriptions = &settings.subscriptions;
+    validate_subscription_interval(subscriptions.interval_secs)?;
+    if subscriptions.hwid.len() > 256 || subscriptions.hwid.chars().any(char::is_control) {
+        return Err(DaemonError::invalid(
+            "settings.subscriptions.hwid must be at most 256 characters without control characters",
+        ));
+    }
+    if subscriptions.custom_params.len() > 32 {
+        return Err(DaemonError::invalid(
+            "settings.subscriptions.custom_params may contain at most 32 entries",
+        ));
+    }
+    for (key, value) in &subscriptions.custom_params {
+        if key.is_empty()
+            || key.len() > 64
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err(DaemonError::invalid(
+                "settings.subscriptions.custom_params keys must be 1 to 64 ASCII identifier characters",
+            ));
+        }
+        if value.len() > 1024 || value.chars().any(char::is_control) {
+            return Err(DaemonError::invalid(
+                "settings.subscriptions.custom_params values must be at most 1024 characters without control characters",
+            ));
+        }
+    }
+    settings_choice(
+        "logging.level",
+        &settings.logging.level,
+        &["trace", "debug", "info", "warn", "error"],
+    )?;
+    if settings.logging.hide_lines.len() > 512
+        || settings.logging.hide_lines.chars().any(char::is_control)
+    {
+        return Err(DaemonError::invalid(
+            "settings.logging.hide_lines must be at most 512 characters without control characters",
+        ));
+    }
+    if !(100..=100_000).contains(&settings.logging.max_lines) {
+        return Err(DaemonError::invalid(
+            "settings.logging.max_lines must be between 100 and 100000",
+        ));
+    }
+    let integrations = &settings.integrations;
+    if !(1024..=65535).contains(&integrations.api_port) {
+        return Err(DaemonError::invalid(
+            "settings.integrations.api_port must be between 1024 and 65535",
+        ));
+    }
+    if !integrations.api_path.starts_with('/')
+        || integrations.api_path.len() > 128
+        || integrations.api_path.chars().any(char::is_control)
+    {
+        return Err(DaemonError::invalid(
+            "settings.integrations.api_path must start with / and be at most 128 characters",
+        ));
+    }
+    if integrations.remote_bind {
+        return Err(DaemonError::invalid(
+            "settings.integrations.remote_bind is not supported; the control API is local-only",
+        ));
+    }
+    settings_choice(
+        "updates.channel",
+        &settings.updates.channel,
+        &["stable", "beta"],
+    )?;
+    let surfaces = &settings.native_surfaces;
+    if surfaces.target_profile.len() > 128
+        || surfaces.target_profile.chars().any(char::is_control)
+        || (surfaces.target_profile.trim().is_empty() && !surfaces.target_profile.is_empty())
+    {
+        return Err(DaemonError::invalid(
+            "settings.native_surfaces.target_profile must be empty or at most 128 characters without control characters",
+        ));
+    }
+    if !(5..=60).contains(&surfaces.refresh_minutes) {
+        return Err(DaemonError::invalid(
+            "settings.native_surfaces.refresh_minutes must be between 5 and 60",
+        ));
+    }
+    if !matches!(
+        surfaces.widget_icon.as_str(),
+        "app" | "shield" | "lock" | "globe" | "network" | "bolt" | "moon" | "custom"
+    ) {
+        return Err(DaemonError::invalid(
+            "settings.native_surfaces.widget_icon must be app, shield, lock, globe, network, bolt, moon or custom",
+        ));
+    }
+    let shortcuts = &settings.shortcuts;
+    if shortcuts.bindings.len() > 128 {
+        return Err(DaemonError::invalid(
+            "settings.shortcuts.bindings may contain at most 128 actions",
+        ));
+    }
+    let mut effective = ordonnanz_control::daemon::default_shortcut_bindings();
+    for (action, chord) in &shortcuts.bindings {
+        if action.is_empty()
+            || action.len() > 64
+            || !action.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'-' | b'_')
+            })
+        {
+            return Err(DaemonError::invalid(
+                "settings.shortcuts.bindings action ids must be 1 to 64 lowercase ASCII letters, digits, dots, dashes or underscores",
+            ));
+        }
+        if !ordonnanz_control::daemon::is_valid_shortcut_chord(chord) {
+            return Err(DaemonError::invalid(format!(
+                "settings.shortcuts.bindings.{action} must be empty or modifiers ctrl, alt, shift, meta in that order followed by a key (for example ctrl+shift+c)"
+            )));
+        }
+        effective.insert(action.clone(), chord.clone());
+    }
+    let mut seen_chords: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (action, chord) in &effective {
+        if chord.is_empty() {
+            continue;
+        }
+        let context = shortcut_context(action).to_string();
+        let seen = seen_chords.entry(context).or_default();
+        if let Some(previous) = seen.insert(chord.clone(), action.clone()) {
+            let reported = if shortcuts.bindings.contains_key(action) {
+                action.as_str()
+            } else {
+                previous.as_str()
+            };
+            let other = if reported == action.as_str() {
+                previous.as_str()
+            } else {
+                action.as_str()
+            };
+            return Err(DaemonError::invalid(format!(
+                "settings.shortcuts.bindings.{reported} duplicates the shortcut chord already assigned to {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Shortcut runtime context: desktop globals, terminal dashboard, or one page screen.
+fn shortcut_context(action: &str) -> &str {
+    if let Some(rest) = action.strip_prefix("page.") {
+        rest.split('.').next().unwrap_or("page")
+    } else if action.starts_with("desktop.") {
+        "desktop"
+    } else if action.starts_with("tui.") {
+        "terminal"
+    } else {
+        "other"
+    }
+}
+
+/// Honest capability for Linux app-managed profiles (ADR-0023).
+///
+/// Linux profiles are ordonnanz profiles activated through the helper/TUN path; no
+/// NetworkManager VPN plugin is shipped. The flag is true only on Linux when the helper
+/// path is configured in this daemon session and at least one profile exists, and otherwise
+/// carries an actionable, secret-free explanation.
+fn linux_profile_capability(profile_count: usize, helper_configured: bool) -> CapabilityView {
+    if !cfg!(target_os = "linux") {
+        return CapabilityView {
+            key: "connection.linux_profile".to_string(),
+            supported: false,
+            detail: "Linux app-managed profiles are only available on Linux; macOS native profiles use connection.native_vpn".to_string(),
+        };
+    }
+    if !helper_configured {
+        return CapabilityView {
+            key: "connection.linux_profile".to_string(),
+            supported: false,
+            detail: "Linux helper/TUN is not configured in this daemon session; start ordonnanzd with the installed helper socket/service. Profiles are app-managed by ordonnanz and do not appear in NetworkManager VPN menus".to_string(),
+        };
+    }
+    if profile_count == 0 {
+        return CapabilityView {
+            key: "connection.linux_profile".to_string(),
+            supported: false,
+            detail: "No ordonnanz profiles are configured yet; add or import a profile. Linux profiles are app-managed by ordonnanz and do not appear in NetworkManager VPN menus".to_string(),
+        };
+    }
+    CapabilityView {
+        key: "connection.linux_profile".to_string(),
+        supported: true,
+        detail: format!(
+            "{profile_count} app-managed Linux profile(s) ready; profiles are managed by ordonnanz and do not appear in GNOME/KDE NetworkManager VPN menus (no NetworkManager plugin is installed)"
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn system_proxy_capability() -> CapabilityView {
+    CapabilityView {
+        key: "connection.system_proxy".to_string(),
+        supported: true,
+        detail: "macOS system proxy via networksetup (HTTP, HTTPS and SOCKS) on the active default-route service with snapshot restore".to_string(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn system_proxy_capability() -> CapabilityView {
+    use ordonnanz_platform::linux_resolver::SystemResolverRunner;
+    use ordonnanz_platform::linux_system_proxy::ProxyBackend;
+
+    let session = linux_desktop_session();
+    match session.detect_backend(&SystemResolverRunner) {
+        Ok(ProxyBackend::Gnome) => CapabilityView {
+            key: "connection.system_proxy".to_string(),
+            supported: true,
+            detail: "Linux GNOME system proxy via gsettings (HTTP, HTTPS and SOCKS) with snapshot restore".to_string(),
+        },
+        Ok(ProxyBackend::Kde) => CapabilityView {
+            key: "connection.system_proxy".to_string(),
+            supported: true,
+            detail: "Linux KDE Plasma system proxy via kioslaverc (HTTP, HTTPS and SOCKS) with snapshot restore".to_string(),
+        },
+        Err(error) => CapabilityView {
+            key: "connection.system_proxy".to_string(),
+            supported: false,
+            detail: error.to_string(),
+        },
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn system_proxy_capability() -> CapabilityView {
+    match ordonnanz_platform::windows_system_proxy::check_current_user_support() {
+        Ok(()) => CapabilityView {
+            key: "connection.system_proxy".to_string(),
+            supported: true,
+            detail: "Windows per-user system proxy via WinINET (HTTP, HTTPS and SOCKS) with registry snapshot/restore, readback verification and PAC/auto-detect preservation; WinHTTP-only apps that ignore WinINET are not redirected".to_string(),
+        },
+        Err(error) => CapabilityView {
+            key: "connection.system_proxy".to_string(),
+            supported: false,
+            detail: format!(
+                "Windows system proxy is unavailable: {error}. Use local-proxy mode or configure proxy settings manually; machine-wide proxy policy is never overwritten."
+            ),
+        },
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn system_proxy_capability() -> CapabilityView {
+    CapabilityView {
+        key: "connection.system_proxy".to_string(),
+        supported: false,
+        detail: "system-proxy OS integration is available on macOS, Windows and Linux GNOME/KDE; other platforms remain unimplemented".to_string(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_tools_status() -> (bool, String) {
+    const IP_CANDIDATES: &[&str] = &["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"];
+    const NFT_CANDIDATES: &[&str] = &["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
+    let ip = IP_CANDIDATES.iter().any(|path| Path::new(path).is_file());
+    let nft = NFT_CANDIDATES.iter().any(|path| Path::new(path).is_file());
+    let mut missing = Vec::new();
+    if !ip {
+        missing.push("ip (iproute2)");
+    }
+    if !nft {
+        missing.push("nft (nftables)");
+    }
+    if missing.is_empty() {
+        (true, "ip and nft are available".to_string())
+    } else {
+        (false, format!("missing {}", missing.join(" and ")))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_init_status() -> (bool, String) {
+    if Path::new("/run/systemd/system").is_dir() {
+        (
+            true,
+            "systemd detected: user daemon plus dedicated ordonnanz-helper system service; helper authorization uses polkit when the peer uid differs".to_string(),
+        )
+    } else if Path::new("/sbin/openrc-run").is_file() || Path::new("/usr/sbin/openrc-run").is_file()
+    {
+        (
+            true,
+            "OpenRC detected (Alpine style): dedicated ordonnanz daemon and ordonnanz-helper users; helper uses file capabilities or an explicit documented root fallback, and polkit is optional. Alpine ships CLI/daemon/helper/server/MCP only, not the desktop GUI.".to_string(),
+        )
+    } else {
+        (
+            false,
+            "No supported init system detected (systemd or OpenRC); start ordonnanzd and ordonnanz-helper manually or use local-proxy mode".to_string(),
+        )
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_tools_status() -> (bool, String) {
+    (false, "Linux tools are only checked on Linux".to_string())
+}
+
+fn app_attribution_detail() -> String {
+    if cfg!(target_os = "macos") {
+        "Best-effort app attribution reads macOS process and socket tables; unresolved sockets or permission failures stay Unknown app instead of being guessed.".to_string()
+    } else if cfg!(target_os = "linux") {
+        "Best-effort app attribution reads Linux /proc socket and process tables; hidden processes, permission failures or missing sockets stay Unknown app instead of being guessed.".to_string()
+    } else if cfg!(target_os = "windows") {
+        "Best-effort app attribution reads Windows IP Helper TCP/UDP owner tables and executable image paths; protected processes, permission failures or missing sockets stay Unknown app instead of being guessed.".to_string()
+    } else {
+        "App attribution is not available on this platform; flows stay Unknown app with an explicit attribution state.".to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_helper_capability() -> CapabilityView {
+    use ordonnanz_platform::windows::SystemRunner;
+    use ordonnanz_platform::windows_helper::{HelperServiceManager, HelperServiceStatus};
+    let status = HelperServiceManager::new(SystemRunner)
+        .status()
+        .map_err(|error| redact(&error.to_string()));
+    match status {
+        Ok(HelperServiceStatus::Running) => CapabilityView {
+            key: "connection.windows_helper".to_string(),
+            supported: true,
+            detail: "Windows helper service is installed and running; the one-time administrator setup is complete and reconnects reuse the service without another UAC prompt. Standard TUN uses the helper-owned Wintun adapter over the owner-ACL helper pipes.".to_string(),
+        },
+        Ok(HelperServiceStatus::Stopped) => CapabilityView {
+            key: "connection.windows_helper".to_string(),
+            supported: false,
+            detail: "Windows helper service is installed but stopped. Open Permissions and choose Start Windows helper (Windows shows its native administrator prompt), then retry; TUN modes stay disabled until the service is running.".to_string(),
+        },
+        Ok(HelperServiceStatus::Missing) => CapabilityView {
+            key: "connection.windows_helper".to_string(),
+            supported: false,
+            detail: "Windows helper service is not installed. Open Permissions and choose Install Windows helper once (Windows asks for administrator approval natively); later reconnects and updates reuse the service. Until then TUN modes are unavailable and local-proxy/system-proxy modes stay usable.".to_string(),
+        },
+        Err(detail) => CapabilityView {
+            key: "connection.windows_helper".to_string(),
+            supported: false,
+            detail: format!(
+                "Windows helper service status could not be read: {detail}. No request data or secrets are logged."
+            ),
+        },
+    }
+}
+
+fn settings_capabilities(
+    ne_ipc_available: bool,
+    tun_helper_available: bool,
+    profile_count: usize,
+) -> Vec<CapabilityView> {
+    let mut capabilities = vec![
+        CapabilityView {
+            key: "security.post_quantum_kex".into(), supported: true,
+            detail: "Hybrid key exchange is available on supported TLS, QUIC and native VLESS paths.".into(),
+        },
+        CapabilityView {
+            key: "security.post_quantum_auth".into(), supported: true,
+            detail: "ML-DSA-65 server signatures are supported by native pinned TLS and REALITY when configured.".into(),
+        },
+        CapabilityView {
+            key: "security.vless_encryption".into(), supported: true,
+            detail: "Native 1-RTT VLESS Encryption is available with one provider public key.".into(),
+        },
+        CapabilityView {
+            key: "security.quic_pq_kex".into(), supported: true,
+            detail: "Supported QUIC outbounds can negotiate X25519 with ML-KEM-768.".into(),
+        },
+        CapabilityView {
+            key: "appearance.theme_packs".to_string(),
+            supported: true,
+            detail: "System, Daylight, Midnight, Frost and High contrast theme choices".to_string(),
+        },
+        CapabilityView {
+            key: "locale.rtl".to_string(),
+            supported: true,
+            detail: "English and Persian with mirrored layout direction".to_string(),
+        },
+        CapabilityView {
+            key: "visibility.app_attribution".to_string(),
+            supported: ordonnanz_platform::attribution::attribution_supported(),
+            detail: app_attribution_detail(),
+        },
+        CapabilityView {
+            key: "window.tray".to_string(),
+            supported: true,
+            detail: "tray and menu-bar actions are stored for the desktop shell".to_string(),
+        },
+        CapabilityView {
+            key: "connection.tun".to_string(),
+            supported: if cfg!(target_os = "linux") {
+                let (tools_ok, _) = linux_tools_status();
+                tun_helper_available && tools_ok
+            } else if cfg!(target_os = "windows") {
+                tun_helper_available
+            } else {
+                cfg!(target_os = "macos") && tun_helper_available
+            },
+            detail: if cfg!(target_os = "linux") {
+                let (tools_ok, tools_detail) = linux_tools_status();
+                if !tun_helper_available {
+                    "Linux helper socket is not configured in this daemon session; start ordonnanzd with the installed helper service/socket".to_string()
+                } else if !tools_ok {
+                    format!("Linux helper requires iproute2 and nftables: {tools_detail}")
+                } else {
+                    "Linux helper and TUN path ready; peer authorization uses SO_PEERCRED plus polkit org.ordonnanz.helper.manage (the first approval is remembered for your user)".to_string()
+                }
+            } else if cfg!(target_os = "macos") && tun_helper_available {
+                "macOS privileged utun helper available; install it once with administrator authorization, then reuse it across connections".to_string()
+            } else if cfg!(target_os = "macos") {
+                "macOS TUN helper is not configured in this daemon session; use system-proxy mode".to_string()
+            } else if cfg!(target_os = "windows") && tun_helper_available {
+                "Windows TUN is ready for standard tun and tun+local-proxy modes with the helper-owned Wintun adapter, owner-ACL helper pipe and persistent WFP fail-closed outbound guard; split-route/split/strict DNS and native VPN profile modes remain capability-gated; system proxy is reported separately by connection.system_proxy".to_string()
+            } else if cfg!(target_os = "windows") {
+                "Windows TUN helper pipe is not configured in this daemon session; start ordonnanzd with --helper-socket pointing at the installed helper pipe and install the helper service once".to_string()
+            } else {
+                "TUN is available with the Linux helper or the macOS Network Extension provider".to_string()
+            },
+        },
+        CapabilityView {
+            key: "connection.native_vpn".to_string(),
+            supported: cfg!(target_os = "macos") && ne_ipc_available,
+            detail: if cfg!(target_os = "macos") && ne_ipc_available {
+                "Native macOS VPN profiles use the signed Network Extension system extension; set it up on the Permissions page".to_string()
+            } else if cfg!(target_os = "macos") {
+                "Start the macOS desktop host so ordonnanzd has the Network Extension IPC configured".to_string()
+            } else {
+                "Native macOS VPN profiles are only available on macOS; Linux profiles are app-managed (connection.linux_profile) and do not appear in NetworkManager VPN menus".to_string()
+            },
+        },
+        system_proxy_capability(),
+        linux_profile_capability(profile_count, tun_helper_available),
+        CapabilityView {
+            key: "connection.allow_insecure_tls".to_string(),
+            supported: true,
+            detail: "stored preference; only applies where a profile explicitly allows insecure TLS".to_string(),
+        },
+        CapabilityView {
+            key: "integrations.remote_bind".to_string(),
+            supported: false,
+            detail: "the control API is local-only; remote binding requires TLS and authentication and is refused".to_string(),
+        },
+        CapabilityView {
+            key: "updates.auto_check".to_string(),
+            supported: true,
+            detail: "preference stored for the desktop updater".to_string(),
+        },
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        let (tools_ok, tools_detail) = linux_tools_status();
+        let (init_ok, init_detail) = linux_init_status();
+        capabilities.push(CapabilityView {
+            key: "connection.linux_helper".to_string(),
+            supported: tun_helper_available,
+            detail: if tun_helper_available {
+                "Linux helper socket configured; SO_PEERCRED plus polkit org.ordonnanz.helper.manage authorize peers; the first approval is remembered for that user in /var/lib/ordonnanz-helper/authorized-uids so reconnects and disconnects do not prompt again; no setuid/sudo fallback".to_string()
+            } else {
+                "Linux helper is not configured in this daemon session; install the distro package and start the helper service, or use system-proxy/local-proxy mode".to_string()
+            },
+        });
+        capabilities.push(CapabilityView {
+            key: "connection.linux_tools".to_string(),
+            supported: tools_ok,
+            detail: format!("Required network tools: {tools_detail}"),
+        });
+        capabilities.push(CapabilityView {
+            key: "connection.linux_init".to_string(),
+            supported: init_ok,
+            detail: format!("{init_detail}. Auto-start/service control stays with the init system; no GUI autostart toggle is installed"),
+        });
+        capabilities.push(CapabilityView {
+            key: "connection.linux_dns".to_string(),
+            supported: tun_helper_available,
+            detail: "DNS capture uses the helper's nftables port-53/853 redirect to the tunnel gateway 10.0.0.1, so the unprivileged daemon does not prompt for resolver admin auth; a root-run daemon can also configure systemd-resolved, openresolv/resolvconf or a snapshotted /etc/resolv.conf with readback/restore".to_string(),
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        capabilities.push(windows_helper_capability());
+        capabilities.push(CapabilityView {
+            key: "connection.windows_wfp".to_string(),
+            supported: tun_helper_available,
+            detail: if tun_helper_available {
+                "The Windows helper owns a persistent Windows Filtering Platform sublayer with default outbound IPv4/IPv6 blocks, loopback/DHCP/Wintun permits and explicit server/direct permits; Windows Firewall profile defaults are not changed and stale owned filters are reconciled on startup/repair".to_string()
+            } else {
+                "Windows WFP guard needs the helper service configured in this daemon session; start ordonnanzd with the installed helper pipe".to_string()
+            },
+        });
+        capabilities.push(CapabilityView {
+            key: "connection.windows_bypass_prefixes".to_string(),
+            supported: tun_helper_available,
+            detail: "Optional OS prefix bypass (up to 128 IPv4/IPv6 CIDR prefixes, off by default) routes listed destinations outside the Wintun tunnel; bypassed flows are not captured or shown in the flow ledger and large lists can slow route changes".to_string(),
+        });
+        capabilities.push(CapabilityView {
+            key: "connection.windows_strict_route".to_string(),
+            supported: tun_helper_available,
+            detail: "Strict route defaults on: WFP blocks non-permitted outbound DNS and DNS-over-TLS (ports 53/853) outside loopback and ordonnanz paths; DNS-over-HTTPS on port 443 is not covered. Turning it off is explicit and may allow DNS leaks".to_string(),
+        });
+    }
+    capabilities.sort_by(|left, right| left.key.cmp(&right.key));
+    capabilities
+}
+
+fn settings_response(
+    settings: &SettingsDocument,
+    ne_ipc_available: bool,
+    tun_helper_available: bool,
+    profile_count: usize,
+) -> SettingsResponse {
+    SettingsResponse {
+        settings: settings.clone(),
+        capabilities: settings_capabilities(ne_ipc_available, tun_helper_available, profile_count),
+    }
+}
+
+fn validate_test_url(raw: &str) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(DaemonError::invalid("test URL is empty or too long"));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| DaemonError::invalid("test URL is not a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(DaemonError::invalid(
+            "test URL must be an http or https URL with a host",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(DaemonError::invalid("test URL must not embed credentials"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_udp_test_url(raw: &str) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(DaemonError::invalid("test URL is empty or too long"));
+    }
+    let Some(rest) = trimmed.strip_prefix("udp://") else {
+        return Err(DaemonError::invalid(
+            "UDP speed test URL must use udp://host:port",
+        ));
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return Err(DaemonError::invalid(
+            "UDP speed test URL must use udp://host:port",
+        ));
+    };
+    if host.trim().is_empty() || port.parse::<u16>().ok().filter(|port| *port > 0).is_none() {
+        return Err(DaemonError::invalid(
+            "UDP speed test URL must use udp://host:port",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_test_request(
+    settings: &SettingsDocument,
+    request: TestRequest,
+) -> Result<TestRequest, DaemonError> {
+    let kind = request.kind.trim().to_ascii_lowercase();
+    if !matches!(
+        kind.as_str(),
+        "url"
+            | "latency"
+            | "ping"
+            | "exit_ip"
+            | "speed"
+            | "tcp_download"
+            | "tcp_upload"
+            | "udp_download"
+            | "udp_upload"
+            | "dns"
+            | "services"
+            | "compound"
+    ) {
+        return Err(DaemonError::invalid(
+            "test kind must be url, latency, ping, exit_ip, speed, tcp_download, tcp_upload, udp_download, udp_upload, dns, services or compound",
+        ));
+    }
+    let timeout_secs = request
+        .timeout_secs
+        .unwrap_or(settings.testing.timeout_secs);
+    if !(1..=120).contains(&timeout_secs) {
+        return Err(DaemonError::invalid(
+            "test timeout_secs must be between 1 and 120",
+        ));
+    }
+    let url = if matches!(kind.as_str(), "url" | "latency" | "ping" | "compound") {
+        let raw = request
+            .url
+            .clone()
+            .unwrap_or_else(|| settings.testing.url.clone());
+        Some(validate_test_url(&raw)?)
+    } else if matches!(kind.as_str(), "udp_download" | "udp_upload") {
+        request
+            .url
+            .as_deref()
+            .map(validate_udp_test_url)
+            .transpose()?
+    } else if kind == "dns"
+        && request
+            .url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("udp://"))
+    {
+        let address = request.url.as_deref().unwrap_or_default();
+        let authority = address.trim_start_matches("udp://");
+        if authority
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .is_none_or(|socket| socket.port() == 0)
+        {
+            return Err(DaemonError::invalid(
+                "custom DNS resolver must use udp://IP:port",
+            ));
+        }
+        Some(address.to_string())
+    } else {
+        request.url.as_deref().map(validate_test_url).transpose()?
+    };
+    let services = if matches!(kind.as_str(), "services" | "compound") {
+        let source = if request.services.is_empty() {
+            settings.testing.service_checks.clone()
+        } else {
+            request
+                .services
+                .iter()
+                .map(|name| name.trim().to_ascii_lowercase())
+                .collect()
+        };
+        if source.len() > 16 {
+            return Err(DaemonError::invalid(
+                "test services may contain at most 16 checks",
+            ));
+        }
+        for name in &source {
+            if !matches!(
+                name.as_str(),
+                "dns" | "stun" | "canary" | "latency" | "exit_ip" | "services"
+            ) {
+                return Err(DaemonError::invalid(
+                    "test services contains an unsupported check name",
+                ));
+            }
+        }
+        source
+    } else {
+        Vec::new()
+    };
+    if let Some(profile) = &request.profile {
+        if profile.trim().is_empty()
+            || !matches!(
+                kind.as_str(),
+                "url"
+                    | "latency"
+                    | "ping"
+                    | "dns"
+                    | "tcp_download"
+                    | "tcp_upload"
+                    | "udp_download"
+                    | "udp_upload"
+            )
+        {
+            return Err(DaemonError::invalid(
+                "select a profile and use a supported profile test",
+            ));
+        }
+    }
+    Ok(TestRequest {
+        profile: request.profile,
+        kind,
+        url,
+        timeout_secs: Some(timeout_secs),
+        services,
+    })
+}
+
+fn validate_outbound_test_request(
+    request: OutboundTestRequest,
+) -> Result<(String, u16, Duration), DaemonError> {
+    let server = request.server.trim().to_string();
+    if server.is_empty() {
+        return Err(DaemonError::invalid("server is required"));
+    }
+    if server.len() > 253
+        || server.chars().any(|character| {
+            character.is_control() || character.is_whitespace() || character == '/'
+        })
+    {
+        return Err(DaemonError::invalid(
+            "server must be a hostname or IP address without a scheme or path",
+        ));
+    }
+    if request.port == 0 {
+        return Err(DaemonError::invalid("port must be between 1 and 65535"));
+    }
+    let timeout_secs = request.timeout_secs.unwrap_or(5);
+    if !(1..=10).contains(&timeout_secs) {
+        return Err(DaemonError::invalid(
+            "outbound test timeout_secs must be between 1 and 10",
+        ));
+    }
+    Ok((server, request.port, Duration::from_secs(timeout_secs)))
+}
+
+fn test_job_view(job: &TestJob) -> TestJobView {
+    TestJobView {
+        id: job.id,
+        kind: job.request.kind.clone(),
+        status: job.status.clone(),
+        created_at: job.created_at,
+        started_at: job.started_at,
+        finished_at: job.finished_at,
+        result: job.result.clone(),
+        error: job.error.clone(),
+    }
+}
+
+fn test_list(state: &ControlState) -> TestListResponse {
+    TestListResponse {
+        jobs: state.test_jobs.iter().map(test_job_view).collect(),
+        concurrency: state.settings.testing.concurrency,
+    }
+}
+
+#[derive(Debug)]
+struct TestOutcome {
+    status: &'static str,
+    result: Option<TestResultView>,
+    error: Option<String>,
+}
+
+impl TestOutcome {
+    fn pass(result: TestResultView) -> Self {
+        Self {
+            status: "pass",
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn fail(result: TestResultView, error: String) -> Self {
+        Self {
+            status: "fail",
+            result: Some(result),
+            error: Some(error),
+        }
+    }
+
+    fn unknown(message: String) -> Self {
+        Self {
+            status: "unknown",
+            result: None,
+            error: Some(message),
+        }
+    }
+
+    fn cancelled() -> Self {
+        Self {
+            status: "cancelled",
+            result: None,
+            error: Some("cancelled".to_string()),
+        }
+    }
+
+    fn detail(&self) -> String {
+        self.result
+            .as_ref()
+            .map(|result| result.detail.clone())
+            .or_else(|| self.error.clone())
+            .unwrap_or_default()
+    }
+}
+
+async fn perform_url_test(url: &str, outbound: Option<&OutboundConfig>) -> TestOutcome {
+    perform_http_test(url, "GET", outbound).await
+}
+
+/// Send a health probe through the supplied connector and report only success or failure.
+pub(crate) async fn probe_outbound_http(
+    url: &str,
+    method: &str,
+    outbound: &OutboundConfig,
+) -> bool {
+    perform_http_test(url, method, Some(outbound)).await.status == "pass"
+}
+
+async fn perform_http_test(
+    url: &str,
+    method: &str,
+    outbound: Option<&OutboundConfig>,
+) -> TestOutcome {
+    let Some(outbound) = outbound else {
+        return TestOutcome::unknown(
+            "no active tunnel outbound; connect a profile first".to_string(),
+        );
+    };
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return TestOutcome::unknown("Invalid test URL".into());
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return TestOutcome::unknown("Use an HTTP or HTTPS URL without credentials".into());
+    }
+    let Some(authority) = parsed.host_str() else {
+        return TestOutcome::unknown("Missing test host".into());
+    };
+    let host = authority.trim_start_matches('[').trim_end_matches(']');
+    let Ok(target_host) = host_from_text(host) else {
+        return TestOutcome::unknown("Invalid test host".into());
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let started = Instant::now();
+    let Ok(mut io) = connect_outbound(outbound, Target::new(target_host, port)).await else {
+        return TestOutcome::unknown(
+            "Profile dial failed. Check the server and profile settings.".into(),
+        );
+    };
+    let connect_ms = elapsed_ms(started);
+    let failure = |reason: &str| {
+        TestOutcome::fail(
+            TestResultView {
+                connect_ms: Some(connect_ms),
+                detail: format!("TCP ping {connect_ms} ms · {reason}"),
+                ..TestResultView::default()
+            },
+            reason.to_string(),
+        )
+    };
+    let mut https_detail = String::new();
+    if parsed.scheme() == "https" {
+        let require_hybrid = outbound
+            .tls()
+            .is_some_and(|tls| tls.require_hybrid_key_exchange);
+        match ordonnanz_client_core::outbound::secure_https_stream_with_policy(
+            io,
+            host,
+            require_hybrid,
+        )
+        .await
+        {
+            Ok((stream, group)) => {
+                io = stream;
+                https_detail = format!(" · {}", crate::http_security::exchange_detail(group));
+            }
+            Err(_) if require_hybrid => {
+                return failure("HTTPS handshake failed with hybrid key exchange required");
+            }
+            Err(_) => return failure("HTTPS handshake or certificate verification failed"),
+        }
+    }
+    let authority = match parsed.port() {
+        Some(port) => format!("{authority}:{port}"),
+        None => authority.to_owned(),
+    };
+    let mut path = parsed.path().to_string();
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: ordonnanz-test/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    if io.write_all(request.as_bytes()).await.is_err() || io.flush().await.is_err() {
+        return failure("Could not send the HTTP request");
+    }
+    // Stop at the final response headers. A large or streaming body must not inflate latency.
+    let mut head = Vec::new();
+    let mut buffer = [0_u8; 2048];
+    let mut received = 0;
+    let status = loop {
+        if let Some(end) = head.windows(4).position(|part| part == b"\r\n\r\n") {
+            let line = String::from_utf8_lossy(&head[..end]);
+            let mut fields = line.lines().next().unwrap_or_default().split_whitespace();
+            if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+                return failure("Invalid HTTP response");
+            }
+            let Some(status) = fields
+                .next()
+                .filter(|code| code.len() == 3)
+                .and_then(|code| code.parse::<u16>().ok())
+                .filter(|code| (100..600).contains(code))
+            else {
+                return failure("Invalid HTTP status");
+            };
+            if status >= 200 || status == 101 {
+                break status;
+            }
+            head.drain(..end + 4);
+            continue;
+        }
+        let Ok(read) = io.read(&mut buffer).await else {
+            return failure("Could not read the HTTP response");
+        };
+        received += read;
+        if read == 0 || received > 65_536 {
+            return failure("Missing or oversized HTTP response headers");
+        }
+        head.extend_from_slice(&buffer[..read]);
+    };
+    let latency_ms = elapsed_ms(started);
+    let result = TestResultView {
+        connect_ms: Some(connect_ms),
+        latency_ms: Some(latency_ms),
+        status_code: Some(status),
+        detail: format!(
+            "TCP ping {connect_ms} ms · HTTP {status} in {latency_ms} ms{https_detail}"
+        ),
+        ..TestResultView::default()
+    };
+    if (200..400).contains(&status) {
+        TestOutcome::pass(result)
+    } else {
+        let error = format!("test endpoint answered HTTP {status}");
+        TestOutcome::fail(result, error)
+    }
+}
+
+const DEFAULT_TCP_DOWNLOAD_URL: &str = "http://speed.cloudflare.com/__down?bytes=4000000";
+const DEFAULT_TCP_UPLOAD_URL: &str = "http://speed.cloudflare.com/__up";
+const TCP_DOWNLOAD_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+const TCP_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
+const UDP_ECHO_PACKETS: usize = 64;
+const UDP_ECHO_PAYLOAD_BYTES: usize = 1024;
+
+fn host_from_text(host: &str) -> Result<Host, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        Ok(match ip {
+            IpAddr::V4(address) => Host::Ipv4(address),
+            IpAddr::V6(address) => Host::Ipv6(address),
+        })
+    } else if host.is_empty() {
+        Err("URL has no host".to_string())
+    } else {
+        Ok(Host::Domain(host.to_string()))
+    }
+}
+
+fn parse_http_target(url: &str) -> Result<(Host, u16, String, String, String), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "invalid test URL".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "test URL has no host".to_string())?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let target_host = host_from_text(&host)?;
+    let mut path = parsed.path().to_string();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(query) = parsed.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    Ok((target_host, port, host, path, parsed.scheme().to_string()))
+}
+
+fn format_mbps(bytes: u64, elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs_f64().max(0.001);
+    format!("{:.2} Mbps", (bytes as f64 * 8.0) / seconds / 1_000_000.0)
+}
+
+fn format_transfer_bytes(bytes: u64) -> String {
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    if mib >= 1.0 {
+        format!("{mib:.2} MiB")
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn parse_http_status(headers: &str) -> Option<u16> {
+    headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+}
+
+fn header_content_length(headers: &str) -> Option<usize> {
+    headers.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+async fn perform_ping_test(url: &str, outbound: Option<&OutboundConfig>) -> TestOutcome {
+    let Some(outbound) = outbound else {
+        return TestOutcome::unknown(
+            "no active tunnel outbound; connect a profile first".to_string(),
+        );
+    };
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return TestOutcome::unknown("invalid test URL".to_string());
+    };
+    let Some(host) = parsed.host_str() else {
+        return TestOutcome::unknown("test URL has no host".to_string());
+    };
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let target_host = match host_from_text(host) {
+        Ok(host) => host,
+        Err(error) => return TestOutcome::unknown(error),
+    };
+    let target = Target::new(target_host, port);
+    let started = Instant::now();
+    match connect_outbound(outbound, target).await {
+        Ok(_) => {
+            let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            TestOutcome::pass(TestResultView {
+                latency_ms: Some(latency_ms),
+                detail: format!("TCP ping to {host}:{port} succeeded in {latency_ms} ms"),
+                ..TestResultView::default()
+            })
+        }
+        Err(error) => {
+            TestOutcome::unknown(format!("TCP ping failed: {}", redact(&error.to_string())))
+        }
+    }
+}
+
+async fn perform_tcp_download_test(
+    request: &TestRequest,
+    outbound: Option<&OutboundConfig>,
+) -> TestOutcome {
+    let Some(outbound) = outbound else {
+        return TestOutcome::unknown(
+            "no active tunnel outbound; connect a profile first".to_string(),
+        );
+    };
+    let url = request
+        .url
+        .as_deref()
+        .unwrap_or(DEFAULT_TCP_DOWNLOAD_URL)
+        .to_string();
+    let (target_host, port, host, path, scheme) = match parse_http_target(&url) {
+        Ok(parsed) => parsed,
+        Err(error) => return TestOutcome::unknown(error),
+    };
+    if scheme != "http" {
+        return TestOutcome::unknown(
+            "TCP download speed uses plain http:// speed endpoints".to_string(),
+        );
+    }
+    let mut io = match connect_outbound(outbound, Target::new(target_host, port)).await {
+        Ok(io) => io,
+        Err(error) => {
+            return TestOutcome::unknown(format!(
+                "tunnel dial failed: {}",
+                redact(&error.to_string())
+            ));
+        }
+    };
+    let request_bytes = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ordonnanz-test/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    let started = Instant::now();
+    if let Err(error) = io.write_all(request_bytes.as_bytes()).await {
+        return TestOutcome::unknown(format!(
+            "tunnel write failed: {}",
+            redact(&error.to_string())
+        ));
+    }
+    if let Err(error) = io.flush().await {
+        return TestOutcome::unknown(format!(
+            "tunnel flush failed: {}",
+            redact(&error.to_string())
+        ));
+    }
+    let mut response = Vec::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut header_end: Option<usize> = None;
+    let mut head_text = String::new();
+    let mut content_length: Option<usize> = None;
+    loop {
+        match io.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => {
+                response.extend_from_slice(&buffer[..read]);
+                if header_end.is_none() {
+                    if let Some(position) =
+                        response.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        header_end = Some(position + 4);
+                        head_text = String::from_utf8_lossy(&response[..position]).into_owned();
+                        content_length = header_content_length(&head_text);
+                    }
+                }
+                if let Some(end) = header_end {
+                    if content_length.is_some_and(|length| response.len() - end >= length) {
+                        break;
+                    }
+                    if response.len() - end >= TCP_DOWNLOAD_LIMIT_BYTES {
+                        break;
+                    }
+                }
+                if response.len() > TCP_DOWNLOAD_LIMIT_BYTES + 64 * 1024 {
+                    break;
+                }
+            }
+            Err(error) => {
+                return TestOutcome::unknown(format!(
+                    "tunnel read failed: {}",
+                    redact(&error.to_string())
+                ));
+            }
+        }
+    }
+    let elapsed = started.elapsed();
+    let Some(end) = header_end else {
+        return TestOutcome::unknown("download endpoint returned no HTTP headers".to_string());
+    };
+    let Some(status) = parse_http_status(&head_text) else {
+        return TestOutcome::unknown(
+            "download endpoint returned an invalid HTTP response".to_string(),
+        );
+    };
+    let downloaded = response.len().saturating_sub(end) as u64;
+    if !(200..400).contains(&status) {
+        return TestOutcome::fail(
+            TestResultView {
+                status_code: Some(status),
+                detail: format!("Download endpoint answered HTTP {status}"),
+                ..TestResultView::default()
+            },
+            format!("download endpoint answered HTTP {status}"),
+        );
+    }
+    if downloaded == 0 {
+        return TestOutcome::fail(
+            TestResultView {
+                status_code: Some(status),
+                detail: "Download endpoint returned an empty body".to_string(),
+                ..TestResultView::default()
+            },
+            "download endpoint returned an empty body".to_string(),
+        );
+    }
+    let bps = ((downloaded as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
+    TestOutcome::pass(TestResultView {
+        status_code: Some(status),
+        download_bps: Some(bps),
+        latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
+        detail: format!(
+            "TCP download {} in {} ms ({})",
+            format_transfer_bytes(downloaded),
+            elapsed.as_millis(),
+            format_mbps(downloaded, elapsed)
+        ),
+        ..TestResultView::default()
+    })
+}
+
+async fn perform_tcp_upload_test(
+    request: &TestRequest,
+    outbound: Option<&OutboundConfig>,
+) -> TestOutcome {
+    let Some(outbound) = outbound else {
+        return TestOutcome::unknown(
+            "no active tunnel outbound; connect a profile first".to_string(),
+        );
+    };
+    let url = request
+        .url
+        .as_deref()
+        .unwrap_or(DEFAULT_TCP_UPLOAD_URL)
+        .to_string();
+    let (target_host, port, host, path, scheme) = match parse_http_target(&url) {
+        Ok(parsed) => parsed,
+        Err(error) => return TestOutcome::unknown(error),
+    };
+    if scheme != "http" {
+        return TestOutcome::unknown(
+            "TCP upload speed uses plain http:// speed endpoints".to_string(),
+        );
+    }
+    let mut io = match connect_outbound(outbound, Target::new(target_host, port)).await {
+        Ok(io) => io,
+        Err(error) => {
+            return TestOutcome::unknown(format!(
+                "tunnel dial failed: {}",
+                redact(&error.to_string())
+            ));
+        }
+    };
+    let headers = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ordonnanz-test/0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {TCP_UPLOAD_BYTES}\r\nConnection: close\r\n\r\n"
+    );
+    let chunk = vec![0_u8; 64 * 1024];
+    let started = Instant::now();
+    if let Err(error) = io.write_all(headers.as_bytes()).await {
+        return TestOutcome::unknown(format!(
+            "tunnel write failed: {}",
+            redact(&error.to_string())
+        ));
+    }
+    let mut remaining = TCP_UPLOAD_BYTES;
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        if let Err(error) = io.write_all(&chunk[..take]).await {
+            return TestOutcome::unknown(format!(
+                "tunnel write failed: {}",
+                redact(&error.to_string())
+            ));
+        }
+        remaining -= take;
+    }
+    if let Err(error) = io.flush().await {
+        return TestOutcome::unknown(format!(
+            "tunnel flush failed: {}",
+            redact(&error.to_string())
+        ));
+    }
+    let mut response_head = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        match io.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => {
+                response_head.extend_from_slice(&buffer[..read]);
+                if response_head.len() >= 4096 {
+                    break;
+                }
+                if response_head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(error) => {
+                return TestOutcome::unknown(format!(
+                    "tunnel read failed: {}",
+                    redact(&error.to_string())
+                ));
+            }
+        }
+    }
+    let elapsed = started.elapsed();
+    let head_text = String::from_utf8_lossy(&response_head);
+    let Some(status) = parse_http_status(&head_text) else {
+        return TestOutcome::unknown("upload endpoint returned no valid HTTP response".to_string());
+    };
+    if !(200..400).contains(&status) {
+        return TestOutcome::fail(
+            TestResultView {
+                status_code: Some(status),
+                detail: format!("Upload endpoint answered HTTP {status}"),
+                ..TestResultView::default()
+            },
+            format!("upload endpoint answered HTTP {status}"),
+        );
+    }
+    let uploaded = TCP_UPLOAD_BYTES as u64;
+    let bps = ((uploaded as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
+    TestOutcome::pass(TestResultView {
+        status_code: Some(status),
+        upload_bps: Some(bps),
+        latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
+        detail: format!(
+            "TCP upload {} in {} ms ({})",
+            format_transfer_bytes(uploaded),
+            elapsed.as_millis(),
+            format_mbps(uploaded, elapsed)
+        ),
+        ..TestResultView::default()
+    })
+}
+
+fn parse_udp_echo_target(url: &str) -> Result<(Host, u16), String> {
+    let rest = url
+        .strip_prefix("udp://")
+        .ok_or_else(|| "UDP speed test URL must use udp://host:port".to_string())?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    let (host, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| "UDP speed test URL must use udp://host:port".to_string())?;
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port > 0)
+        .ok_or_else(|| "UDP speed test URL must use udp://host:port".to_string())?;
+    Ok((host_from_text(host)?, port))
+}
+
+const DEFAULT_UDP_STUN_HOST: &str = "stun.l.google.com";
+const DEFAULT_UDP_STUN_PORT: u16 = 19_302;
+const DEFAULT_UDP_STUN_PAYLOAD_BYTES: usize = 1024;
+
+fn stun_speed_request(index: u16, payload_bytes: usize) -> Vec<u8> {
+    let value_len = payload_bytes.saturating_sub(24).max(4);
+    let mut padded_len = value_len;
+    while !padded_len.is_multiple_of(4) {
+        padded_len += 1;
+    }
+    let attr_len = 4 + padded_len;
+    let mut message = vec![0_u8; 20];
+    message[0..2].copy_from_slice(&0x0001_u16.to_be_bytes());
+    message[2..4].copy_from_slice(&(attr_len as u16).to_be_bytes());
+    message[4..8].copy_from_slice(&0x2112_A442_u32.to_be_bytes());
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| u64::from(duration.subsec_nanos()));
+    message[8..16].copy_from_slice(&(nonce ^ u64::from(index)).to_be_bytes());
+    message[16..18].copy_from_slice(&index.to_be_bytes());
+    message[18] = 0x5a;
+    message[19] = 0xa5;
+    message.extend_from_slice(&0x8022_u16.to_be_bytes());
+    message.extend_from_slice(&(value_len as u16).to_be_bytes());
+    message.resize(message.len() + value_len, b'x');
+    while message.len() < 20 + attr_len {
+        message.push(0);
+    }
+    message
+}
+
+async fn perform_udp_speed_test(
+    request: &TestRequest,
+    outbound: Option<&OutboundConfig>,
+    upload: bool,
+) -> TestOutcome {
+    let Some(outbound) = outbound else {
+        return TestOutcome::unknown(
+            "no active tunnel outbound; connect a profile first".to_string(),
+        );
+    };
+    let custom_url = request.url.as_deref();
+    let (host, port) = if let Some(url) = custom_url {
+        match parse_udp_echo_target(url) {
+            Ok(target) => target,
+            Err(error) => return TestOutcome::unknown(error),
+        }
+    } else {
+        (
+            Host::Domain(DEFAULT_UDP_STUN_HOST.to_string()),
+            DEFAULT_UDP_STUN_PORT,
+        )
+    };
+    let mut client = match connect_outbound_udp(outbound, Target::new(host, port)).await {
+        Ok(client) => client,
+        Err(error) => {
+            return TestOutcome::unknown(format!(
+                "tunnel UDP association failed: {}",
+                redact(&error.to_string())
+            ));
+        }
+    };
+    if custom_url.is_none() {
+        let started = Instant::now();
+        if upload {
+            let mut sent = 0_u64;
+            for index in 0..UDP_ECHO_PACKETS {
+                let payload = stun_speed_request(index as u16, DEFAULT_UDP_STUN_PAYLOAD_BYTES);
+                sent = sent.saturating_add(payload.len() as u64);
+                if let Err(error) = client.send(&payload).await {
+                    return TestOutcome::unknown(format!(
+                        "UDP STUN send failed: {}",
+                        redact(&error.to_string())
+                    ));
+                }
+            }
+            let elapsed = started.elapsed();
+            if let Err(error) = client.recv().await {
+                return TestOutcome::unknown(format!(
+                    "UDP STUN response failed: {}",
+                    redact(&error.to_string())
+                ));
+            }
+            let bps = ((sent as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
+            return TestOutcome::pass(TestResultView {
+                upload_bps: Some(bps),
+                latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
+                detail: format!(
+                    "UDP STUN upload {} in {} ms ({}) via {DEFAULT_UDP_STUN_HOST}:{DEFAULT_UDP_STUN_PORT}",
+                    format_transfer_bytes(sent),
+                    elapsed.as_millis(),
+                    format_mbps(sent, elapsed)
+                ),
+                ..TestResultView::default()
+            });
+        }
+        for index in 0..UDP_ECHO_PACKETS {
+            let payload = stun_speed_request(index as u16, DEFAULT_UDP_STUN_PAYLOAD_BYTES);
+            if let Err(error) = client.send(&payload).await {
+                return TestOutcome::unknown(format!(
+                    "UDP STUN send failed: {}",
+                    redact(&error.to_string())
+                ));
+            }
+        }
+        let mut received = 0_u64;
+        for _ in 0..UDP_ECHO_PACKETS {
+            match client.recv().await {
+                Ok(reply) => received = received.saturating_add(reply.len() as u64),
+                Err(error) => {
+                    return TestOutcome::unknown(format!(
+                        "UDP STUN receive failed: {}",
+                        redact(&error.to_string())
+                    ));
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        if received == 0 {
+            return TestOutcome::unknown("UDP STUN endpoint returned no responses".to_string());
+        }
+        let bps = ((received as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
+        return TestOutcome::pass(TestResultView {
+            download_bps: Some(bps),
+            latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
+            detail: format!(
+                "UDP STUN round-trip {} in {} ms ({}) via {DEFAULT_UDP_STUN_HOST}:{DEFAULT_UDP_STUN_PORT}",
+                format_transfer_bytes(received),
+                elapsed.as_millis(),
+                format_mbps(received, elapsed)
+            ),
+            ..TestResultView::default()
+        });
+    }
+    let payload = [0x5a_u8; UDP_ECHO_PAYLOAD_BYTES];
+    let started = Instant::now();
+    if upload {
+        for _ in 0..UDP_ECHO_PACKETS {
+            if let Err(error) = client.send(&payload).await {
+                return TestOutcome::unknown(format!(
+                    "UDP echo send failed: {}",
+                    redact(&error.to_string())
+                ));
+            }
+        }
+        let elapsed = started.elapsed();
+        let sent = (UDP_ECHO_PACKETS * UDP_ECHO_PAYLOAD_BYTES) as u64;
+        let bps = ((sent as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
+        TestOutcome::pass(TestResultView {
+            upload_bps: Some(bps),
+            latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
+            detail: format!(
+                "UDP echo upload {} in {} ms ({})",
+                format_transfer_bytes(sent),
+                elapsed.as_millis(),
+                format_mbps(sent, elapsed)
+            ),
+            ..TestResultView::default()
+        })
+    } else {
+        for _ in 0..UDP_ECHO_PACKETS {
+            if let Err(error) = client.send(&payload).await {
+                return TestOutcome::unknown(format!(
+                    "UDP echo send failed: {}",
+                    redact(&error.to_string())
+                ));
+            }
+        }
+        let mut received = 0_u64;
+        for _ in 0..UDP_ECHO_PACKETS {
+            match client.recv().await {
+                Ok(reply) => received = received.saturating_add(reply.len() as u64),
+                Err(error) => {
+                    return TestOutcome::unknown(format!(
+                        "UDP echo receive failed: {}",
+                        redact(&error.to_string())
+                    ));
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        if received == 0 {
+            return TestOutcome::unknown("UDP echo endpoint returned no payload".to_string());
+        }
+        let bps = ((received as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
+        TestOutcome::pass(TestResultView {
+            download_bps: Some(bps),
+            latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
+            detail: format!(
+                "UDP echo download {} in {} ms ({})",
+                format_transfer_bytes(received),
+                elapsed.as_millis(),
+                format_mbps(received, elapsed)
+            ),
+            ..TestResultView::default()
+        })
+    }
+}
+
+async fn perform_dns_test(
+    request: &TestRequest,
+    runtime: Option<&Runtime>,
+    outbound: Option<&OutboundConfig>,
+    timeout: Duration,
+) -> TestOutcome {
+    let Some(runtime) = runtime else {
+        return TestOutcome::unknown(
+            "no active tunnel runtime; connect a profile first".to_string(),
+        );
+    };
+    let Some(outbound) = outbound.cloned() else {
+        return TestOutcome::unknown(
+            "no active tunnel outbound; connect a profile first".to_string(),
+        );
+    };
+    let custom_dns = request
+        .url
+        .as_ref()
+        .filter(|url| url.starts_with("udp://"))
+        .cloned();
+    let name = request
+        .url
+        .as_deref()
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_else(|| "example.com".to_string());
+    let snapshot = runtime.snapshot();
+    let started = Instant::now();
+    let query_name = name.clone();
+    let query_name_thread = name.clone();
+    // Leave the DNS exchange a small margin inside the overall test budget so the real
+    // upstream/framing error is reported instead of racing an outer generic timeout.
+    let query_timeout = timeout
+        .saturating_sub(Duration::from_millis(500))
+        .max(Duration::from_millis(100));
+    let join = tokio::task::spawn_blocking(move || {
+        // `Handle::block_on` cannot drive IO/timers on a current-thread runtime; use a
+        // worker-driven runtime so the DNS upstream timeout and VLESS UDP I/O make progress.
+        let query_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| format!("cannot start DNS test runtime: {error}"))?;
+        let upstream =
+            OutboundDnsUpstream::new(outbound, query_timeout, query_runtime.handle().clone());
+        let question = Question {
+            name: query_name_thread,
+            qtype: RecordType::A,
+        };
+        let now = now_seconds().max(0) as u64;
+        let resolve_at = |address: String| {
+            let mut pipeline = Pipeline::new(PipelineConfig {
+                servers: vec![Server {
+                    tag: address.clone(),
+                    address: address.clone(),
+                    detour: None,
+                }],
+                final_server: Some(address),
+                rules: Vec::new(),
+                hosts: HashMap::new(),
+                fake_ip: None,
+                blocklist: None,
+                doh: None,
+                options: Default::default(),
+            })
+            .map_err(|error| redact(&error.to_string()))?;
+            pipeline
+                .resolve(&question, &upstream, now)
+                .map_err(|error| redact(&error.to_string()))
+        };
+        let (resolution, fallback) = if let Some(address) = custom_dns {
+            (resolve_at(address)?, false)
+        } else {
+            match snapshot.resolve_dns(&question, &upstream, now) {
+                Ok(resolution) => (resolution, false),
+                Err(DnsError::NoResolver) => (resolve_at("udp://1.1.1.1:53".to_string())?, true),
+                Err(error) => return Err(redact(&error.to_string())),
+            }
+        };
+        Ok((
+            resolution.answers,
+            resolution.server,
+            match resolution.source {
+                AnswerSource::Hosts => "hosts",
+                AnswerSource::FakeIp => "fake_ip",
+                AnswerSource::Cache => "cache",
+                AnswerSource::CachedStale => "cached_stale",
+                AnswerSource::Upstream => "upstream",
+            },
+            fallback,
+        ))
+    });
+    match tokio::time::timeout(timeout, join).await {
+        Ok(Ok(Ok((answers, server, source, fallback)))) => {
+            let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let rendered = answers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let server = server.unwrap_or_else(|| "resolver".to_string());
+            let fallback_note = if fallback {
+                " (fallback public resolver 1.1.1.1:53)"
+            } else {
+                ""
+            };
+            let detail = if rendered.is_empty() {
+                format!(
+                    "DNS A {query_name} returned no addresses via {server} ({source}) in {latency_ms} ms{fallback_note}"
+                )
+            } else {
+                format!(
+                    "DNS A {query_name} -> {rendered} via {server} ({source}) in {latency_ms} ms{fallback_note}"
+                )
+            };
+            TestOutcome::pass(TestResultView {
+                latency_ms: Some(latency_ms),
+                detail,
+                ..TestResultView::default()
+            })
+        }
+        Ok(Ok(Err(error))) => TestOutcome::unknown(format!("DNS test failed: {error}")),
+        Ok(Err(error)) => TestOutcome::unknown(format!("DNS test worker failed: {error}")),
+        Err(_) => TestOutcome::unknown("DNS test timed out".to_string()),
+    }
+}
+
+async fn perform_exit_ip_test(outbound: Option<&OutboundConfig>, timeout: Duration) -> TestOutcome {
+    let Some(outbound) = outbound else {
+        return TestOutcome::unknown(
+            "no active tunnel outbound; connect a profile first".to_string(),
+        );
+    };
+    let resolved = match tokio::net::lookup_host(("stun.l.google.com", 19302)).await {
+        Ok(addresses) => addresses.collect::<Vec<_>>(),
+        Err(_) => {
+            return TestOutcome::unknown("cannot resolve the STUN endpoint".to_string());
+        }
+    };
+    let Some(server) = resolved
+        .iter()
+        .find(|address| address.is_ipv4())
+        .copied()
+        .or_else(|| resolved.first().copied())
+    else {
+        return TestOutcome::unknown("STUN endpoint resolved to no address".to_string());
+    };
+    let started = Instant::now();
+    match stun_binding_through_outbound(outbound, server, timeout).await {
+        Ok(observation) => {
+            let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let exit_ip = observation.mapped.ip().to_string();
+            TestOutcome::pass(TestResultView {
+                latency_ms: Some(latency_ms),
+                exit_ip: Some(exit_ip.clone()),
+                detail: format!("tunnel egress observed as {exit_ip}"),
+                ..TestResultView::default()
+            })
+        }
+        Err(error) => TestOutcome::unknown(format!(
+            "tunnel STUN probe failed: {}",
+            redact(&error.to_string())
+        )),
+    }
+}
+
+async fn perform_services_test(
+    request: &TestRequest,
+    outbound: Option<&OutboundConfig>,
+    settings: &SettingsDocument,
+    timeout: Duration,
+) -> TestOutcome {
+    let mut checks = request.services.clone();
+    if request.kind == "compound" && !checks.iter().any(|name| name == "latency") {
+        checks.insert(0, "latency".to_string());
+    }
+    if checks.is_empty() {
+        return TestOutcome::unknown("no service checks configured".to_string());
+    }
+    let mut results = Vec::with_capacity(checks.len());
+    let mut any_fail = false;
+    let mut any_unknown = false;
+    for check in checks {
+        let outcome = match check.as_str() {
+            "latency" => {
+                let url = request.url.as_deref().unwrap_or(&settings.testing.url);
+                perform_url_test(url, outbound).await
+            }
+            "exit_ip" | "stun" => perform_exit_ip_test(outbound, timeout).await,
+            "dns" => TestOutcome::unknown(
+                "tunneled DNS probe requires a configured resolver endpoint".to_string(),
+            ),
+            "canary" => TestOutcome::unknown("canary probe endpoint is not configured".to_string()),
+            "services" => {
+                TestOutcome::unknown("nested services check is not supported".to_string())
+            }
+            _ => TestOutcome::unknown("unsupported service check".to_string()),
+        };
+        let status = outcome.status.to_string();
+        if status == "fail" {
+            any_fail = true;
+        } else if status == "unknown" {
+            any_unknown = true;
+        }
+        results.push(ServiceResultView {
+            name: check,
+            status,
+            detail: outcome.detail(),
+        });
+    }
+    let status = if any_fail {
+        "fail"
+    } else if any_unknown {
+        "unknown"
+    } else {
+        "pass"
+    };
+    let detail = format!(
+        "{} service check(s): {}",
+        results.len(),
+        results
+            .iter()
+            .map(|result| format!("{}={}", result.name, result.status))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let result = TestResultView {
+        service_results: results,
+        detail: detail.clone(),
+        ..TestResultView::default()
+    };
+    TestOutcome {
+        status,
+        result: Some(result),
+        error: if status == "pass" { None } else { Some(detail) },
+    }
+}
+
+async fn run_network_test(
+    request: &TestRequest,
+    runtime: Option<&Runtime>,
+    outbound: Option<&OutboundConfig>,
+    settings: &SettingsDocument,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+) -> TestOutcome {
+    let operation = async {
+        match request.kind.as_str() {
+            "url" | "latency" => {
+                let url = request.url.as_deref().unwrap_or(&settings.testing.url);
+                perform_url_test(url, outbound).await
+            }
+            "ping" => {
+                let url = request.url.as_deref().unwrap_or(&settings.testing.url);
+                perform_ping_test(url, outbound).await
+            }
+            "exit_ip" => perform_exit_ip_test(outbound, timeout).await,
+            "tcp_download" => perform_tcp_download_test(request, outbound).await,
+            "tcp_upload" => perform_tcp_upload_test(request, outbound).await,
+            "udp_download" => perform_udp_speed_test(request, outbound, false).await,
+            "udp_upload" => perform_udp_speed_test(request, outbound, true).await,
+            "dns" => perform_dns_test(request, runtime, outbound, timeout).await,
+            "speed" => TestOutcome::unknown(
+                "use tcp_download, tcp_upload, udp_download or udp_upload for speed tests"
+                    .to_string(),
+            ),
+            "services" | "compound" => {
+                perform_services_test(request, outbound, settings, timeout).await
+            }
+            _ => TestOutcome::unknown("unsupported test kind".to_string()),
+        }
+    };
+    // DNS tests wrap a blocking resolver worker with their own timeout; give them a small
+    // outer grace so the inner diagnostic wins instead of an outer generic timeout.
+    let budget = if request.kind == "dns" {
+        timeout + Duration::from_millis(500)
+    } else {
+        timeout
+    };
+    tokio::select! {
+        _ = wait_for_cancel(cancel) => TestOutcome::cancelled(),
+        outcome = tokio::time::timeout(budget, operation) => match outcome {
+            Ok(outcome) => outcome,
+            Err(_) => TestOutcome::unknown("network test timed out".to_string()),
+        },
+    }
+}
+
+fn finish_test_job(backend: &ControlBackend, id: u64, outcome: TestOutcome) {
+    let mut state = backend.lock();
+    let Some(job) = state.test_jobs.iter_mut().find(|job| job.id == id) else {
+        return;
+    };
+    if job.status != "running" {
+        return;
+    }
+    let kind = job.request.kind.clone();
+    job.status = outcome.status.to_string();
+    job.finished_at = Some(now_seconds());
+    if outcome.status == "pass" {
+        job.result = outcome.result;
+        job.error = None;
+    } else {
+        job.result = outcome.result;
+        job.error = outcome.error.or_else(|| Some(outcome.status.to_string()));
+    }
+    push_log(
+        &mut state,
+        if outcome.status == "pass" {
+            "info"
+        } else {
+            "warn"
+        },
+        format!("network test {id} ({kind}) {}", outcome.status),
+    );
+    push_event(
+        &mut state,
+        "test",
+        format!("id={id} kind={kind} status={}", outcome.status),
+    );
+    let _ = backend.persist(&state);
+    backend.test_condvar.notify_all();
+}
+
+fn select_test_connector(
+    snapshot: &ordonnanz_client_core::RuntimeSnapshot,
+    request: &TestRequest,
+    settings: &SettingsDocument,
+) -> Result<Option<OutboundConfig>, &'static str> {
+    if !snapshot.has_balancers() && snapshot.outbound_count() <= 1 {
+        return Ok(None);
+    }
+    if !matches!(request.kind.as_str(), "url" | "latency" | "ping") {
+        return Err(
+            "Use a URL, latency, or ping test for routed profiles. Use the DNS query screen to test routed DNS.",
+        );
+    }
+    let url = request.url.as_deref().unwrap_or(&settings.testing.url);
+    let parsed = reqwest::Url::parse(url).map_err(|_| "Enter a valid HTTP or HTTPS test URL.")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Enter an HTTP or HTTPS test URL without credentials.");
+    }
+    let host = parsed.host_str().ok_or("The test URL has no host.")?;
+    let host = host_from_text(host.trim_matches(['[', ']']))
+        .map_err(|_| "The test URL has an invalid host.")?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or("The test URL has no port.")?;
+    let query = match &host {
+        Host::Domain(host) => Query::domain(host, port, Network::Tcp),
+        Host::Ipv4(address) => Query::ip(IpAddr::V4(*address), port, Network::Tcp),
+        Host::Ipv6(address) => Query::ip(IpAddr::V6(*address), port, Network::Tcp),
+    };
+    let (tag, info) =
+        crate::local_proxy::resolve_connection_route(snapshot, &query, query.domain.map(str::trim));
+    if let Some(group) = info.balancer {
+        if matches!(
+            group.selection,
+            ordonnanz_client_core::snapshot::BalancerActivity::Unavailable
+        ) {
+            return Err(
+                "The outbound group has no eligible member. Connect the profile and check Balancer health, or configure a backup.",
+            );
+        }
+    }
+    match tag.as_str() {
+        ordonnanz_config::DIRECT_OUTBOUND => Err(
+            "The test destination is routed directly. Choose a URL that uses a tunnel outbound.",
+        ),
+        ordonnanz_config::REJECT_OUTBOUND => {
+            Err("The test destination is blocked by the routing policy.")
+        }
+        _ => snapshot
+            .outbound(&tag)
+            .cloned()
+            .map(Some)
+            .ok_or("The selected outbound has no connector."),
+    }
+}
+
+impl ControlBackend {
+    // Resolve only registered names, never a caller-provided path. An idle test must
+    // leave the runtime, profile pointer, routing, resolver and system proxy untouched.
+    fn profile_test_runtime(
+        &self,
+        name: &str,
+        request: &TestRequest,
+        settings: &SettingsDocument,
+    ) -> Result<(OutboundConfig, Option<Arc<Runtime>>), &'static str> {
+        let (subscription, route, preferences, attempt) = {
+            let state = self.lock();
+            if state.cleanup_pending
+                || matches!(state.status.state.as_str(), "starting" | "stopping")
+            {
+                return Err("Wait for the connection change or recovery to finish.");
+            }
+            if state.status.state == "active" && state.status.profile.as_deref() == Some(name) {
+                let routed = state
+                    .runtime
+                    .as_ref()
+                    .map(|runtime| select_test_connector(&runtime.snapshot(), request, settings))
+                    .transpose()?
+                    .flatten();
+                let outbound = routed
+                    .or_else(|| state.outbound.clone())
+                    .ok_or("Active profile transport is unavailable.")?;
+                if settings.requires_hybrid_key_exchange()
+                    && !outbound.requires_hybrid_key_exchange()
+                {
+                    return Err(
+                        "Reconnect with the Require policy before testing this active profile.",
+                    );
+                }
+                return Ok((outbound, state.runtime.clone()));
+            }
+            (
+                subscription_profile_path_for_state(&state, &self.state_dir, name),
+                state.bypass_route.clone(),
+                state.dns_preferences.clone(),
+                state.attempt,
+            )
+        };
+        let path = profile_files(&self.profiles_dir)
+            .map_err(|_| "Cannot read profiles.")?
+            .into_iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, path)| path)
+            .or(subscription)
+            .ok_or("Selected profile no longer exists.")?;
+        let rule_sets_dir = self.state_dir.join("rule-sets");
+        let require_hybrid = settings.requires_hybrid_key_exchange();
+        ensure_profile_rule_sets(&path, route.as_ref(), &rule_sets_dir, require_hybrid).map_err(
+            |_| "Cannot load the selected profile rule-sets. Check your network and try again.",
+        )?;
+        let loaded = load_profile_with_options_and_dns(
+            &path,
+            None,
+            route.as_ref(),
+            Some(&rule_sets_dir),
+            &preferences,
+            require_hybrid,
+        )
+        .map_err(|_| "Cannot load the selected profile. Check its configuration.")?;
+        if self.lock().attempt != attempt {
+            return Err("The connection changed. Test again.");
+        }
+        let DaemonProfile {
+            outbound,
+            router,
+            dns,
+            outbounds,
+            balancers,
+            observatory,
+            ..
+        } = loaded;
+        let runtime = runtime_from_parts(router, dns, outbounds, balancers, observatory)
+            .map_err(|_| "Cannot prepare route tests for this profile.")?;
+        let selected =
+            select_test_connector(&runtime.snapshot(), request, settings)?.unwrap_or(outbound);
+        Ok((selected, Some(Arc::new(runtime))))
+    }
+}
+
+fn run_test_job(
+    backend: Arc<ControlBackend>,
+    id: u64,
+    request: TestRequest,
+    runtime: Option<Arc<Runtime>>,
+    outbound: Option<OutboundConfig>,
+    settings: SettingsDocument,
+    cancel: Arc<AtomicBool>,
+) {
+    let selection = match request.profile.as_deref() {
+        Some(name) => backend
+            .profile_test_runtime(name, &request, &settings)
+            .map(|(outbound, runtime)| (Some(outbound), runtime)),
+        None => match runtime {
+            Some(runtime) => select_test_connector(&runtime.snapshot(), &request, &settings)
+                .map(|selected| (selected.or(outbound), Some(runtime))),
+            None => Ok((outbound, None)),
+        },
+    };
+    let (outbound, runtime) = match selection {
+        Ok(selection) => selection,
+        Err(message) => {
+            finish_test_job(&backend, id, TestOutcome::unknown(message.into()));
+            return;
+        }
+    };
+    let timeout = Duration::from_secs(
+        request
+            .timeout_secs
+            .unwrap_or(settings.testing.timeout_secs)
+            .clamp(1, 120),
+    );
+    let outcome = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(worker) => worker.block_on(run_network_test(
+            &request,
+            runtime.as_deref(),
+            outbound.as_ref(),
+            &settings,
+            timeout,
+            cancel.clone(),
+        )),
+        Err(error) => TestOutcome::unknown(format!("cannot start test runtime: {error}")),
+    };
+    if cancel.load(Ordering::SeqCst) {
+        finish_test_job(&backend, id, TestOutcome::cancelled());
+    } else {
+        finish_test_job(&backend, id, outcome);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_tunnel_health_worker(backend: Arc<ControlBackend>) {
+    let _ = std::thread::Builder::new()
+        .name("ordonnanz-tunnel-health".to_string())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                backend.health_tick();
+            }
+        });
+}
+
+const ORPHAN_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Periodically remove confirmed orphan leftovers and log each action.
+fn spawn_orphan_cleanup_worker(backend: Arc<ControlBackend>) {
+    std::thread::spawn(move || {
+        let mut previously_terminated: BTreeSet<u32> = BTreeSet::new();
+        loop {
+            std::thread::sleep(ORPHAN_CLEANUP_INTERVAL);
+            let Ok((map, observations, context)) = backend.collect_network_state() else {
+                continue;
+            };
+            let actions = crate::detected_apps::cleanup_orphans(
+                &map.orphans,
+                &observations.processes,
+                &observations.listeners,
+                &context,
+                std::process::id(),
+                &mut previously_terminated,
+            );
+            if actions.is_empty() {
+                continue;
+            }
+            let mut state = backend.lock();
+            for action in actions {
+                let line = format!(
+                    "orphan cleanup: {} {} {} — {}",
+                    action.result, action.kind, action.target, action.detail
+                );
+                match action.result.as_str() {
+                    "terminated" | "killed" | "cleared" => {
+                        push_log(&mut state, "info", line.clone());
+                        push_event(&mut state, "orphan_cleanup", line);
+                    }
+                    _ => push_log(&mut state, "warn", line),
+                }
+            }
+        }
+    });
+}
+
+fn spawn_test_worker(backend: Arc<ControlBackend>) {
+    std::thread::spawn(move || {
+        loop {
+            let (dispatches, runtime, outbound, settings) = {
+                let mut state = backend.lock();
+                let limit = usize::from(state.settings.testing.concurrency.clamp(1, 32));
+                let running = state
+                    .test_jobs
+                    .iter()
+                    .filter(|job| job.status == "running")
+                    .count();
+                let capacity = limit.saturating_sub(running);
+                let now = now_seconds();
+                let mut dispatches = Vec::new();
+                for job in state
+                    .test_jobs
+                    .iter_mut()
+                    .filter(|job| job.status == "queued")
+                {
+                    if dispatches.len() >= capacity {
+                        break;
+                    }
+                    job.status = "running".to_string();
+                    job.started_at = Some(now);
+                    dispatches.push((job.id, job.request.clone(), job.cancel.clone()));
+                }
+                (
+                    dispatches,
+                    state.runtime.clone(),
+                    state.outbound.clone(),
+                    state.settings.clone(),
+                )
+            };
+            if dispatches.is_empty() {
+                let guard = backend.lock();
+                let _ = backend
+                    .test_condvar
+                    .wait_timeout(guard, Duration::from_millis(50));
+                continue;
+            }
+            for (id, request, cancel) in dispatches {
+                let worker_backend = Arc::clone(&backend);
+                let runtime = runtime.clone();
+                let outbound = outbound.clone();
+                let settings = settings.clone();
+                std::thread::spawn(move || {
+                    run_test_job(
+                        worker_backend,
+                        id,
+                        request,
+                        runtime,
+                        outbound,
+                        settings,
+                        cancel,
+                    );
+                });
+            }
+        }
+    });
+}
+
+fn start_proxy_for(
+    outbound: Option<&OutboundConfig>,
+    settings: &SettingsDocument,
+    runtime: Option<&Arc<Runtime>>,
+    routing_log: Option<RoutingLogSink>,
+    traffic: TrafficSink,
+    connections: Option<ConnectionSink>,
+    ledger: Option<Arc<crate::traces::FlowLedger>>,
+) -> Result<Option<LocalProxyHandle>, DaemonError> {
+    if !mode_uses_local_proxy(&settings.connection.mode) {
+        return Ok(None);
+    }
+    let Some(outbound) = outbound else {
+        return Ok(None);
+    };
+    let Some(runtime) = runtime else {
+        return Ok(None);
+    };
+    let snapshot = runtime.snapshot();
+    if mode_uses_tun(&settings.connection.mode)
+        && snapshot.outbound_count() > 1
+        && !snapshot.has_pinned_outbounds()
+    {
+        return Err(DaemonError::config(
+            "the tunnel must prepare all outbound endpoints before starting the local proxy",
+        ));
+    }
+    let ip = if settings.connection.allow_lan {
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    };
+    let address = std::net::SocketAddr::new(ip, settings.connection.proxy_port);
+    start_local_proxy_with_ledger(
+        address,
+        routed_dialer(
+            Arc::clone(runtime),
+            (mode_uses_tun(&settings.connection.mode) && !snapshot.has_pinned_outbounds())
+                .then(|| outbound.clone()),
+        ),
+        routing_log,
+        Some(traffic),
+        connections,
+        ledger,
+        usize::from(settings.connection.max_connections),
+    )
+    .map(|mut proxy| {
+        if !snapshot.has_pinned_outbounds() {
+            proxy.start_observatory(Arc::clone(runtime));
+        }
+        Some(proxy)
+    })
+    .map_err(|error| {
+        DaemonError::new(
+            "EPROXY",
+            format!("cannot bind local mixed proxy on {address}: {error}"),
+            Some("choose another proxy port or stop the process already using it"),
+            1,
+        )
+    })
+}
+
+struct ProxySyncContext<'a> {
+    manage_os_proxy: bool,
+    manage_local_proxy: bool,
+    state_dir: &'a Path,
+}
+
+fn sync_proxy_after_settings_change(
+    state: &mut ControlState,
+    previous: &SettingsDocument,
+    context: ProxySyncContext<'_>,
+    routing_log: Option<RoutingLogSink>,
+    traffic: TrafficSink,
+    connections: Option<ConnectionSink>,
+    ledger: Option<Arc<crate::traces::FlowLedger>>,
+) -> Result<(), DaemonError> {
+    if !context.manage_local_proxy {
+        if let Some(old_os) = state.os_proxy.take() {
+            old_os.disable();
+        }
+        if let Some(old) = state.local_proxy.take() {
+            old.stop();
+        }
+        return Ok(());
+    }
+    if state.status.state != "active" {
+        return Ok(());
+    }
+    let changed = previous.connection.mode != state.settings.connection.mode
+        || previous.connection.proxy_port != state.settings.connection.proxy_port
+        || previous.connection.allow_lan != state.settings.connection.allow_lan
+        || previous.connection.max_connections != state.settings.connection.max_connections;
+    if !changed {
+        return Ok(());
+    }
+    if let Some(old_os) = state.os_proxy.take() {
+        old_os.disable();
+    }
+    if let Some(old) = state.local_proxy.take() {
+        old.stop();
+    }
+    let new_proxy = match start_proxy_for(
+        state.outbound.as_ref(),
+        &state.settings,
+        state.runtime.as_ref(),
+        routing_log.clone(),
+        Arc::clone(&traffic),
+        connections.clone(),
+        ledger.clone(),
+    ) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            state.settings = previous.clone();
+            state.local_proxy = start_proxy_for(
+                state.outbound.as_ref(),
+                previous,
+                state.runtime.as_ref(),
+                routing_log.clone(),
+                Arc::clone(&traffic),
+                connections.clone(),
+                ledger.clone(),
+            )
+            .ok()
+            .flatten();
+            if context.manage_os_proxy
+                && mode_uses_os_proxy(&previous.connection.mode)
+                && state.local_proxy.is_some()
+            {
+                state.os_proxy =
+                    OsProxy::enable(previous.connection.proxy_port, context.state_dir).ok();
+            }
+            return Err(error);
+        }
+    };
+    let new_os = if context.manage_os_proxy
+        && mode_uses_os_proxy(&state.settings.connection.mode)
+        && new_proxy.is_some()
+    {
+        match OsProxy::enable(state.settings.connection.proxy_port, context.state_dir) {
+            Ok(os) => Some(os),
+            Err(error) => {
+                drop(new_proxy);
+                state.settings = previous.clone();
+                state.local_proxy = start_proxy_for(
+                    state.outbound.as_ref(),
+                    previous,
+                    state.runtime.as_ref(),
+                    routing_log,
+                    traffic,
+                    connections,
+                    ledger,
+                )
+                .ok()
+                .flatten();
+                if mode_uses_os_proxy(&previous.connection.mode) && state.local_proxy.is_some() {
+                    state.os_proxy =
+                        OsProxy::enable(previous.connection.proxy_port, context.state_dir).ok();
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    state.local_proxy = new_proxy;
+    state.os_proxy = new_os;
+    Ok(())
+}
+
+impl ControlBackend {
+    /// Collect the OS network map plus fresh third-party detection, conflicts and orphans.
+    fn collect_network_state(
+        &self,
+    ) -> Result<
+        (
+            NetworkMapResponse,
+            crate::detected_apps::PlatformObservations,
+            crate::detected_apps::ConflictContext,
+        ),
+        DaemonError,
+    > {
+        let mut map = crate::network_map::collect_network_map().map_err(|error| {
+            DaemonError::new(
+                "EIO",
+                redact(&error),
+                Some("network map requires standard OS networking tools to be available"),
+                1,
+            )
+        })?;
+        let (observations, mut notes) = crate::detected_apps::collect_observations();
+        let detected_apps = crate::detected_apps::correlate(
+            crate::detected_apps::SIGNATURES,
+            &observations.processes,
+            &observations.listeners,
+            &observations.installed,
+        );
+        let context = {
+            let state = self.lock();
+            crate::detected_apps::ConflictContext {
+                local_proxy_port: state.settings.connection.proxy_port,
+                tunnel_active: state.status.state == "active",
+            }
+        };
+        map.conflicts = crate::detected_apps::evaluate_conflicts(
+            &map.proxy,
+            &detected_apps,
+            &map.default_routes,
+            &map.interfaces,
+            &context,
+        );
+        map.orphans = crate::detected_apps::detect_orphans(
+            crate::detected_apps::SIGNATURES,
+            &observations.processes,
+            &observations.listeners,
+            &detected_apps,
+            &map.proxy,
+            &map.default_routes,
+            &map.interfaces,
+            &context,
+            std::process::id(),
+        );
+        map.detected_apps = detected_apps;
+        map.notes.append(&mut notes);
+        Ok((map, observations, context))
+    }
+
+    fn validate_native_mode_available(
+        &self,
+        settings: &SettingsDocument,
+    ) -> Result<(), DaemonError> {
+        if settings.connection.mode == "native" && !self.ne_ipc_available {
+            return Err(DaemonError::new(
+                "EINVAL",
+                "native macOS VPN mode requires the Network Extension IPC socket",
+                Some("start ordonnanzd from the macOS desktop host or use system-proxy mode"),
+                64,
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn prepare_ne_session(
+        &self,
+        profile_hint: Option<&str>,
+    ) -> Result<NeSessionSpec, DaemonError> {
+        if self.lock().settings.connection.mode != "native" {
+            return Err(DaemonError::new(
+                "EINVAL",
+                "native macOS VPN mode is not enabled in settings",
+                Some("open Permissions and run the native macOS VPN setup first"),
+                64,
+            ));
+        }
+        let desired = profile_hint
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let already_active = {
+            let state = self.lock();
+            state.status.state == "active"
+                && state.outbound.is_some()
+                && desired
+                    .as_deref()
+                    .is_none_or(|name| state.status.profile.as_deref() == Some(name))
+        };
+        if !already_active {
+            self.up(UpRequest {
+                profile: desired.clone(),
+                wait: Some(true),
+            })?;
+        }
+        let mut outbound = {
+            let state = self.lock();
+            state
+                .outbound
+                .clone()
+                .ok_or_else(|| DaemonError::new("ENOENT", "no active tunnel outbound", None, 1))?
+        };
+        // Resolve before the provider installs the tunnel routes, then pin the transport to
+        // the address the provider will exclude from the tunnel so the dialer cannot loop.
+        let resolved = match resolve_outbound_server(&outbound) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if !already_active {
+                    let _ = self.down(DownRequest { force: Some(true) });
+                }
+                return Err(DaemonError::new(
+                    "ENOTFOUND",
+                    format!(
+                        "cannot resolve outbound server before activating the Network Extension: {error}"
+                    ),
+                    Some("check network connectivity and the profile server address"),
+                    1,
+                ));
+            }
+        };
+        let server_ip = resolved.ip().to_string();
+        outbound.pin_server(resolved);
+        let mut state = self.lock();
+        if state.status.state != "active" {
+            return Err(DaemonError::new(
+                "ENOENT",
+                "tunnel session ended while resolving the outbound server",
+                None,
+                1,
+            ));
+        }
+        state.outbound = Some(outbound.clone());
+        Ok(NeSessionSpec {
+            outbound,
+            netstack: tun_config(&state.settings),
+            server_ip,
+        })
+    }
+
+    /// Resolve one captured DNS query through the active snapshot and tunneled upstream.
+    ///
+    /// Runs on a blocking worker outside the packet loop. The question name, type and
+    /// exchange outcome are recorded in the routing log without raw query bytes or
+    /// credentials; failures map to a bounded SERVFAIL or block response.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn resolve_ne_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let parsed = match ordonnanz_client_core::dns_server::parse_query(query) {
+            Ok(parsed) => parsed,
+            Err(_) if query.len() >= 12 => {
+                let mut response = vec![0_u8; 12];
+                response[0..2].copy_from_slice(&query[0..2]);
+                let flags = u16::from_be_bytes([query[2], query[3]]);
+                let response_flags = 0x8000 | (flags & 0x0100) | 0x0080 | 1;
+                response[2..4].copy_from_slice(&response_flags.to_be_bytes());
+                return Some(response);
+            }
+            Err(_) => return None,
+        };
+        let (snapshot, outbound, timeout) = {
+            let state = self.lock();
+            let runtime = state.runtime.as_ref()?;
+            let outbound = state.outbound.clone()?;
+            (
+                runtime.snapshot(),
+                outbound,
+                Duration::from_secs(state.settings.testing.timeout_secs.clamp(1, 10)),
+            )
+        };
+        let query = query.to_vec();
+        let routing_logs = Arc::clone(&self.routing_logs);
+        // The synchronous pipeline drives its own runtime handle. Run it on a fresh OS thread
+        // with no outer Tokio context, and use a multi-thread runtime so IO/timers keep
+        // running while the blocking upstream call waits on the handle.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .ok()?;
+            let upstream = OutboundDnsUpstream::new(outbound, timeout, runtime.handle().clone());
+            let now = now_seconds().max(0) as u64;
+            let qtype_label = match parsed.question.qtype {
+                RecordType::A => "A",
+                RecordType::Aaaa => "AAAA",
+            };
+            let qname = parsed.question.name.clone();
+            let started = Instant::now();
+            let response = match snapshot.resolve_dns(&parsed.question, &upstream, now) {
+                Ok(resolution) => {
+                    let answers: Vec<String> =
+                        resolution.answers.iter().map(ToString::to_string).collect();
+                    let summary = if answers.is_empty() {
+                        "no addresses".to_string()
+                    } else {
+                        answers.join(", ")
+                    };
+                    routing_logs.record(
+                        "info",
+                        "dns",
+                        format!(
+                            "dns: exchanged {qtype_label} {qname} -> {summary} ({}ms)",
+                            elapsed_ms(started)
+                        ),
+                    );
+                    ordonnanz_client_core::dns_server::encode_response(
+                        &query,
+                        parsed.question_end,
+                        &resolution.answers,
+                        60,
+                        0,
+                    )
+                }
+                Err(DnsError::Blocked { kind, .. }) | Err(DnsError::BlockedCname { kind, .. }) => {
+                    routing_logs.record(
+                        "warn",
+                        "dns",
+                        format!("dns: {qtype_label} {qname} blocked by policy ({kind})"),
+                    );
+                    if kind == "null_ip" {
+                        let null = match parsed.question.qtype {
+                            RecordType::A => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                            RecordType::Aaaa => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                        };
+                        ordonnanz_client_core::dns_server::encode_response(
+                            &query,
+                            parsed.question_end,
+                            &[null],
+                            0,
+                            0,
+                        )
+                    } else {
+                        let rcode = if kind == "refused" { 5 } else { 3 };
+                        ordonnanz_client_core::dns_server::encode_response(
+                            &query,
+                            parsed.question_end,
+                            &[],
+                            0,
+                            rcode,
+                        )
+                    }
+                }
+                Err(error) => {
+                    routing_logs.record(
+                        "warn",
+                        "dns",
+                        format!(
+                            "dns: {qtype_label} {qname} failed: {}",
+                            redact(&error.to_string())
+                        ),
+                    );
+                    ordonnanz_client_core::dns_server::encode_response(
+                        &query,
+                        parsed.question_end,
+                        &[],
+                        0,
+                        2,
+                    )
+                }
+            };
+            Some(response)
+        })
+        .join()
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn flow_observer(&self) -> Arc<dyn ordonnanz_client_core::FlowObserver> {
+        self.traces.observer()
+    }
+
+    pub(crate) fn flow_spans(&self) -> Vec<FlowSpan> {
+        self.traces.sorted_spans()
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn register_ne_shutdown(&self, sender: tokio::sync::watch::Sender<bool>) {
+        let mut guard = match self.ne_shutdown.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(sender);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn clear_ne_shutdown(&self) {
+        let mut guard = match self.ne_shutdown.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
+    }
+
+    fn signal_ne_shutdown(&self) {
+        let sender = {
+            let mut guard = match self.ne_shutdown.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(true);
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn end_ne_session(&self) {
+        let active = {
+            let state = self.lock();
+            state.status.state != "idle"
+        };
+        if active {
+            let _ = self.down(DownRequest { force: Some(true) });
+        }
+    }
+
+    fn validate_bypass_request(request: &BypassResolveRequest) -> Result<(), DaemonError> {
+        if request.preset.is_some() == request.source.is_some() {
+            return Err(DaemonError::invalid(
+                "provide exactly one of preset or source",
+            ));
+        }
+        if request
+            .base_config
+            .as_ref()
+            .is_some_and(|base| !base.is_object())
+        {
+            return Err(DaemonError::invalid("base_config must be a JSON object"));
+        }
+        Ok(())
+    }
+
+    fn bypass_base_config(
+        &self,
+        base_config: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, DaemonError> {
+        if let Some(base) = base_config {
+            if !base.is_object() {
+                return Err(DaemonError::invalid("base_config must be a JSON object"));
+            }
+            return Ok(base);
+        }
+        let applied = self.lock().applied_config.clone();
+        if let Some(applied) = applied {
+            return Ok(applied);
+        }
+        Ok(serde_json::json!({
+            "config_version": 1,
+            "dns": {
+                "servers": [
+                    { "tag": "system", "address": "local" },
+                    { "tag": "remote-doh", "address": "https://1.1.1.1/dns-query" }
+                ],
+                "rules": [],
+                "final": "remote-doh"
+            },
+            "outbounds": [
+                { "type": "vless", "tag": "proxy", "server": "edge.example.com", "server_port": 443 }
+            ],
+            "route": { "rules": [], "final": "proxy" }
+        }))
+    }
+
+    fn merge_bypass_config(
+        &self,
+        mut base: serde_json::Value,
+        resolved: &mut crate::routing_bypass::ResolvedBypass,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let proxy_target = base
+            .get("route")
+            .and_then(|route| route.get("final"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|tag| !tag.is_empty() && !matches!(*tag, "direct" | "reject"))
+            .map(str::to_string)
+            .or_else(|| {
+                base.get("outbounds")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|outbounds| {
+                        outbounds.iter().find_map(|outbound| {
+                            outbound
+                                .get("tag")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|tag| !matches!(*tag, "direct" | "reject"))
+                                .map(str::to_string)
+                        })
+                    })
+            })
+            .unwrap_or_else(|| "proxy".to_string());
+        if proxy_target != "proxy" {
+            for rule in &mut resolved.rules {
+                if rule.outbound.as_deref() == Some("proxy") {
+                    rule.outbound = Some(proxy_target.clone());
+                }
+            }
+            if resolved.final_outbound == "proxy" {
+                resolved.final_outbound = proxy_target;
+            }
+        }
+        let Some(object) = base.as_object_mut() else {
+            return Err(DaemonError::invalid("base_config must be a JSON object"));
+        };
+        let route = object
+            .entry("route".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        let Some(route_object) = route.as_object_mut() else {
+            return Err(DaemonError::invalid("base_config route must be an object"));
+        };
+        route_object.insert(
+            "rules".to_string(),
+            serde_json::to_value(&resolved.rules).map_err(|error| {
+                DaemonError::config(format!("cannot encode bypass rules: {error}"))
+            })?,
+        );
+        route_object.insert(
+            "final".to_string(),
+            serde_json::Value::String(resolved.final_outbound.clone()),
+        );
+        Ok(base)
+    }
+
+    fn prepare_bypass_runtime(
+        &self,
+        route: &RouteConfig,
+    ) -> Result<Option<PreparedBypassRuntime>, DaemonError> {
+        let (name, path, runtime, dns_preferences) = {
+            let state = self.lock();
+            if state.status.state != "active" {
+                return Ok(None);
+            }
+            let Some(name) = state.status.profile.clone() else {
+                return Ok(None);
+            };
+            let Some(runtime) = state.runtime.as_ref().map(Arc::clone) else {
+                return Ok(None);
+            };
+            let path = profile_files(&self.profiles_dir)?
+                .into_iter()
+                .find(|(candidate, _)| candidate == &name)
+                .map(|(_, path)| path)
+                .or_else(|| subscription_profile_path_for_state(&state, &self.state_dir, &name))
+                .ok_or_else(|| {
+                    DaemonError::not_found(format!("active profile `{name}` file is missing"))
+                })?;
+            (name, path, runtime, state.dns_preferences.clone())
+        };
+        let rule_sets_dir = self.state_dir.join("rule-sets");
+        let require_hybrid = self.lock().requires_hybrid_key_exchange();
+        ensure_profile_rule_sets(&path, Some(route), &rule_sets_dir, require_hybrid).map_err(
+            |error| {
+                DaemonError::config(format!(
+                    "active profile `{name}` cannot load these rule-sets: {}",
+                    redact(&error.message)
+                ))
+            },
+        )?;
+        let profile = load_profile_with_options_and_dns(
+            &path,
+            None,
+            Some(route),
+            Some(&rule_sets_dir),
+            &dns_preferences,
+            require_hybrid,
+        )
+        .map_err(|error| {
+            DaemonError::config(format!(
+                "active profile `{name}` cannot use these bypass rules: {}",
+                redact(&format!("{error:#}"))
+            ))
+        })?;
+        let DaemonProfile {
+            dns,
+            router,
+            outbounds,
+            ..
+        } = profile;
+        let snapshot = runtime.snapshot();
+        if snapshot.has_balancers() || snapshot.observatory().is_some() {
+            return Err(DaemonError::config(
+                "reconnect with a profile without balancing to apply these bypass rules",
+            ));
+        }
+        if !snapshot.can_reuse_outbounds(&outbounds) {
+            return Err(DaemonError::config(
+                "reconnect to activate an outbound added or changed in the profile",
+            ));
+        }
+        let pipeline = Pipeline::new(dns).map_err(|error| {
+            DaemonError::config(format!(
+                "cannot compile the active profile DNS pipeline: {}",
+                redact(&error.to_string())
+            ))
+        })?;
+        Ok(Some(PreparedBypassRuntime {
+            profile: name,
+            runtime,
+            router,
+            pipeline,
+        }))
+    }
+
+    fn commit_bypass_route(
+        &self,
+        route: RouteConfig,
+        prepared: Option<PreparedBypassRuntime>,
+        rule_count: usize,
+        rule_set_count: usize,
+    ) -> Result<(), DaemonError> {
+        let mut state = self.lock();
+        let mut runtime_generation = None;
+        if let Some(prepared) = prepared {
+            let active = state.status.state == "active"
+                && state.status.profile.as_deref() == Some(prepared.profile.as_str());
+            let same_runtime = state
+                .runtime
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &prepared.runtime));
+            if active && !same_runtime {
+                return Err(DaemonError::new(
+                    "EIO",
+                    "active runtime changed while applying bypass rules",
+                    Some("retry the bypass download"),
+                    1,
+                ));
+            }
+            if active {
+                let generation = prepared.runtime.replace(prepared.router, prepared.pipeline);
+                state.status.generation = generation;
+                runtime_generation = Some(generation);
+            }
+        }
+        state.bypass_route = Some(route);
+        push_log(
+            &mut state,
+            "info",
+            match runtime_generation {
+                Some(generation) => format!(
+                    "bypass routing applied ({rule_count} rule(s), {rule_set_count} rule-set(s)); runtime generation {generation}"
+                ),
+                None => format!(
+                    "bypass routing saved ({rule_count} rule(s), {rule_set_count} rule-set(s)); active on next connection"
+                ),
+            },
+        );
+        push_event(
+            &mut state,
+            "bypass",
+            match runtime_generation {
+                Some(generation) => format!(
+                    "rules={rule_count} rule_sets={rule_set_count} runtime_generation={generation}"
+                ),
+                None => format!("rules={rule_count} rule_sets={rule_set_count} saved=1"),
+            },
+        );
+        self.persist(&state)
+    }
+
+    fn execute_bypass(
+        &self,
+        request: BypassResolveRequest,
+        progress: &mut dyn FnMut(crate::routing_bypass::BypassProgress),
+    ) -> Result<BypassResolveResponse, DaemonError> {
+        Self::validate_bypass_request(&request)?;
+        let allow_private = request.allow_private.unwrap_or(false);
+        let base = self.bypass_base_config(request.base_config.clone())?;
+        let security = base
+            .get("security")
+            .map(|value| serde_json::from_value::<ordonnanz_config::SecurityConfig>(value.clone()))
+            .transpose()
+            .map_err(|_| {
+                DaemonError::config("invalid security settings in bypass base configuration")
+            })?;
+        let policy = crate::http_security::FetchPolicy {
+            allow_private,
+            require_hybrid: self.lock().requires_hybrid_key_exchange()
+                || security.is_some_and(|security| {
+                    security.post_quantum_policy == ordonnanz_config::PostQuantumPolicy::Require
+                }),
+        };
+        let mut resolved = crate::routing_bypass::resolve_source_with_progress(
+            request.preset.as_deref(),
+            request.source.as_deref(),
+            policy,
+            progress,
+        )
+        .map_err(|error| {
+            DaemonError::new(
+                "EBYPASS",
+                redact(&error),
+                Some("use a public profile URL or an inline route profile"),
+                1,
+            )
+        })?;
+        let rule_count = resolved.rules.len();
+        let rule_set_count = resolved.rule_sets.len();
+        progress(crate::routing_bypass::BypassProgress {
+            stage: "validating",
+            message: "Building and validating route configuration…".to_string(),
+            progress: 82,
+            downloaded_files: 0,
+            downloaded_bytes: 0,
+        });
+        let config = self.merge_bypass_config(base, &mut resolved)?;
+        let apply = request.apply == Some(true);
+        progress(crate::routing_bypass::BypassProgress {
+            stage: if apply { "applying" } else { "validating" },
+            message: if apply {
+                "Validating and applying configuration…".to_string()
+            } else {
+                "Validating configuration…".to_string()
+            },
+            progress: 90,
+            downloaded_files: 0,
+            downloaded_bytes: 0,
+        });
+        let rule_sets_dir = self.state_dir.join("rule-sets");
+        crate::routing_bypass::store_rule_sets(&rule_sets_dir, &resolved.rule_set_payloads)
+            .map_err(|error| {
+                DaemonError::new(
+                    "EBYPASS",
+                    redact(&error),
+                    Some("check that the daemon state directory is writable"),
+                    1,
+                )
+            })?;
+        let route: RouteConfig = serde_json::from_value(
+            config.get("route").cloned().unwrap_or_default(),
+        )
+        .map_err(|error| {
+            DaemonError::config(format!("cannot read the merged bypass route: {error}"))
+        })?;
+        let prepared_runtime = if apply {
+            self.prepare_bypass_runtime(&route)?
+        } else {
+            None
+        };
+        let outcome = self.apply(ApplyRequest {
+            config: config.clone(),
+            dry_run: !apply,
+        })?;
+        if outcome.applied && apply {
+            self.commit_bypass_route(route, prepared_runtime, rule_count, rule_set_count)?;
+        }
+        Ok(BypassResolveResponse {
+            name: resolved.name,
+            source_label: resolved.source_label,
+            config,
+            rule_count,
+            rule_set_count,
+            rule_sets: resolved.rule_sets,
+            skipped_rules: resolved.skipped_rules,
+            valid: outcome.valid,
+            applied: outcome.applied,
+            generation: outcome.generation,
+            diagnostics: outcome.diagnostics,
+        })
+    }
+
+    fn update_bypass_job(&self, id: u64, update: impl FnOnce(&mut BypassJobView)) {
+        let mut state = self.lock();
+        if let Some(job) = state.bypass_jobs.get_mut(&id) {
+            update(job);
+        }
+    }
+
+    fn run_bypass_job(&self, id: u64, request: BypassResolveRequest) {
+        let mut files = 0_usize;
+        let mut bytes = 0_u64;
+        let mut progress = |event: crate::routing_bypass::BypassProgress| {
+            if matches!(event.stage, "fetching-profile" | "resolving-rule-sets") {
+                files = event.downloaded_files;
+                bytes = event.downloaded_bytes;
+            }
+            self.update_bypass_job(id, |job| {
+                job.stage = event.stage.to_string();
+                job.message = event.message;
+                job.progress = event.progress;
+                job.downloaded_files = files;
+                job.downloaded_bytes = bytes;
+            });
+        };
+        match self.execute_bypass(request, &mut progress) {
+            Ok(result) => {
+                let message = if result.applied {
+                    format!(
+                        "{} downloaded and applied ({} rule(s), {} rule-set(s)).",
+                        result.name, result.rule_count, result.rule_set_count
+                    )
+                } else if result.valid {
+                    format!(
+                        "{} downloaded ({} rule(s), {} rule-set(s)); not applied.",
+                        result.name, result.rule_count, result.rule_set_count
+                    )
+                } else {
+                    format!(
+                        "{} downloaded, but validation found {} error(s); not applied.",
+                        result.name,
+                        result.diagnostics.len()
+                    )
+                };
+                self.update_bypass_job(id, |job| {
+                    job.status = "completed".to_string();
+                    job.stage = "done".to_string();
+                    job.progress = 100;
+                    job.message = message;
+                    job.result = Some(result);
+                    job.finished_at = Some(now_seconds());
+                });
+            }
+            Err(error) => {
+                let message = redact(&error.message);
+                self.update_bypass_job(id, |job| {
+                    job.status = "error".to_string();
+                    job.stage = "error".to_string();
+                    job.message = message.clone();
+                    job.error = Some(message);
+                    job.finished_at = Some(now_seconds());
+                });
+            }
+        }
+    }
+}
+
+impl DaemonBackend for ControlBackend {
+    fn status(&self) -> Result<StatusResponse, DaemonError> {
+        let state = self.lock();
+        Ok(self.live_status(&state))
+    }
+
+    fn ne_session_mode(&self) -> bool {
+        self.ne_ipc_available && self.lock().settings.connection.mode == "native"
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ne_attach(self: Arc<Self>) -> Result<StatusResponse, DaemonError> {
+        if self.lock().settings.connection.mode != "native" {
+            return Err(DaemonError::new(
+                "EINVAL",
+                "native macOS VPN mode is not enabled in settings",
+                Some("open Permissions and run the native macOS VPN setup first"),
+                64,
+            ));
+        }
+        if self.lock().status.state == "active" {
+            return self.status();
+        }
+        let Some(service) = self.ne_mach_service.clone() else {
+            return Err(DaemonError::new(
+                "ENOTSUP",
+                "macOS Network Extension XPC service is not configured",
+                Some("start ordonnanzd from the macOS desktop host"),
+                4,
+            ));
+        };
+        crate::ne_server::attach_xpc(service, Arc::clone(&self)).map_err(|message| {
+            DaemonError::new(
+                "ENE",
+                message,
+                Some("ensure the signed system extension is approved and running"),
+                1,
+            )
+        })?;
+        self.status()
+    }
+
+    fn up(&self, request: UpRequest) -> Result<StatusResponse, DaemonError> {
+        let busy = || {
+            DaemonError::new(
+                "EBUSY",
+                "Connection change in progress",
+                Some("Wait for it to finish or cancel the connection."),
+                1,
+            )
+        };
+        let admission = self.admission.try_lock().map_err(|_| busy())?;
+        {
+            let state = self.lock();
+            ensure_cleanup_complete(&state)?;
+            if state.status.state == "starting" {
+                if request.wait == Some(false)
+                    && (request.profile.is_none() || request.profile == state.status.profile)
+                {
+                    return Ok(self.status_snapshot(&state));
+                }
+                return Err(busy());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        self.clear_reconnect_intent();
+        let prepared = self.prepare_up(&request)?;
+        let (starting, attempt) = self.mark_starting(&prepared.name)?;
+        drop(admission);
+        if request.wait == Some(false) {
+            let backend = self.clone();
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = backend.activate_prepared(prepared, attempt);
+                })
+                .is_err()
+            {
+                let _lifecycle = self.lifecycle_lock();
+                let error = DaemonError::new("EIO", "Cannot start connection worker", None, 1);
+                if self.lock().attempt == attempt {
+                    return Err(self.fail_activation(
+                        starting.profile.as_deref().unwrap_or_default(),
+                        error,
+                        "Cannot start connection worker".into(),
+                        "up_failed",
+                    ));
+                }
+                return Err(error);
+            }
+            return Ok(starting);
+        }
+        self.activate_prepared(prepared, attempt)
+    }
+
+    fn down(&self, request: DownRequest) -> Result<StatusResponse, DaemonError> {
+        let _admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        #[cfg(target_os = "macos")]
+        self.clear_reconnect_intent();
+        {
+            let mut state = self.lock();
+            state.attempt = state.attempt.wrapping_add(1);
+            if state.status.state == "starting" {
+                state.status.state = "stopping".into();
+            }
+        }
+        self.stop_attempt.send_replace(());
+        self.signal_ne_shutdown();
+        let _lifecycle = self.lifecycle_lock();
+        let pending_settings = {
+            let state = self.lock();
+            state.cleanup_pending.then(|| state.settings.clone())
+        };
+        if let Some(settings) = pending_settings {
+            cleanup_interrupted_session(
+                &settings,
+                self.tunnel_template.as_ref(),
+                self.manage_os_proxy,
+                &self.state_dir,
+            )?;
+            self.lock().cleanup_pending = false;
+        }
+        let (from, revision, os_proxy, tunnel, proxy) = {
+            let mut state = self.lock();
+            let from = state.status.state.clone();
+            let revision = state
+                .profiles
+                .current_pointer()
+                .map_or(0, |pointer| pointer.revision);
+            state.status.state = "stopping".to_string();
+            let _ = self.persist(&state);
+            (
+                from,
+                revision,
+                state.os_proxy.take(),
+                state.tunnel.take(),
+                state.local_proxy.take(),
+            )
+        };
+        if let Some(tunnel) = tunnel {
+            tunnel.stop();
+        }
+        if let Some(os_proxy) = os_proxy {
+            os_proxy.disable();
+        }
+        if let Some(proxy) = proxy {
+            proxy.stop();
+        }
+        self.traffic.deactivate_profile();
+        let mut state = self.lock();
+        state.runtime = None;
+        state.dns = None;
+        state.outbound = None;
+        state.profiles.deactivate();
+        state.status.state = "idle".to_string();
+        state.status.profile = None;
+        state.status.since = None;
+        state.status.resolver = None;
+        state.status.generation = 0;
+        let reason = if request.force == Some(true) {
+            "forced down"
+        } else {
+            "down requested"
+        };
+        state.status.last_exit_reason = Some(reason.to_string());
+        push_log(&mut state, "info", reason);
+        self.routing_logs.record(
+            "info",
+            "router",
+            format!("router: session stopped ({reason})"),
+        );
+        push_event(&mut state, "down", reason);
+        record_state_event(&mut state, revision, &from, "idle", reason.to_string());
+        let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
+        self.persist(&state)?;
+        Ok(self.status_snapshot(&state))
+    }
+
+    fn apply(&self, request: ApplyRequest) -> Result<ApplyResponse, DaemonError> {
+        let raw = serde_json::to_string_pretty(&request.config).map_err(|error| {
+            DaemonError::invalid(format!("cannot encode configuration: {error}"))
+        })?;
+        let checked = check_str(&raw);
+        let diagnostics: Vec<DiagnosticView> = checked
+            .diagnostics
+            .iter()
+            .map(|diagnostic| DiagnosticView {
+                code: diagnostic.code.as_str().to_string(),
+                severity: match diagnostic.severity {
+                    Severity::Error => "error".to_string(),
+                    Severity::Warning => "warning".to_string(),
+                    _ => "info".to_string(),
+                },
+                pointer: diagnostic.pointer.clone(),
+                message: diagnostic.message.clone(),
+                detail: diagnostic.detail.clone(),
+            })
+            .collect();
+        let valid = !checked.has_errors();
+        if !request.dry_run && valid {
+            let mut tags = Vec::new();
+            collect_standard_rule_set_tags_from_config(&request.config, &mut tags);
+            let validated = ordonnanz_config::load_str(&raw)
+                .map_err(|_| DaemonError::config("cannot load checked configuration"))?;
+            let require_hybrid = validated.config().requires_hybrid_key_exchange()
+                || self.lock().settings.requires_hybrid_key_exchange();
+            crate::routing_bypass::ensure_standard_rule_sets(
+                &self.state_dir.join("rule-sets"),
+                &tags,
+                require_hybrid,
+            )
+            .map_err(|error| {
+                DaemonError::config(redact(&format!("cannot load routing rule-sets: {error}")))
+            })?;
+        }
+        let mut state = self.lock();
+        let diff = describe_diff(state.applied_config.as_ref(), &request.config);
+        let applied = valid && !request.dry_run;
+        if applied {
+            state.config_generation = state.config_generation.saturating_add(1);
+            let generation = state.config_generation;
+            state.applied_config = Some(request.config);
+            push_log(
+                &mut state,
+                "info",
+                format!("configuration applied; generation {generation}"),
+            );
+            push_event(&mut state, "apply", format!("generation={generation}"));
+            let revision = state
+                .profiles
+                .current_pointer()
+                .map_or(generation, |pointer| pointer.revision);
+            let current = state.status.state.clone();
+            record_state_event(
+                &mut state,
+                revision,
+                &current,
+                &current,
+                format!("config applied generation={generation}"),
+            );
+            let _ = self.metrics.increment(METRIC_CONFIG_APPLIES, &[]);
+            let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
+            self.persist(&state)?;
+        }
+        Ok(ApplyResponse {
+            valid,
+            dry_run: request.dry_run,
+            applied,
+            generation: state.config_generation,
+            diagnostics,
+            diff,
+        })
+    }
+
+    fn profiles(&self) -> Result<Vec<ProfileView>, DaemonError> {
+        let files = profile_files(&self.profiles_dir)?;
+        let state = self.lock();
+        let active = state.status.profile.clone();
+        let mut views = Vec::with_capacity(files.len());
+        let mut file_names = BTreeSet::new();
+        for (name, path) in files {
+            file_names.insert(name.clone());
+            let group = local_profile_group(&state, &name).to_string();
+            let view = match load_profile(&path, None) {
+                Ok(profile) => ProfileView {
+                    name: name.clone(),
+                    path: path.display().to_string(),
+                    group,
+                    active: active.as_deref() == Some(name.as_str()),
+                    valid: true,
+                    outbound: Some(profile.route_target().to_string()),
+                    error: None,
+                },
+                Err(error) => ProfileView {
+                    name: name.clone(),
+                    path: path.display().to_string(),
+                    group,
+                    active: active.as_deref() == Some(name.as_str()),
+                    valid: false,
+                    outbound: None,
+                    error: Some(redact(&format!("{error:#}"))),
+                },
+            };
+            views.push(view);
+        }
+        for profile in state.profiles.profiles() {
+            if !matches!(profile.origin, ProfileOrigin::Subscription { .. })
+                || file_names.contains(&profile.id)
+            {
+                continue;
+            }
+            let Some(group) = owning_subscription_group(&state, &profile.id) else {
+                continue;
+            };
+            let active = active.as_deref() == Some(profile.id.as_str());
+            views.push(subscription_profile_view(
+                &self.state_dir,
+                &group.name,
+                profile,
+                active,
+            ));
+        }
+        views.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(views)
+    }
+
+    fn profile_groups(&self) -> Result<ProfileGroupsResponse, DaemonError> {
+        let mut state = self.lock();
+        let timestamp = rfc3339(now_seconds());
+        sync_profile_store(&mut state.profiles, &self.profiles_dir, &timestamp)?;
+        let response = profile_groups_response(&state, &profile_files(&self.profiles_dir)?);
+        self.persist(&state)?;
+        Ok(response)
+    }
+
+    fn create_profile_group(
+        &self,
+        request: ProfileGroupRequest,
+    ) -> Result<ProfileGroupsResponse, DaemonError> {
+        let name = normalize_group_name(&request.name)?;
+        let mut state = self.lock();
+        require_local_group(&state, &name)?;
+        if !state.profile_groups.iter().any(|group| group == &name) {
+            state.profile_groups.push(name.clone());
+            state.profile_groups.sort();
+            push_log(
+                &mut state,
+                "info",
+                format!("profile group `{name}` created"),
+            );
+            push_event(&mut state, "group", format!("created group={name}"));
+            self.persist(&state)?;
+        }
+        Ok(profile_groups_response(
+            &state,
+            &profile_files(&self.profiles_dir)?,
+        ))
+    }
+
+    fn assign_profile_group(
+        &self,
+        profile: &str,
+        request: ProfileGroupRequest,
+    ) -> Result<ProfileView, DaemonError> {
+        let group = normalize_group_name(&request.name)?;
+        let files = profile_files(&self.profiles_dir)?;
+        let mut state = self.lock();
+        let timestamp = rfc3339(now_seconds());
+        sync_profile_store(&mut state.profiles, &self.profiles_dir, &timestamp)?;
+        require_local_group(&state, &group)?;
+        if owning_subscription_group(&state, profile).is_some() {
+            return Err(DaemonError::invalid(
+                "subscription profiles can be copied to local groups",
+            ));
+        }
+        let path = files
+            .into_iter()
+            .find_map(|(candidate, path)| (candidate == profile).then_some(path))
+            .ok_or_else(|| DaemonError::not_found(format!("profile `{profile}` does not exist")))?;
+        let previous_group = state
+            .local_profile_groups
+            .insert(profile.to_string(), group.clone());
+        let added_group = !state.profile_groups.contains(&group);
+        if added_group {
+            state.profile_groups.push(group.clone());
+            state.profile_groups.sort();
+        }
+        if let Err(error) = self.persist_profile_change(
+            &mut state,
+            format!("profile `{profile}` assigned to group `{group}`"),
+            "group",
+            format!("profile={profile} group={group}"),
+        ) {
+            state.local_profile_groups.remove(profile);
+            if let Some(previous_group) = previous_group {
+                state
+                    .local_profile_groups
+                    .insert(profile.to_string(), previous_group);
+            }
+            if added_group {
+                state.profile_groups.retain(|name| name != &group);
+            }
+            return Err(error);
+        }
+        let active = state.status.profile.as_deref() == Some(profile);
+        drop(state);
+        let view = match load_profile(&path, None) {
+            Ok(loaded) => ProfileView {
+                name: profile.to_string(),
+                path: path.display().to_string(),
+                group,
+                active,
+                valid: true,
+                outbound: Some(loaded.route_target().to_string()),
+                error: None,
+            },
+            Err(error) => ProfileView {
+                name: profile.to_string(),
+                path: path.display().to_string(),
+                group,
+                active,
+                valid: false,
+                outbound: None,
+                error: Some(redact(&format!("{error:#}"))),
+            },
+        };
+        Ok(view)
+    }
+
+    fn import_profile(&self, request: ImportRequest) -> Result<ImportResponse, DaemonError> {
+        let source = request.source.trim();
+        if source.is_empty() {
+            return Err(DaemonError::invalid("import source is empty"));
+        }
+        let trimmed = source.trim_start();
+        let is_link = !trimmed.starts_with('{') && trimmed.contains("://");
+        let (rendered, tag, diagnostics, losses) = if is_link {
+            let outcome = import_share_link(trimmed).map_err(|error| {
+                DaemonError::config(format!(
+                    "share link import failed: {}",
+                    redact(&error.to_string())
+                ))
+            })?;
+            let rendered = serde_json::to_string_pretty(&outcome.config).map_err(|error| {
+                DaemonError::new("EIO", format!("cannot encode profile: {error}"), None, 1)
+            })?;
+            (
+                rendered,
+                Some(outcome.tag),
+                Vec::new(),
+                loss_views(&outcome.losses),
+            )
+        } else {
+            let checked = check_str(source);
+            let diagnostics = diagnostic_views(&checked.diagnostics);
+            if checked.has_errors() {
+                return Ok(ImportResponse {
+                    valid: false,
+                    name: None,
+                    path: None,
+                    tag: None,
+                    diagnostics,
+                    losses: Vec::new(),
+                });
+            }
+            let validated = checked
+                .config
+                .ok_or_else(|| DaemonError::config("configuration could not be validated"))?;
+            let config = validated.config();
+            let tag = selected_config_tag(config);
+            let rendered = serde_json::to_string_pretty(config).map_err(|error| {
+                DaemonError::new("EIO", format!("cannot encode profile: {error}"), None, 1)
+            })?;
+            (rendered, tag, diagnostics, Vec::new())
+        };
+        let raw_name = request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or(tag.as_deref())
+            .unwrap_or("profile");
+        let name = sanitize_profile_name(raw_name);
+        let group = normalize_group_name(request.group.as_deref().unwrap_or("local"))?;
+        let mut state = self.lock();
+        require_local_group(&state, &group)?;
+        if group != "local" && !state.profile_groups.contains(&group) {
+            return Err(DaemonError::not_found(
+                "local destination group does not exist",
+            ));
+        }
+        if owning_subscription_group(&state, &name).is_some() {
+            return Err(DaemonError::new(
+                "ECONFLICT",
+                format!("profile `{name}` already exists"),
+                Some("choose a different profile name"),
+                1,
+            ));
+        }
+        if !self.profiles_dir.exists() {
+            std::fs::create_dir_all(&self.profiles_dir).map_err(|error| {
+                DaemonError::new(
+                    "EIO",
+                    format!(
+                        "cannot create profiles directory {}: {error}",
+                        self.profiles_dir.display()
+                    ),
+                    None,
+                    1,
+                )
+            })?;
+        }
+        let path = self.profiles_dir.join(format!("{name}.ordn"));
+        let mut file = match crate::fs_secure::create_private_file(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(DaemonError::new(
+                    "ECONFLICT",
+                    format!("profile `{name}` already exists"),
+                    Some("choose a different profile name or delete the existing profile first"),
+                    1,
+                ));
+            }
+            Err(error) => {
+                return Err(DaemonError::new(
+                    "EIO",
+                    format!("cannot create profile `{name}`: {error}"),
+                    None,
+                    1,
+                ));
+            }
+        };
+        let mut content = rendered;
+        content.push('\n');
+        if let Err(error) = file.write_all(content.as_bytes()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(DaemonError::new(
+                "EIO",
+                format!("cannot write profile `{name}`: {error}"),
+                None,
+                1,
+            ));
+        }
+        drop(file);
+        let timestamp = rfc3339(now_seconds());
+        let previous_profiles = state.profiles.clone();
+        let previous_group = state.local_profile_groups.insert(name.clone(), group);
+        let store_result = sync_profile_store(&mut state.profiles, &self.profiles_dir, &timestamp)
+            .and_then(|()| {
+                self.persist_profile_change(
+                    &mut state,
+                    format!("profile `{name}` imported"),
+                    "import",
+                    format!("profile={name}"),
+                )
+            });
+        if let Err(error) = store_result {
+            state.profiles = previous_profiles;
+            state.local_profile_groups.remove(&name);
+            if let Some(previous_group) = previous_group {
+                state.local_profile_groups.insert(name, previous_group);
+            }
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        Ok(ImportResponse {
+            valid: true,
+            name: Some(name),
+            path: Some(path.display().to_string()),
+            tag,
+            diagnostics,
+            losses,
+        })
+    }
+
+    fn preview_profile_link(
+        &self,
+        request: CheckRequest,
+    ) -> Result<ProfileLinkPreview, DaemonError> {
+        let outcome = import_share_link(request.source.trim()).map_err(|error| {
+            DaemonError::config(format!(
+                "share link import failed: {}",
+                redact(&error.to_string())
+            ))
+        })?;
+        let source = serde_json::to_string_pretty(&outcome.config)
+            .map_err(|_| DaemonError::config("cannot encode the profile draft"))?;
+        Ok(ProfileLinkPreview {
+            name: outcome.tag,
+            source,
+            losses: loss_views(&outcome.losses),
+        })
+    }
+
+    fn delete_profile(&self, name: &str) -> Result<(), DaemonError> {
+        let mut state = self.lock();
+        if owning_subscription_group(&state, name).is_some() {
+            return Err(DaemonError::invalid(
+                "subscription profiles are managed by their link",
+            ));
+        }
+        if state.status.profile.as_deref() == Some(name)
+            && matches!(
+                state.status.state.as_str(),
+                "active" | "starting" | "stopping"
+            )
+        {
+            return Err(DaemonError::invalid(
+                "disconnect this profile before deleting it",
+            ));
+        }
+        let path = profile_files(&self.profiles_dir)?
+            .into_iter()
+            .find_map(|(candidate, path)| (candidate == name).then_some(path))
+            .ok_or_else(|| DaemonError::not_found("profile does not exist"))?;
+        let staged = path.with_extension("ordn.deleted");
+        if staged.exists() {
+            return Err(DaemonError::config(
+                "a previous profile deletion needs recovery",
+            ));
+        }
+        let mut next_profiles = state.profiles.clone();
+        if next_profiles.get(name).is_some() {
+            next_profiles.remove(name).map_err(|_| {
+                DaemonError::config("the profile is active or referenced by another profile")
+            })?;
+        }
+        std::fs::rename(&path, &staged)
+            .map_err(|_| DaemonError::config("cannot stage profile deletion"))?;
+        let previous_profiles = std::mem::replace(&mut state.profiles, next_profiles);
+        let previous_group = state.local_profile_groups.remove(name);
+        let previous_last = state.status.last_profile.clone();
+        if state.status.last_profile.as_deref() == Some(name) {
+            state.status.last_profile = None;
+        }
+        if let Err(error) = self.persist_profile_change(
+            &mut state,
+            format!("profile `{name}` deleted"),
+            "profile",
+            format!("deleted name={name}"),
+        ) {
+            state.profiles = previous_profiles;
+            state.status.last_profile = previous_last;
+            if let Some(group) = previous_group {
+                state.local_profile_groups.insert(name.to_string(), group);
+            }
+            std::fs::rename(&staged, &path).map_err(|_| {
+                DaemonError::config("cannot restore the staged profile after a failed deletion")
+            })?;
+            return Err(error);
+        }
+        std::fs::remove_file(&staged).map_err(|_| {
+            DaemonError::config(
+                "profile was removed from the list but its staged file could not be deleted",
+            )
+        })?;
+        Ok(())
+    }
+
+    fn check_profile_source(&self, request: CheckRequest) -> Result<CheckResponse, DaemonError> {
+        let checked = check_str(&request.source);
+        Ok(CheckResponse {
+            valid: !checked.has_errors(),
+            diagnostics: diagnostic_views(&checked.diagnostics),
+        })
+    }
+
+    fn update_profile(
+        &self,
+        name: &str,
+        request: UpdateProfileRequest,
+    ) -> Result<ImportResponse, DaemonError> {
+        let mut state = self.lock();
+        let files = profile_files(&self.profiles_dir)?;
+        let path = files
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, path)| path.clone())
+            .ok_or_else(|| DaemonError::not_found(format!("profile `{name}` does not exist")))?;
+        let checked = check_str(&request.source);
+        let diagnostics = diagnostic_views(&checked.diagnostics);
+        if checked.has_errors() {
+            return Ok(ImportResponse {
+                valid: false,
+                name: None,
+                path: None,
+                tag: None,
+                diagnostics,
+                losses: Vec::new(),
+            });
+        }
+        let validated = checked
+            .config
+            .ok_or_else(|| DaemonError::config("configuration could not be validated"))?;
+        let config = validated.config();
+        let tag = selected_config_tag(config);
+        let mut rendered = serde_json::to_string_pretty(config).map_err(|error| {
+            DaemonError::new("EIO", format!("cannot encode profile: {error}"), None, 1)
+        })?;
+        rendered.push('\n');
+        let temporary = self.profiles_dir.join(format!("{name}.ordn.tmp"));
+        let _ = std::fs::remove_file(&temporary);
+        let mut file = crate::fs_secure::create_private_file(&temporary).map_err(|error| {
+            DaemonError::new(
+                "EIO",
+                format!("cannot stage profile `{name}`: {error}"),
+                None,
+                1,
+            )
+        })?;
+        if let Err(error) = file.write_all(rendered.as_bytes()) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(DaemonError::new(
+                "EIO",
+                format!("cannot write profile `{name}`: {error}"),
+                None,
+                1,
+            ));
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&temporary, &path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(DaemonError::new(
+                "EIO",
+                format!("cannot replace profile `{name}`: {error}"),
+                None,
+                1,
+            ));
+        }
+        let timestamp = rfc3339(now_seconds());
+        sync_profile_store(&mut state.profiles, &self.profiles_dir, &timestamp)?;
+        push_log(&mut state, "info", format!("profile `{name}` updated"));
+        push_event(&mut state, "profile", format!("updated name={name}"));
+        self.persist(&state)?;
+        Ok(ImportResponse {
+            valid: true,
+            name: Some(name.to_string()),
+            path: Some(path.display().to_string()),
+            tag,
+            diagnostics,
+            losses: Vec::new(),
+        })
+    }
+
+    fn format_profile_source(
+        &self,
+        request: FormatProfileRequest,
+    ) -> Result<FormatProfileResponse, DaemonError> {
+        let formatted = format_source(&request.source).map_err(|error| {
+            DaemonError::invalid(format!(
+                "cannot format JSONC: {}",
+                redact(&error.to_string())
+            ))
+        })?;
+        let changed = formatted != request.source;
+        Ok(FormatProfileResponse { formatted, changed })
+    }
+
+    fn export_profile(&self, name: &str, format: &str) -> Result<ExportResponse, DaemonError> {
+        if !matches!(format, "link" | "config") {
+            return Err(DaemonError::invalid("`format` must be link or config"));
+        }
+        let files = profile_files(&self.profiles_dir)?;
+        let path = if let Some(path) = files
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, path)| path.clone())
+        {
+            path
+        } else {
+            let mut state = self.lock();
+            let timestamp = rfc3339(now_seconds());
+            sync_profile_store(&mut state.profiles, &self.profiles_dir, &timestamp)?;
+            subscription_profile_path_for_state(&state, &self.state_dir, name)
+                .ok_or_else(|| DaemonError::not_found(format!("profile `{name}` does not exist")))?
+        };
+        let raw = std::fs::read_to_string(&path).map_err(|error| {
+            DaemonError::new(
+                "EIO",
+                format!("cannot read profile `{name}`: {error}"),
+                None,
+                1,
+            )
+        })?;
+        let content = if format == "config" {
+            raw
+        } else {
+            let checked = check_str(&raw);
+            let validated = checked.config.ok_or_else(|| {
+                DaemonError::config(format!("profile `{name}` does not validate"))
+            })?;
+            let config = validated.config();
+            let tag = selected_config_tag(config).ok_or_else(|| {
+                DaemonError::config(format!("profile `{name}` has no outbound to export"))
+            })?;
+            export_share_link(config, &tag).map_err(|error| {
+                DaemonError::config(format!(
+                    "cannot export profile `{name}`: {}",
+                    redact(&error.to_string())
+                ))
+            })?
+        };
+        Ok(ExportResponse {
+            name: name.to_string(),
+            format: format.to_string(),
+            content,
+        })
+    }
+
+    fn subscriptions(&self) -> Result<SubscriptionListResponse, DaemonError> {
+        let state = self.lock();
+        Ok(subscription_list(&state))
+    }
+
+    fn create_subscription(
+        &self,
+        request: CreateSubscriptionRequest,
+    ) -> Result<SubscriptionView, DaemonError> {
+        let name = validate_subscription_name(&request.name)?;
+        let url = validate_subscription_url(&request.url)?;
+        let interval_secs = validate_subscription_interval(
+            request
+                .interval_secs
+                .unwrap_or(DEFAULT_SUBSCRIPTION_INTERVAL),
+        )?;
+        let filters = validate_subscription_filters(request.filters)?;
+        let url_hash = subscription_url_hash(&url);
+        let mut state = self.lock();
+        if name == "local" || state.profile_groups.contains(&name) {
+            return Err(DaemonError::invalid(
+                "choose a name that is separate from local groups",
+            ));
+        }
+        if state.subscriptions.iter().any(|meta| meta.name == name)
+            || state
+                .subscription_groups
+                .iter()
+                .any(|group| group.name == name)
+        {
+            return Err(DaemonError::new(
+                "ECONFLICT",
+                format!("subscription `{name}` already exists"),
+                None,
+                1,
+            ));
+        }
+        let meta = SubscriptionMeta {
+            name: name.clone(),
+            url,
+            interval_secs,
+            enabled: request.enabled.unwrap_or(true),
+            allow_private: request.allow_private.unwrap_or(false),
+            filters,
+            status: "never_updated".to_string(),
+            last_checked_at: None,
+            last_revision: 0,
+            last_error: None,
+            created_at: now_seconds(),
+        };
+        state.subscriptions.push(meta.clone());
+        state
+            .subscription_groups
+            .push(SubscriptionGroup::new(name.clone(), url_hash));
+        if !state.profile_groups.iter().any(|group| group == &name) {
+            state.profile_groups.push(name.clone());
+            state.profile_groups.sort();
+        }
+        push_log(&mut state, "info", format!("subscription `{name}` added"));
+        push_event(&mut state, "subscription", format!("added name={name}"));
+        let group = state
+            .subscription_groups
+            .iter()
+            .find(|group| group.name == name)
+            .cloned()
+            .ok_or_else(|| DaemonError::new("EIO", "subscription group missing", None, 1))?;
+        let view = subscription_view(&group, Some(&meta));
+        self.persist(&state)?;
+        Ok(view)
+    }
+
+    fn update_subscription(
+        &self,
+        name: &str,
+        request: UpdateSubscriptionRequest,
+    ) -> Result<SubscriptionView, DaemonError> {
+        let mut state = self.lock();
+        let meta_idx = state
+            .subscriptions
+            .iter()
+            .position(|meta| meta.name == name)
+            .ok_or_else(|| {
+                DaemonError::not_found(format!("subscription `{name}` does not exist"))
+            })?;
+        let group_idx = state
+            .subscription_groups
+            .iter()
+            .position(|group| group.name == name)
+            .ok_or_else(|| {
+                DaemonError::not_found(format!("subscription `{name}` does not exist"))
+            })?;
+        let mut meta = state.subscriptions[meta_idx].clone();
+        if let Some(interval_secs) = request.interval_secs {
+            meta.interval_secs = validate_subscription_interval(interval_secs)?;
+        }
+        if let Some(enabled) = request.enabled {
+            meta.enabled = enabled;
+        }
+        if let Some(allow_private) = request.allow_private {
+            meta.allow_private = allow_private;
+        }
+        if let Some(filters) = request.filters {
+            meta.filters = validate_subscription_filters(filters)?;
+        }
+        if let Some(raw_url) = request.url {
+            let url = validate_subscription_url(&raw_url)?;
+            let hash = subscription_url_hash(&url);
+            let old_profiles: Vec<Profile> = state.subscription_groups[group_idx].profiles.clone();
+            let old_ids: Vec<String> = old_profiles
+                .iter()
+                .map(|profile| profile.id.clone())
+                .collect();
+            sync_subscription_profiles(&mut state, &self.state_dir, name, &[], &old_ids);
+            let group = &mut state.subscription_groups[group_idx];
+            group.url_hash = hash;
+            group.etag = None;
+            group.profiles.clear();
+            meta.url = url;
+            meta.status = "never_updated".to_string();
+            meta.last_checked_at = None;
+            meta.last_revision = 0;
+            meta.last_error = None;
+            meta.created_at = now_seconds();
+        }
+        state.subscriptions[meta_idx] = meta;
+        push_log(&mut state, "info", format!("subscription `{name}` updated"));
+        push_event(&mut state, "subscription", format!("settings name={name}"));
+        let group = state.subscription_groups[group_idx].clone();
+        let meta = state.subscriptions[meta_idx].clone();
+        let view = subscription_view(&group, Some(&meta));
+        self.persist(&state)?;
+        Ok(view)
+    }
+
+    fn delete_subscription(&self, name: &str) -> Result<SubscriptionListResponse, DaemonError> {
+        let mut state = self.lock();
+        let group_idx = state
+            .subscription_groups
+            .iter()
+            .position(|group| group.name == name)
+            .ok_or_else(|| {
+                DaemonError::not_found(format!("subscription `{name}` does not exist"))
+            })?;
+        let old_ids: Vec<String> = state.subscription_groups[group_idx]
+            .profiles
+            .iter()
+            .map(|profile| profile.id.clone())
+            .collect();
+        sync_subscription_profiles(&mut state, &self.state_dir, name, &[], &old_ids);
+        remove_subscription_configs(&self.state_dir, name);
+        state.subscription_groups.remove(group_idx);
+        state.subscriptions.retain(|meta| meta.name != name);
+        state.subscription_cancels.remove(name);
+        if !state
+            .profiles
+            .profiles()
+            .any(|profile| profile.group == name)
+        {
+            state.profile_groups.retain(|group| group != name);
+        }
+        push_log(&mut state, "info", format!("subscription `{name}` deleted"));
+        push_event(&mut state, "subscription", format!("deleted name={name}"));
+        let response = subscription_list(&state);
+        self.persist(&state)?;
+        Ok(response)
+    }
+
+    fn update_subscription_now(
+        &self,
+        name: &str,
+    ) -> Result<SubscriptionUpdateResponse, DaemonError> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (meta, etag, policy) = {
+            let mut state = self.lock();
+            let meta = state
+                .subscriptions
+                .iter()
+                .find(|meta| meta.name == name)
+                .cloned()
+                .ok_or_else(|| {
+                    DaemonError::not_found(format!("subscription `{name}` does not exist"))
+                })?;
+            if meta.url.is_empty() {
+                return Err(DaemonError::invalid(format!(
+                    "subscription `{name}` has no URL configured"
+                )));
+            }
+            if state.subscription_cancels.contains_key(name) {
+                return Err(DaemonError::new(
+                    "ECONFLICT",
+                    format!("subscription `{name}` is already updating"),
+                    None,
+                    1,
+                ));
+            }
+            let group = state
+                .subscription_groups
+                .iter()
+                .find(|group| group.name == name)
+                .ok_or_else(|| {
+                    DaemonError::not_found(format!("subscription `{name}` does not exist"))
+                })?;
+            let etag = group.etag.clone();
+            state
+                .subscription_cancels
+                .insert(name.to_string(), cancel.clone());
+            let policy = crate::http_security::FetchPolicy {
+                allow_private: meta.allow_private,
+                require_hybrid: state.requires_hybrid_key_exchange(),
+            };
+            (meta, etag, policy)
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                DaemonError::new(
+                    "EIO",
+                    format!("cannot start subscription runtime: {error}"),
+                    None,
+                    1,
+                )
+            })?;
+        let outcome = runtime.block_on(fetch_subscription_feed(
+            &meta.url,
+            etag.as_deref(),
+            policy,
+            cancel,
+            SUBSCRIPTION_TIMEOUT,
+        ));
+        let mut state = self.lock();
+        state.subscription_cancels.remove(name);
+        let now = now_seconds();
+        let meta_idx = state
+            .subscriptions
+            .iter()
+            .position(|candidate| candidate.name == name)
+            .ok_or_else(|| {
+                DaemonError::not_found(format!("subscription `{name}` does not exist"))
+            })?;
+        let group_idx = state
+            .subscription_groups
+            .iter()
+            .position(|group| group.name == name)
+            .ok_or_else(|| {
+                DaemonError::not_found(format!("subscription `{name}` does not exist"))
+            })?;
+        let previous_ids: Vec<String> = state.subscription_groups[group_idx]
+            .profiles
+            .iter()
+            .map(|profile| profile.id.clone())
+            .collect();
+        match outcome {
+            Ok(FetchOutcome::Cancelled) => {
+                let meta = &mut state.subscriptions[meta_idx];
+                meta.status = "cancelled".to_string();
+                meta.last_checked_at = Some(now);
+                meta.last_error = None;
+                push_log(
+                    &mut state,
+                    "info",
+                    format!("subscription `{name}` update cancelled"),
+                );
+                let subscription = subscription_view(
+                    &state.subscription_groups[group_idx],
+                    Some(&state.subscriptions[meta_idx]),
+                );
+                self.persist(&state)?;
+                Ok(SubscriptionUpdateResponse {
+                    subscription,
+                    changed: false,
+                    added: Vec::new(),
+                    updated: Vec::new(),
+                    removed: Vec::new(),
+                    unchanged: previous_ids,
+                })
+            }
+            Ok(FetchOutcome::NotModified) => {
+                let meta = &mut state.subscriptions[meta_idx];
+                meta.status = "unchanged".to_string();
+                meta.last_checked_at = Some(now);
+                meta.last_error = None;
+                push_log(
+                    &mut state,
+                    "info",
+                    format!("subscription `{name}` not modified"),
+                );
+                let subscription = subscription_view(
+                    &state.subscription_groups[group_idx],
+                    Some(&state.subscriptions[meta_idx]),
+                );
+                self.persist(&state)?;
+                Ok(SubscriptionUpdateResponse {
+                    subscription,
+                    changed: false,
+                    added: Vec::new(),
+                    updated: Vec::new(),
+                    removed: Vec::new(),
+                    unchanged: previous_ids,
+                })
+            }
+            Ok(FetchOutcome::Updated { etag, body }) => {
+                let current_ids: BTreeSet<String> = state
+                    .subscription_groups
+                    .iter()
+                    .find(|group| group.name == name)
+                    .map(|group| {
+                        group
+                            .profiles
+                            .iter()
+                            .map(|profile| profile.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut reserved_ids: BTreeSet<String> = state
+                    .profiles
+                    .profiles()
+                    .map(|profile| profile.id.clone())
+                    .filter(|id| !current_ids.contains(id))
+                    .collect();
+                if let Ok(files) = profile_files(&self.profiles_dir) {
+                    reserved_ids.extend(files.into_iter().map(|(file_name, _)| file_name));
+                }
+                let normalized_body = normalize_subscription_body(&body, &reserved_ids)
+                    .map_err(|error| redact(&error.to_string()));
+                let filters = state.subscriptions[meta_idx].filters.clone();
+                let filtered_body = normalized_body.and_then(|body| {
+                    if filters_empty(&filters) {
+                        Ok(body)
+                    } else {
+                        parse_feed(&body)
+                            .map_err(|error| redact(&error.to_string()))
+                            .and_then(|profiles| {
+                                let filtered = filter_subscription_profiles(profiles, &filters);
+                                serde_json::to_string(&serde_json::json!({ "profiles": filtered }))
+                                    .map_err(|error| redact(&error.to_string()))
+                            })
+                    }
+                });
+                let filtered_body = match filtered_body {
+                    Ok(filtered) => filtered,
+                    Err(error) => {
+                        let meta = &mut state.subscriptions[meta_idx];
+                        meta.status = "error".to_string();
+                        meta.last_checked_at = Some(now);
+                        meta.last_error = Some(error.clone());
+                        push_log(
+                            &mut state,
+                            "warn",
+                            format!("subscription `{name}` update rejected: {error}"),
+                        );
+                        push_event(&mut state, "subscription", format!("error name={name}"));
+                        let subscription = subscription_view(
+                            &state.subscription_groups[group_idx],
+                            Some(&state.subscriptions[meta_idx]),
+                        );
+                        self.persist(&state)?;
+                        return Ok(SubscriptionUpdateResponse {
+                            subscription,
+                            changed: false,
+                            added: Vec::new(),
+                            updated: Vec::new(),
+                            removed: Vec::new(),
+                            unchanged: previous_ids,
+                        });
+                    }
+                };
+                let provider = SingleReplyProvider {
+                    reply: ProviderReply::Updated {
+                        etag,
+                        body: filtered_body,
+                    },
+                };
+                let report_result = {
+                    let group = &mut state.subscription_groups[group_idx];
+                    group.update(&provider)
+                };
+                match report_result {
+                    Ok(report) => {
+                        let profiles = state.subscription_groups[group_idx].profiles.clone();
+                        sync_subscription_profiles(
+                            &mut state,
+                            &self.state_dir,
+                            name,
+                            &profiles,
+                            &report.removed,
+                        );
+                        let changed = report.changed;
+                        let meta = &mut state.subscriptions[meta_idx];
+                        meta.status = if changed { "updated" } else { "unchanged" }.to_string();
+                        if changed {
+                            meta.last_revision = meta.last_revision.saturating_add(1);
+                        }
+                        meta.last_checked_at = Some(now);
+                        meta.last_error = None;
+                        push_log(
+                            &mut state,
+                            "info",
+                            format!(
+                                "subscription `{name}` updated ({} added, {} updated, {} removed)",
+                                report.added.len(),
+                                report.updated.len(),
+                                report.removed.len()
+                            ),
+                        );
+                        push_event(
+                            &mut state,
+                            "subscription",
+                            format!("updated name={name} changed={changed}"),
+                        );
+                        let subscription = subscription_view(
+                            &state.subscription_groups[group_idx],
+                            Some(&state.subscriptions[meta_idx]),
+                        );
+                        self.persist(&state)?;
+                        Ok(SubscriptionUpdateResponse {
+                            subscription,
+                            changed,
+                            added: report.added,
+                            updated: report.updated,
+                            removed: report.removed,
+                            unchanged: report.unchanged,
+                        })
+                    }
+                    Err(error) => {
+                        let message = redact(&error.to_string());
+                        let meta = &mut state.subscriptions[meta_idx];
+                        meta.status = "error".to_string();
+                        meta.last_checked_at = Some(now);
+                        meta.last_error = Some(message.clone());
+                        push_log(
+                            &mut state,
+                            "warn",
+                            format!("subscription `{name}` update rejected: {message}"),
+                        );
+                        push_event(&mut state, "subscription", format!("error name={name}"));
+                        let subscription = subscription_view(
+                            &state.subscription_groups[group_idx],
+                            Some(&state.subscriptions[meta_idx]),
+                        );
+                        self.persist(&state)?;
+                        Ok(SubscriptionUpdateResponse {
+                            subscription,
+                            changed: false,
+                            added: Vec::new(),
+                            updated: Vec::new(),
+                            removed: Vec::new(),
+                            unchanged: previous_ids,
+                        })
+                    }
+                }
+            }
+            Err(error) => {
+                let meta = &mut state.subscriptions[meta_idx];
+                meta.status = "error".to_string();
+                meta.last_checked_at = Some(now);
+                meta.last_error = Some(error.clone());
+                push_log(
+                    &mut state,
+                    "warn",
+                    format!("subscription `{name}` update failed: {error}"),
+                );
+                push_event(&mut state, "subscription", format!("error name={name}"));
+                let subscription = subscription_view(
+                    &state.subscription_groups[group_idx],
+                    Some(&state.subscriptions[meta_idx]),
+                );
+                self.persist(&state)?;
+                Ok(SubscriptionUpdateResponse {
+                    subscription,
+                    changed: false,
+                    added: Vec::new(),
+                    updated: Vec::new(),
+                    removed: Vec::new(),
+                    unchanged: previous_ids,
+                })
+            }
+        }
+    }
+
+    fn cancel_subscription_update(
+        &self,
+        name: &str,
+    ) -> Result<SubscriptionCancelResponse, DaemonError> {
+        let state = self.lock();
+        if !state.subscriptions.iter().any(|meta| meta.name == name)
+            && !state
+                .subscription_groups
+                .iter()
+                .any(|group| group.name == name)
+        {
+            return Err(DaemonError::not_found(format!(
+                "subscription `{name}` does not exist"
+            )));
+        }
+        let cancelled = if let Some(flag) = state.subscription_cancels.get(name) {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        };
+        Ok(SubscriptionCancelResponse { cancelled })
+    }
+
+    fn settings(&self) -> Result<SettingsResponse, DaemonError> {
+        let state = self.lock();
+        Ok(settings_response(
+            &state.settings,
+            self.ne_ipc_available,
+            self.tunnel_template.is_some(),
+            state.profiles.profiles().count(),
+        ))
+    }
+
+    fn update_settings(
+        &self,
+        mut settings: SettingsDocument,
+    ) -> Result<SettingsResponse, DaemonError> {
+        settings.shortcuts.migrate_legacy_sidebar();
+        validate_settings(&settings)?;
+        self.validate_native_mode_available(&settings)?;
+        let _lifecycle = self.lifecycle_lock();
+        let mut state = self.lock();
+        ensure_cleanup_complete(&state)?;
+        let previous = state.settings.clone();
+        if state.status.state == "active"
+            && mode_uses_tun(&previous.connection.mode) != mode_uses_tun(&settings.connection.mode)
+        {
+            return Err(DaemonError::new(
+                "EINVAL",
+                "disconnect before changing TUN participation; proxy-only mode changes apply while connected",
+                Some("disconnect first, then change the connection mode"),
+                64,
+            ));
+        }
+        let dismissed = previous
+            .security
+            .as_ref()
+            .map(|settings| settings.dismissed_tips.clone())
+            .unwrap_or_default();
+        if let Some(security) = &mut settings.security {
+            security.dismissed_tips = dismissed;
+        } else {
+            settings.security = previous.security.clone();
+        }
+        state.settings = settings;
+        let manage_local_proxy =
+            !(self.ne_ipc_available && state.settings.connection.mode == "native");
+        sync_proxy_after_settings_change(
+            &mut state,
+            &previous,
+            ProxySyncContext {
+                manage_os_proxy: self.manage_os_proxy,
+                manage_local_proxy,
+                state_dir: &self.state_dir,
+            },
+            Some(self.routing_logs.sink()),
+            self.traffic.sink(),
+            Some(self.traffic.connection_sink()),
+            Some(Arc::clone(&self.traces)),
+        )?;
+        push_log(&mut state, "info", "settings updated");
+        push_event(&mut state, "settings", "updated");
+        let response = settings_response(
+            &state.settings,
+            self.ne_ipc_available,
+            self.tunnel_template.is_some(),
+            state.profiles.profiles().count(),
+        );
+        self.persist(&state)?;
+        Ok(response)
+    }
+
+    fn update_security_tip(
+        &self,
+        update: SecurityTipUpdate,
+    ) -> Result<SettingsResponse, DaemonError> {
+        if !matches!(
+            update.id.as_str(),
+            "connection.post_quantum_key_exchange"
+                | "profiles.post_quantum_key_exchange"
+                | "outbounds.post_quantum_key_exchange"
+        ) {
+            return Err(DaemonError::invalid("unknown security tip"));
+        }
+        let mut state = self.lock();
+        let previous = state.settings.security.clone();
+        let security = state.settings.security.get_or_insert_with(Default::default);
+        if update.dismissed {
+            security.dismissed_tips.insert(update.id);
+        } else {
+            security.dismissed_tips.remove(&update.id);
+        }
+        if let Err(error) = self.persist(&state) {
+            state.settings.security = previous;
+            return Err(error);
+        }
+        Ok(settings_response(
+            &state.settings,
+            self.ne_ipc_available,
+            self.tunnel_template.is_some(),
+            state.profiles.profiles().count(),
+        ))
+    }
+
+    fn reset_settings(&self) -> Result<SettingsResponse, DaemonError> {
+        let _lifecycle = self.lifecycle_lock();
+        self.validate_native_mode_available(&SettingsDocument::default())?;
+        let mut state = self.lock();
+        ensure_cleanup_complete(&state)?;
+        let previous = state.settings.clone();
+        let reset = SettingsDocument::default();
+        if state.status.state == "active"
+            && mode_uses_tun(&previous.connection.mode) != mode_uses_tun(&reset.connection.mode)
+        {
+            return Err(DaemonError::new(
+                "EINVAL",
+                "disconnect before resetting settings that change TUN participation",
+                Some("disconnect first, then reset settings"),
+                64,
+            ));
+        }
+        state.settings = reset;
+        let manage_local_proxy =
+            !(self.ne_ipc_available && state.settings.connection.mode == "native");
+        sync_proxy_after_settings_change(
+            &mut state,
+            &previous,
+            ProxySyncContext {
+                manage_os_proxy: self.manage_os_proxy,
+                manage_local_proxy,
+                state_dir: &self.state_dir,
+            },
+            Some(self.routing_logs.sink()),
+            self.traffic.sink(),
+            Some(self.traffic.connection_sink()),
+            Some(Arc::clone(&self.traces)),
+        )?;
+        push_log(&mut state, "info", "settings reset to defaults");
+        push_event(&mut state, "settings", "reset");
+        let response = settings_response(
+            &state.settings,
+            self.ne_ipc_available,
+            self.tunnel_template.is_some(),
+            state.profiles.profiles().count(),
+        );
+        self.persist(&state)?;
+        Ok(response)
+    }
+
+    fn backup_settings(&self, include_secrets: bool) -> Result<SettingsBackup, DaemonError> {
+        let state = self.lock();
+        let mut settings = state.settings.clone();
+        if !include_secrets {
+            settings.subscriptions.hwid.clear();
+            settings.subscriptions.custom_params.clear();
+        }
+        Ok(SettingsBackup {
+            schema_version: 1,
+            exported_at: Some(now_seconds()),
+            settings,
+            sections: Vec::new(),
+            include_secrets,
+        })
+    }
+
+    fn restore_settings(
+        &self,
+        mut backup: SettingsBackup,
+    ) -> Result<SettingsResponse, DaemonError> {
+        if backup.schema_version != 1 {
+            return Err(DaemonError::invalid(format!(
+                "settings backup schema_version {} is not supported (expected 1)",
+                backup.schema_version
+            )));
+        }
+        backup.settings.shortcuts.migrate_legacy_sidebar();
+        validate_settings(&backup.settings)?;
+        self.validate_native_mode_available(&backup.settings)?;
+        let include_secrets = backup.include_secrets;
+        let _lifecycle = self.lifecycle_lock();
+        let mut state = self.lock();
+        let mut next = ordonnanz_control::daemon::apply_backup_sections(&state.settings, backup)?;
+        validate_settings(&next)?;
+        self.validate_native_mode_available(&next)?;
+        if !include_secrets {
+            next.subscriptions.hwid = state.settings.subscriptions.hwid.clone();
+            next.subscriptions.custom_params = state.settings.subscriptions.custom_params.clone();
+        }
+        ensure_cleanup_complete(&state)?;
+        let previous = state.settings.clone();
+        if state.status.state == "active"
+            && mode_uses_tun(&previous.connection.mode) != mode_uses_tun(&next.connection.mode)
+        {
+            return Err(DaemonError::new(
+                "EINVAL",
+                "disconnect before restoring settings that change TUN participation",
+                Some("disconnect first, then restore the backup"),
+                64,
+            ));
+        }
+        state.settings = next;
+        let manage_local_proxy =
+            !(self.ne_ipc_available && state.settings.connection.mode == "native");
+        sync_proxy_after_settings_change(
+            &mut state,
+            &previous,
+            ProxySyncContext {
+                manage_os_proxy: self.manage_os_proxy,
+                manage_local_proxy,
+                state_dir: &self.state_dir,
+            },
+            Some(self.routing_logs.sink()),
+            self.traffic.sink(),
+            Some(self.traffic.connection_sink()),
+            Some(Arc::clone(&self.traces)),
+        )?;
+        push_log(&mut state, "info", "settings restored from backup");
+        push_event(&mut state, "settings", "restored");
+        let response = settings_response(
+            &state.settings,
+            self.ne_ipc_available,
+            self.tunnel_template.is_some(),
+            state.profiles.profiles().count(),
+        );
+        self.persist(&state)?;
+        Ok(response)
+    }
+
+    fn routing_config(&self) -> Result<RoutingConfigResponse, DaemonError> {
+        let state = self.lock();
+        Ok(RoutingConfigResponse {
+            config: state.applied_config.clone(),
+            generation: state.config_generation,
+        })
+    }
+
+    fn system_monitoring(&self) -> Result<SystemMonitoringResponse, DaemonError> {
+        crate::monitoring::collect_monitoring(&self.profiles_dir, &self.state_dir)
+            .map_err(|error| DaemonError::new("EMONITOR", redact(&error), None, 1))
+    }
+
+    fn settings_capabilities(&self) -> Result<SettingsCapabilitiesResponse, DaemonError> {
+        let profile_count = self.lock().profiles.profiles().count();
+        Ok(SettingsCapabilitiesResponse {
+            capabilities: settings_capabilities(
+                self.ne_ipc_available,
+                self.tunnel_template.is_some(),
+                profile_count,
+            ),
+        })
+    }
+
+    fn traffic(&self) -> Result<TrafficSnapshot, DaemonError> {
+        let (bytes_up, bytes_down) = self.traffic.snapshot();
+        let (session_bytes_up, session_bytes_down) = self.traffic.session_snapshot();
+        let active_connections = self.traces.active_count();
+        Ok(TrafficSnapshot {
+            at: now_seconds(),
+            bytes_up,
+            bytes_down,
+            session_bytes_up,
+            session_bytes_down,
+            active_connections: usize::try_from(active_connections).unwrap_or(usize::MAX),
+        })
+    }
+
+    fn traffic_usage(&self) -> Result<TrafficUsageResponse, DaemonError> {
+        Ok(self.traffic.usage())
+    }
+
+    fn connections(&self) -> Result<ConnectionsResponse, DaemonError> {
+        let generation = self.lock().status.generation;
+        let mut response = self.traces.connections(generation);
+        response.summary.session_bytes = self.traffic.session_bytes_by_decision();
+        Ok(response)
+    }
+
+    fn proxy_status(&self) -> Result<ProxyStatusResponse, DaemonError> {
+        let state = self.lock();
+        let mode = state.settings.connection.mode.clone();
+        let running = state.local_proxy.is_some();
+        let bind = state
+            .local_proxy
+            .as_ref()
+            .map(|proxy| proxy.local_addr().to_string());
+        let port = state
+            .local_proxy
+            .as_ref()
+            .map(|proxy| proxy.local_addr().port());
+        let detail = if running {
+            format!("local mixed proxy listening in {mode} mode")
+        } else if mode_uses_local_proxy(&mode) && state.status.state != "active" {
+            "connect a profile to start the local mixed proxy".to_string()
+        } else if mode == "tun" {
+            "local mixed proxy is not enabled in TUN-only mode".to_string()
+        } else {
+            "local mixed proxy is not running".to_string()
+        };
+        Ok(ProxyStatusResponse {
+            running,
+            mode,
+            bind,
+            port,
+            protocols: vec!["http".to_string(), "socks5".to_string()],
+            detail,
+        })
+    }
+
+    fn network_map(&self) -> Result<NetworkMapResponse, DaemonError> {
+        let (map, _, _) = self.collect_network_state()?;
+        Ok(map)
+    }
+
+    fn import_sources(&self) -> Result<ImportSourcesResponse, DaemonError> {
+        Ok(crate::client_import::list_sources())
+    }
+
+    fn import_from_client(
+        &self,
+        request: ImportFromClientRequest,
+    ) -> Result<ImportFromClientResponse, DaemonError> {
+        let roots = crate::client_import::default_import_roots();
+        let response =
+            crate::client_import::import_from_source_in(&roots, &request, &self.profiles_dir)
+                .map_err(|error| DaemonError::new("EIMPORT", redact(&error), None, 1))?;
+        let imported = response
+            .profiles
+            .iter()
+            .filter(|profile| profile.status == "imported")
+            .count();
+        if imported > 0 {
+            let mut state = self.lock();
+            let timestamp = rfc3339(now_seconds());
+            sync_profile_store(&mut state.profiles, &self.profiles_dir, &timestamp)?;
+            push_log(
+                &mut state,
+                "info",
+                format!(
+                    "imported {imported} profile(s) from {}",
+                    request.source_id.trim()
+                ),
+            );
+            push_event(
+                &mut state,
+                "import",
+                format!("source={} profiles={imported}", request.source_id.trim()),
+            );
+            self.persist(&state)?;
+        }
+        Ok(response)
+    }
+
+    fn bypass_catalog(&self) -> Result<BypassCatalogResponse, DaemonError> {
+        Ok(crate::routing_bypass::preset_catalog())
+    }
+
+    fn resolve_bypass(
+        &self,
+        request: BypassResolveRequest,
+    ) -> Result<BypassResolveResponse, DaemonError> {
+        self.execute_bypass(request, &mut |_| {})
+    }
+
+    fn start_bypass_job(
+        &self,
+        request: BypassResolveRequest,
+    ) -> Result<BypassJobView, DaemonError> {
+        Self::validate_bypass_request(&request)?;
+        let mut state = self.lock();
+        let id = state.next_bypass_job_id;
+        state.next_bypass_job_id = state.next_bypass_job_id.saturating_add(1);
+        let job = BypassJobView {
+            id,
+            status: "running".to_string(),
+            stage: "queued".to_string(),
+            message: "Preparing bypass profile download…".to_string(),
+            progress: 0,
+            downloaded_files: 0,
+            downloaded_bytes: 0,
+            result: None,
+            error: None,
+            started_at: now_seconds(),
+            finished_at: None,
+        };
+        state.bypass_jobs.insert(id, job.clone());
+        if state.bypass_jobs.len() > 16 {
+            let excess = state.bypass_jobs.len() - 16;
+            let stale: Vec<u64> = state
+                .bypass_jobs
+                .keys()
+                .copied()
+                .filter(|key| *key != id)
+                .take(excess)
+                .collect();
+            for key in stale {
+                state.bypass_jobs.remove(&key);
+            }
+        }
+        drop(state);
+        let backend = self.clone();
+        std::thread::spawn(move || backend.run_bypass_job(id, request));
+        Ok(job)
+    }
+
+    fn bypass_job(&self, id: u64) -> Result<BypassJobView, DaemonError> {
+        let state = self.lock();
+        state
+            .bypass_jobs
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| DaemonError::not_found(format!("bypass job `{id}` does not exist")))
+    }
+    fn tests(&self) -> Result<TestListResponse, DaemonError> {
+        let state = self.lock();
+        Ok(test_list(&state))
+    }
+
+    fn create_test(&self, request: TestRequest) -> Result<TestJobView, DaemonError> {
+        let mut state = self.lock();
+        let normalized = validate_test_request(&state.settings, request)?;
+        let id = state.next_test_id;
+        state.next_test_id = state.next_test_id.saturating_add(1);
+        let job = TestJob {
+            id,
+            request: normalized,
+            status: "queued".to_string(),
+            created_at: now_seconds(),
+            started_at: None,
+            finished_at: None,
+            result: None,
+            error: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let view = test_job_view(&job);
+        let kind = job.request.kind.clone();
+        state.test_jobs.push(job);
+        push_log(
+            &mut state,
+            "info",
+            format!("network test {id} ({kind}) queued"),
+        );
+        push_event(
+            &mut state,
+            "test",
+            format!("id={id} kind={kind} status=queued"),
+        );
+        self.test_condvar.notify_all();
+        self.persist(&state)?;
+        Ok(view)
+    }
+
+    fn test_job(&self, id: u64) -> Result<TestJobView, DaemonError> {
+        let state = self.lock();
+        state
+            .test_jobs
+            .iter()
+            .find(|job| job.id == id)
+            .map(test_job_view)
+            .ok_or_else(|| DaemonError::not_found(format!("test job `{id}` does not exist")))
+    }
+
+    fn cancel_test(&self, id: u64) -> Result<TestJobView, DaemonError> {
+        let mut state = self.lock();
+        let Some(job) = state.test_jobs.iter_mut().find(|job| job.id == id) else {
+            return Err(DaemonError::not_found(format!(
+                "test job `{id}` does not exist"
+            )));
+        };
+        if matches!(job.status.as_str(), "queued" | "running") {
+            job.cancel.store(true, Ordering::SeqCst);
+            let was_queued = job.status == "queued";
+            job.status = "cancelled".to_string();
+            job.finished_at = Some(now_seconds());
+            job.error = Some(if was_queued {
+                "cancelled before start".to_string()
+            } else {
+                "cancelled".to_string()
+            });
+            let kind = job.request.kind.clone();
+            push_log(
+                &mut state,
+                "info",
+                format!("network test {id} ({kind}) cancelled"),
+            );
+            push_event(
+                &mut state,
+                "test",
+                format!("id={id} kind={kind} status=cancelled"),
+            );
+            self.test_condvar.notify_all();
+            self.persist(&state)?;
+        }
+        state
+            .test_jobs
+            .iter()
+            .find(|job| job.id == id)
+            .map(test_job_view)
+            .ok_or_else(|| DaemonError::not_found(format!("test job `{id}` does not exist")))
+    }
+
+    fn test_outbound(
+        &self,
+        request: OutboundTestRequest,
+    ) -> Result<OutboundTestResponse, DaemonError> {
+        let (server, port, timeout) = validate_outbound_test_request(request)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                DaemonError::new(
+                    "EIO",
+                    format!("cannot start outbound test runtime: {error}"),
+                    None,
+                    1,
+                )
+            })?;
+        let started = Instant::now();
+        let outcome: std::result::Result<std::net::SocketAddr, String> = runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let resolved = match tokio::time::timeout_at(
+                deadline,
+                tokio::net::lookup_host((server.as_str(), port)),
+            )
+            .await
+            {
+                Ok(Ok(addresses)) => addresses.collect::<Vec<_>>(),
+                Ok(Err(error)) => {
+                    return Err(format!("DNS lookup failed: {}", redact(&error.to_string())));
+                }
+                Err(_) => return Err("DNS lookup timed out".to_string()),
+            };
+            if resolved.is_empty() {
+                return Err("DNS lookup returned no addresses".to_string());
+            }
+            let mut last_error: Option<String> = None;
+            for address in resolved {
+                match tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(address))
+                    .await
+                {
+                    Ok(Ok(_stream)) => return Ok(address),
+                    Ok(Err(error)) => last_error = Some(redact(&error.to_string())),
+                    Err(_) => last_error = Some("connection timed out".to_string()),
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    last_error = Some("connection timed out".to_string());
+                    break;
+                }
+            }
+            Err(last_error.unwrap_or_else(|| "connection failed".to_string()))
+        });
+        let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        match outcome {
+            Ok(address) => Ok(OutboundTestResponse {
+                server: server.clone(),
+                port,
+                status: "reachable".to_string(),
+                latency_ms: Some(latency_ms),
+                detail: format!(
+                    "TCP connection to {address} succeeded in {latency_ms} ms. Server reachability only; credentials and protocol handshake are verified when you connect."
+                ),
+            }),
+            Err(reason) => {
+                let detail = format!("TCP connection to {server}:{port} failed: {reason}");
+                Ok(OutboundTestResponse {
+                    server,
+                    port,
+                    status: "failed".to_string(),
+                    latency_ms: None,
+                    detail,
+                })
+            }
+        }
+    }
+
+    fn balancer_status(&self) -> Result<ordonnanz_control::BalancerStatusResponse, DaemonError> {
+        let snapshot = {
+            let state = self.lock();
+            if state.status.state == "active" && !state.cleanup_pending {
+                state.runtime.as_ref().map(|runtime| runtime.snapshot())
+            } else {
+                None
+            }
+        };
+        Ok(crate::balancer_status::read(snapshot.as_deref()))
+    }
+
+    fn resolve_route(&self, query: RouteResolveQuery) -> Result<RouteResolveResponse, DaemonError> {
+        let state = self.lock();
+        let runtime = state.runtime.as_ref().ok_or_else(|| {
+            DaemonError::new(
+                "ENOENT",
+                "no active profile",
+                Some("run POST /v1/up with a profile first"),
+                1,
+            )
+        })?;
+        let network = match query.network.as_str() {
+            "tcp" => Network::Tcp,
+            "udp" => Network::Udp,
+            _ => return Err(DaemonError::invalid("`network` must be tcp or udp")),
+        };
+        let snapshot = runtime.snapshot();
+        let route_query = if let Ok(ip) = query.target.parse::<IpAddr>() {
+            Query::ip(ip, query.port, network)
+        } else {
+            Query::domain(&query.target, query.port, network)
+        };
+        let trace = snapshot.trace(&route_query);
+        let stage = match trace.decision.stage {
+            TraceStage::Domain => "domain",
+            TraceStage::Ip => "ip",
+            TraceStage::Final => "final",
+        };
+        Ok(RouteResolveResponse {
+            target: query.target,
+            network: query.network,
+            port: query.port,
+            outbound: trace.decision.outbound,
+            rule: trace.decision.rule,
+            stage: stage.to_string(),
+            generation: trace.generation,
+        })
+    }
+
+    fn resolve_route_trace(
+        &self,
+        query: RouteResolveQuery,
+    ) -> Result<RouteTraceResponse, DaemonError> {
+        let state = self.lock();
+        let runtime = state.runtime.as_ref().ok_or_else(|| {
+            DaemonError::new(
+                "ENOENT",
+                "no active profile",
+                Some("run POST /v1/up with a profile first"),
+                1,
+            )
+        })?;
+        let network = match query.network.as_str() {
+            "tcp" => Network::Tcp,
+            "udp" => Network::Udp,
+            _ => return Err(DaemonError::invalid("`network` must be tcp or udp")),
+        };
+        let snapshot = runtime.snapshot();
+        let route_query = if let Ok(ip) = query.target.parse::<IpAddr>() {
+            Query::ip(ip, query.port, network)
+        } else {
+            Query::domain(&query.target, query.port, network)
+        };
+        let trace = snapshot.trace(&route_query);
+        let stage = match trace.decision.stage {
+            TraceStage::Domain => "domain",
+            TraceStage::Ip => "ip",
+            TraceStage::Final => "final",
+        };
+        let balancer = snapshot
+            .balancers()
+            .any(|(tag, _)| tag == trace.decision.outbound)
+            .then(|| ordonnanz_control::daemon::RouteTraceBalancerView {
+                tag: trace.decision.outbound.clone(),
+                last_selection: snapshot
+                    .balancer_activity()
+                    .remove(&trace.decision.outbound)
+                    .map(crate::balancer_status::selection_view),
+            });
+        Ok(RouteTraceResponse {
+            target: query.target,
+            network: query.network,
+            port: query.port,
+            generation: trace.generation,
+            matches: trace
+                .matches
+                .into_iter()
+                .map(|matched| RouteTraceMatchView {
+                    rule: matched.rule,
+                    outbound: matched.outbound,
+                    stage: match matched.stage {
+                        TraceStage::Domain => "domain",
+                        TraceStage::Ip => "ip",
+                        TraceStage::Final => "final",
+                    }
+                    .to_string(),
+                    result: match matched.result {
+                        TraceResult::Hit => "hit",
+                        TraceResult::Miss => "miss",
+                        TraceResult::Skipped => "skipped",
+                    }
+                    .to_string(),
+                })
+                .collect(),
+            outbound: trace.decision.outbound,
+            balancer,
+            rule: trace.decision.rule,
+            stage: stage.to_string(),
+            final_answer: trace.decision.is_final,
+            candidates: trace.counters.candidates,
+            rules_checked: trace.counters.rules_checked,
+        })
+    }
+
+    fn dns_status(&self) -> Result<DnsStatusResponse, DaemonError> {
+        let state = self.lock();
+        let preferences = state.dns_preferences.clone();
+        let (mode, servers, final_server, local_server, remote_server, rules) = match &state.dns {
+            Some(dns) => (
+                "captured-local".to_string(),
+                dns_server_views(dns),
+                dns.final_server.clone(),
+                dns_local_server_tag(dns),
+                dns_remote_server_tag(dns),
+                dns_rule_views(dns),
+            ),
+            None => (
+                "disabled".to_string(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                Vec::new(),
+            ),
+        };
+        let cache_entries = state
+            .runtime
+            .as_ref()
+            .map_or(0, |runtime| runtime.snapshot().dns_cache_len());
+        let udp_dns_available = state
+            .outbound
+            .as_ref()
+            .is_none_or(|outbound| outbound.supports_udp_association());
+        let encrypted_dns_fallback = !udp_dns_available
+            && state.dns.as_ref().is_some_and(|dns| {
+                dns.servers
+                    .iter()
+                    .any(|server| is_encrypted_dns_address(&server.address))
+            });
+        Ok(DnsStatusResponse {
+            mode,
+            servers,
+            final_server,
+            cache_entries,
+            generation: state.status.generation,
+            udp_dns_available,
+            encrypted_dns_fallback,
+            remote_preference: preferences.remote,
+            local_preference: preferences.local,
+            resolver_options: dns_resolver_options(udp_dns_available),
+            local_server,
+            remote_server,
+            rules,
+        })
+    }
+
+    fn dns_query(&self, request: DnsQueryRequest) -> Result<DnsQueryResponse, DaemonError> {
+        let started = Instant::now();
+        let qtype_label = request
+            .qtype
+            .as_deref()
+            .unwrap_or("A")
+            .trim()
+            .to_ascii_uppercase();
+        let qtype = match qtype_label.as_str() {
+            "A" => RecordType::A,
+            "AAAA" => RecordType::Aaaa,
+            _ => return Err(DaemonError::invalid("qtype must be A or AAAA")),
+        };
+        if request.name.trim().is_empty() || request.name.len() > 253 {
+            return Err(DaemonError::invalid("DNS name must be 1 to 253 characters"));
+        }
+        let name = request.name.trim().to_string();
+        let (active_runtime, snapshot, outbound, timeout, dns_config, tunnel_upstream) = {
+            let state = self.lock();
+            let runtime = state.runtime.as_ref().ok_or_else(|| {
+                DaemonError::new(
+                    "ENOENT",
+                    "no active profile",
+                    Some("run POST /v1/up with a profile first"),
+                    1,
+                )
+            })?;
+            let outbound = state
+                .outbound
+                .clone()
+                .ok_or_else(|| DaemonError::new("ENOENT", "no active tunnel outbound", None, 1))?;
+            (
+                Arc::clone(runtime),
+                runtime.snapshot(),
+                outbound,
+                Duration::from_secs(state.settings.testing.timeout_secs.clamp(1, 10)),
+                state.dns.clone(),
+                state
+                    .tunnel
+                    .as_ref()
+                    .and_then(|tunnel| tunnel.dns_upstream()),
+            )
+        };
+        let trace = snapshot.trace(&Query::domain(&name, 443, Network::Tcp));
+        let route_outbound = Some(trace.decision.outbound.clone());
+        let route_rule = trace.decision.rule;
+        let route_stage = Some(dns_route_stage_label(trace.decision.stage).to_string());
+        let disposition = dns_route_disposition(&trace.decision.outbound);
+        let question = Question {
+            name: name.clone(),
+            qtype,
+        };
+        let now = now_seconds().max(0) as u64;
+        let result = match tunnel_upstream {
+            Some(upstream) => snapshot.resolve_dns_for_route(&question, upstream.as_ref(), now),
+            None => {
+                // `OutboundDnsUpstream` drives its async exchange with `Handle::block_on`, which
+                // needs worker threads to drive IO and timers; a current-thread runtime would
+                // hang here while holding the DNS pipeline lock and freeze control requests.
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .map_err(|error| {
+                        DaemonError::new(
+                            "EIO",
+                            format!("cannot start DNS query runtime: {error}"),
+                            None,
+                            1,
+                        )
+                    })?;
+                let upstream = SplitDnsUpstream::new(
+                    outbound,
+                    timeout,
+                    runtime.handle().clone(),
+                    Arc::clone(&active_runtime),
+                    query_local_dns_servers(),
+                    None,
+                    None,
+                );
+                snapshot.resolve_dns_for_route(&question, &upstream, now)
+            }
+        };
+        let latency_ms = elapsed_ms(started);
+        let (status, answers, source, server, detail, forced_path) = match result {
+            Ok(resolution) => (
+                "ok",
+                resolution.answers.iter().map(ToString::to_string).collect(),
+                Some(
+                    match resolution.source {
+                        AnswerSource::Hosts => "hosts",
+                        AnswerSource::FakeIp => "fake_ip",
+                        AnswerSource::Cache => "cache",
+                        AnswerSource::CachedStale => "cached_stale",
+                        AnswerSource::Upstream => "upstream",
+                    }
+                    .to_string(),
+                ),
+                resolution.server,
+                None,
+                None,
+            ),
+            Err(DnsError::Blocked { .. }) => (
+                "blocked",
+                Vec::new(),
+                None,
+                None,
+                Some("blocked by DNS pipeline policy".to_string()),
+                Some("blocked".to_string()),
+            ),
+            Err(error) => (
+                "error",
+                Vec::new(),
+                None,
+                None,
+                Some(redact(&error.to_string())),
+                None,
+            ),
+        };
+        let (resolver_address, resolver_path) = match forced_path {
+            Some(path) => (None, Some(path)),
+            None => server
+                .as_deref()
+                .and_then(|tag| {
+                    let server = dns_config
+                        .as_ref()?
+                        .servers
+                        .iter()
+                        .find(|server| server.tag == tag)?;
+                    Some((
+                        Some(server.address.clone()),
+                        Some(server_path_label(server, disposition).to_string()),
+                    ))
+                })
+                .unwrap_or((None, None)),
+        };
+        let response = DnsQueryResponse {
+            name,
+            qtype: qtype_label,
+            status: status.to_string(),
+            answers,
+            source,
+            server,
+            detail,
+            cache_entries: snapshot.dns_cache_len(),
+            route_outbound,
+            route_rule,
+            route_stage,
+            resolver_address,
+            resolver_path,
+            latency_ms,
+        };
+        match response.status.as_str() {
+            "ok" => {
+                let answers = if response.answers.is_empty() {
+                    "no answers".to_string()
+                } else {
+                    response.answers.join(", ")
+                };
+                self.routing_logs.record(
+                    "info",
+                    "dns",
+                    format!(
+                        "dns: exchanged {} {} -> {answers} (source {}, {}ms)",
+                        response.qtype,
+                        response.name,
+                        response.source.as_deref().unwrap_or("upstream"),
+                        elapsed_ms(started)
+                    ),
+                );
+            }
+            "blocked" => self.routing_logs.record(
+                "warn",
+                "dns",
+                format!(
+                    "dns: {} {} blocked by policy ({}ms)",
+                    response.qtype,
+                    response.name,
+                    elapsed_ms(started)
+                ),
+            ),
+            _ => self.routing_logs.record(
+                "warn",
+                "dns",
+                format!(
+                    "dns: {} {} failed: {} ({}ms)",
+                    response.qtype,
+                    response.name,
+                    response.detail.as_deref().unwrap_or("unknown error"),
+                    elapsed_ms(started)
+                ),
+            ),
+        }
+        Ok(response)
+    }
+
+    fn dns_flush(&self) -> Result<DnsFlushResponse, DaemonError> {
+        let mut state = self.lock();
+        let dropped = state
+            .runtime
+            .as_ref()
+            .map_or(0, |runtime| runtime.snapshot().flush_dns_cache());
+        if dropped > 0 {
+            push_log(
+                &mut state,
+                "info",
+                format!("DNS cache flushed ({dropped} entries)"),
+            );
+            push_event(&mut state, "dns", format!("flushed={dropped}"));
+            self.persist(&state)?;
+        }
+        Ok(DnsFlushResponse {
+            entries_dropped: dropped,
+        })
+    }
+
+    fn dns_probe(&self, request: DnsProbeRequest) -> Result<DnsProbeResponse, DaemonError> {
+        let timeout_secs = request.timeout_secs.unwrap_or(5).clamp(1, 15);
+        let outbound = {
+            let state = self.lock();
+            state.outbound.clone().ok_or_else(|| {
+                DaemonError::new(
+                    "ENOENT",
+                    "no active tunnel outbound",
+                    Some("run POST /v1/up with a profile first"),
+                    1,
+                )
+            })?
+        };
+        let timeout = Duration::from_secs(timeout_secs);
+        let mut endpoints: Vec<(&'static str, &'static str, &'static str, &'static str)> =
+            Vec::new();
+        for resolver in &ordonnanz_dns::PUBLIC_DNS_RESOLVERS {
+            endpoints.push((resolver.id, resolver.label, "doh", resolver.doh));
+            endpoints.push((resolver.id, resolver.label, "dot", resolver.dot));
+        }
+        let results: Vec<Result<Duration, DnsError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = endpoints
+                .iter()
+                .map(|(_, _, _, endpoint)| {
+                    let outbound = outbound.clone();
+                    scope.spawn(move || probe_encrypted_dns_endpoint(&outbound, endpoint, timeout))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(DnsError::Upstream(
+                            "encrypted DNS probe thread panicked".to_string(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        let mut probes = Vec::with_capacity(endpoints.len());
+        for ((provider, label, protocol, endpoint), result) in endpoints.into_iter().zip(results) {
+            let (status, latency_ms, detail) = match result {
+                Ok(elapsed) => {
+                    let ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+                    (
+                        "reachable".to_string(),
+                        Some(ms),
+                        format!("Answered a test query in {ms} ms through the active profile."),
+                    )
+                }
+                Err(error) => ("failed".to_string(), None, redact(&error.to_string())),
+            };
+            probes.push(DnsEndpointProbeView {
+                provider: provider.to_string(),
+                label: label.to_string(),
+                protocol: protocol.to_string(),
+                endpoint: endpoint.to_string(),
+                status,
+                latency_ms,
+                detail,
+            });
+        }
+        let reachable: Vec<String> = probes
+            .iter()
+            .filter(|probe| probe.status == "reachable")
+            .map(|probe| format!("{} {}", probe.provider, probe.protocol))
+            .collect();
+        self.routing_logs.record(
+            "info",
+            "dns",
+            if reachable.is_empty() {
+                "dns: encrypted resolver probe found no reachable public resolver".to_string()
+            } else {
+                format!(
+                    "dns: encrypted resolver probe reachable: {}",
+                    reachable.join(", ")
+                )
+            },
+        );
+        Ok(DnsProbeResponse { probes })
+    }
+
+    fn set_dns_preferences(
+        &self,
+        request: DnsPreferencesRequest,
+    ) -> Result<DnsStatusResponse, DaemonError> {
+        let (changed, reconnect, active_name) = {
+            let mut state = self.lock();
+            let udp_available = state
+                .outbound
+                .as_ref()
+                .is_none_or(|outbound| outbound.supports_udp_association());
+            let mut next = state.dns_preferences.clone();
+            if let Some(remote) = request.remote.as_deref() {
+                next.remote = normalize_remote_dns_preference(remote, udp_available)
+                    .map_err(DaemonError::invalid)?;
+            }
+            if let Some(local) = request.local.as_deref() {
+                next.local = normalize_local_dns_preference(local).map_err(DaemonError::invalid)?;
+            }
+            let changed = next != state.dns_preferences;
+            if !changed {
+                (false, false, None)
+            } else {
+                let previous = std::mem::replace(&mut state.dns_preferences, next);
+                if let Err(error) = self.persist(&state) {
+                    state.dns_preferences = previous;
+                    return Err(error);
+                }
+                let mode = state.settings.connection.mode.clone();
+                let native_active =
+                    self.ne_ipc_available && mode == "native" && state.status.state == "active";
+                let reconnect = state.status.state == "active" && !native_active;
+                let active_name = state.status.profile.clone();
+                push_log(&mut state, "info", "DNS preferences updated".to_string());
+                push_event(
+                    &mut state,
+                    "dns",
+                    "resolver preferences updated".to_string(),
+                );
+                (true, reconnect, active_name)
+            }
+        };
+        if changed {
+            self.routing_logs.record(
+                "info",
+                "dns",
+                "dns: resolver preferences updated".to_string(),
+            );
+            if reconnect {
+                if let Some(name) = active_name {
+                    let _ = self.down(DownRequest { force: Some(true) });
+                    self.up(UpRequest {
+                        profile: Some(name),
+                        wait: Some(true),
+                    })?;
+                }
+            }
+        }
+        self.dns_status()
+    }
+
+    fn probe(&self, request: ProbeRequest) -> Result<ProbeResponse, DaemonError> {
+        let timeout_secs = request.timeout_secs.unwrap_or(3).max(1);
+        Ok(ProbeResponse {
+            timeout_secs,
+            probes: Vec::new(),
+        })
+    }
+
+    fn logs(&self, _follow: bool, since: Option<usize>) -> Result<Vec<LogEntry>, DaemonError> {
+        let state = self.lock();
+        let start = since.unwrap_or(0).min(state.logs.len());
+        Ok(state.logs[start..].to_vec())
+    }
+
+    fn routing_logs(&self, since: Option<usize>) -> Result<Vec<RoutingLogEntry>, DaemonError> {
+        Ok(self.routing_logs.entries(since))
+    }
+
+    fn events(&self) -> Result<Vec<EventEntry>, DaemonError> {
+        Ok(self.lock().events.clone())
+    }
+
+    fn clear_logs(&self) -> Result<LogClearResponse, DaemonError> {
+        let mut state = self.lock();
+        let entries_cleared = state.logs.len();
+        if entries_cleared == 0 {
+            return Ok(LogClearResponse { entries_cleared });
+        }
+        state.logs.clear();
+        self.persist(&state)?;
+        Ok(LogClearResponse { entries_cleared })
+    }
+
+    fn clear_routing_logs(&self) -> Result<LogClearResponse, DaemonError> {
+        let state = self.lock();
+        let entries_cleared = self.routing_logs.snapshot().len();
+        if entries_cleared == 0 {
+            return Ok(LogClearResponse { entries_cleared });
+        }
+        self.routing_logs.clear();
+        self.persist(&state)?;
+        Ok(LogClearResponse { entries_cleared })
+    }
+
+    fn clear_events(&self) -> Result<LogClearResponse, DaemonError> {
+        let mut state = self.lock();
+        let entries_cleared = state.events.len();
+        if entries_cleared == 0 {
+            return Ok(LogClearResponse { entries_cleared });
+        }
+        state.events.clear();
+        self.persist(&state)?;
+        Ok(LogClearResponse { entries_cleared })
+    }
+
+    fn spans(&self) -> Result<Vec<FlowSpan>, DaemonError> {
+        Ok(self.flow_spans())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn usable_update_canary(address: std::net::SocketAddr) -> bool {
+    address.port() != 0 && !address.ip().is_unspecified() && !address.ip().is_multicast()
+}
+
+fn spawn_termination_cleanup(backend: Arc<ControlBackend>, socket: PathBuf, watch_stdin: bool) {
+    let (parent_closed_tx, mut parent_closed_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let mut watching_parent = watch_stdin;
+    if watch_stdin {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let owner = backend.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ordonnanzd-parent-watch".to_string())
+            .spawn(move || {
+                use ordonnanz_ipc::parent_watch::{ParentWatchEnd, watch_updates};
+
+                let stdin = std::io::stdin();
+                let end = watch_updates(stdin.lock(), std::io::stdout(), |action| {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        if !owner
+                            .tunnel_template
+                            .as_ref()
+                            .and_then(|args| args.probe_canary)
+                            .is_some_and(usable_update_canary)
+                        {
+                            return false;
+                        }
+                        let update = {
+                            let state = owner.lock();
+                            if state.status.state != "active" || state.local_proxy.is_some() {
+                                return false;
+                            }
+                            state
+                                .tunnel
+                                .as_ref()
+                                .and_then(|tunnel| tunnel.update.clone())
+                        };
+                        update.is_some_and(|update| update.transition(action))
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    {
+                        let _ = action;
+                        false
+                    }
+                });
+                if end == ParentWatchEnd::Closed {
+                    let _ = parent_closed_tx.send(());
+                }
+            });
+        if spawned.is_err() {
+            watching_parent = false;
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name("ordonnanzd-shutdown".to_string())
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async {
+                #[cfg(unix)]
+                {
+                    let mut terminate = match tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::terminate(),
+                    ) {
+                        Ok(signal) => signal,
+                        Err(_) => return,
+                    };
+                    let mut interrupt = match tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::interrupt(),
+                    ) {
+                        Ok(signal) => signal,
+                        Err(_) => return,
+                    };
+                    loop {
+                        tokio::select! {
+                            _ = terminate.recv() => break,
+                            _ = interrupt.recv() => break,
+                            event = parent_closed_rx.recv(), if watching_parent => {
+                                match event {
+                                    Some(()) => break,
+                                    None => watching_parent = false,
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let ctrl_c = tokio::signal::ctrl_c();
+                    tokio::pin!(ctrl_c);
+                    loop {
+                        tokio::select! {
+                            _ = &mut ctrl_c => break,
+                            event = parent_closed_rx.recv(), if watching_parent => {
+                                match event {
+                                    Some(()) => break,
+                                    None => watching_parent = false,
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let needs_down = backend
+                .status()
+                .map(|status| status.state != "idle")
+                .unwrap_or(true);
+            if needs_down {
+                let _ = backend.down(DownRequest { force: Some(true) });
+            }
+            let _ = std::fs::remove_file(&socket);
+            std::process::exit(0);
+        });
+}
+
+/// Serve the daemon control socket until the process is stopped.
+///
+/// # Errors
+///
+/// Returns an error when the state cannot be recovered or the socket cannot be served.
+pub fn serve(args: &ServeArgs) -> Result<ExitCode> {
+    // GUI-launched processes inherit launchd's low soft open-file limit (256 on macOS);
+    // raise it before active flows and control connections exhaust descriptors.
+    let _ = ordonnanz_control::raise_open_file_limit();
+    let socket = args.socket.clone().unwrap_or_else(default_control_endpoint);
+    let profiles_dir = args
+        .profiles_dir
+        .clone()
+        .unwrap_or_else(default_profiles_dir);
+    let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
+    #[cfg(target_os = "linux")]
+    {
+        match crate::driver::recover_stale_resolver(&state_dir) {
+            Ok(true) => {
+                eprintln!("ordonnanzd: restored stale Linux resolver state from a previous session")
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "ordonnanzd: stale Linux resolver state could not be restored: {}",
+                ordonnanz_observe::redaction::redact(&error.to_string())
+            ),
+        }
+    }
+    let tunnel_template = args.helper_socket.clone().map(|helper_socket| UpArgs {
+        helper_socket,
+        state_dir: Some(state_dir.clone()),
+        interface: args.interface.clone(),
+        profile: None,
+        server: None,
+        mtu: args.mtu,
+        probe_dns: args.probe_dns,
+        probe_stun: args.probe_stun,
+        probe_canary: args.probe_canary,
+        canary_domain: args.canary_domain.clone(),
+        probe_timeout_secs: args.probe_timeout_secs,
+    });
+    #[cfg(target_os = "linux")]
+    {
+        match ordonnanz_platform::linux_system_proxy::recover_stale(
+            &ordonnanz_platform::linux_resolver::SystemResolverRunner,
+            &state_dir,
+        ) {
+            Ok(true) => eprintln!(
+                "ordonnanzd: restored stale Linux system proxy snapshot from a previous session"
+            ),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "ordonnanzd: stale Linux system proxy state could not be restored: {}",
+                ordonnanz_observe::redaction::redact(&error.to_string())
+            ),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match ordonnanz_platform::windows_system_proxy::recover_stale(&state_dir) {
+            Ok(true) => eprintln!(
+                "ordonnanzd: restored stale Windows system proxy snapshot from a previous session"
+            ),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "ordonnanzd: stale Windows system proxy state could not be restored: {}",
+                ordonnanz_observe::redaction::redact(&error.to_string())
+            ),
+        }
+    }
+    let ne_mach_service = if args.ne_socket.is_some() {
+        None
+    } else {
+        args.ne_mach_service.clone()
+    };
+    let ne_ipc_available = cfg!(unix) && (args.ne_socket.is_some() || ne_mach_service.is_some());
+    let manage_os_proxy =
+        (cfg!(target_os = "macos") || cfg!(target_os = "linux") || cfg!(target_os = "windows"))
+            && !args.no_os_proxy;
+    let backend = Arc::new(ControlBackend::open(
+        profiles_dir,
+        state_dir,
+        tunnel_template,
+        manage_os_proxy,
+        ne_ipc_available,
+        ne_mach_service,
+    )?);
+    #[cfg(unix)]
+    if let Some(ne_socket) = args.ne_socket.clone() {
+        crate::ne_server::spawn(ne_socket, Arc::clone(&backend))?;
+    }
+    spawn_test_worker(Arc::clone(&backend));
+    spawn_orphan_cleanup_worker(Arc::clone(&backend));
+    #[cfg(target_os = "macos")]
+    spawn_tunnel_health_worker(Arc::clone(&backend));
+    let scheduler = Arc::clone(&backend);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let due: Vec<String> = {
+                let state = scheduler.lock();
+                let now = now_seconds();
+                state
+                    .subscriptions
+                    .iter()
+                    .filter(|meta| {
+                        let base = meta.last_checked_at.unwrap_or(meta.created_at);
+                        meta.enabled
+                            && meta.interval_secs >= MIN_SUBSCRIPTION_INTERVAL
+                            && now >= base.saturating_add(meta.interval_secs as i64)
+                    })
+                    .map(|meta| meta.name.clone())
+                    .collect()
+            };
+            for name in due {
+                if let Err(error) = scheduler.update_subscription_now(&name) {
+                    if error.code != "ECONFLICT" {
+                        eprintln!(
+                            "ordonnanzd: scheduled subscription update failed: {}",
+                            redact(&error.message)
+                        );
+                    }
+                }
+            }
+        }
+    });
+    spawn_termination_cleanup(Arc::clone(&backend), socket.clone(), args.watch_stdin);
+    if !args.watch_stdin {
+        println!("ordonnanzd: control socket {}", socket.display());
+    }
+    serve_control_socket(&socket, backend)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_routed_url_test_uses_the_matching_group_and_refuses_a_blocked_target() {
+        use ordonnanz_route::balancer::{Balancer, Membership, Strategy};
+
+        let members = vec!["east".to_string(), "west".to_string()];
+        let group = Balancer::compile(
+            &members,
+            Membership::Members(&members),
+            Strategy::RoundRobin,
+            None,
+        )
+        .expect("group");
+        let router = ordonnanz_route::Router::compile(
+            &[ordonnanz_route::Rule::new("reject").with_suffixes(&["blocked.example"])],
+            "pool",
+        )
+        .expect("router");
+        let outbounds = members
+            .into_iter()
+            .map(|tag| {
+                let connector = OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+                    server: format!("{tag}.example"),
+                    port: 443,
+                    uuid: "00112233-4455-6677-8899-aabbccddeeff".into(),
+                    flow: None,
+                    encryption: None,
+                    tls: None,
+                    xhttp: None,
+                    post_quantum: Default::default(),
+                    mark: None,
+                });
+                (tag, connector)
+            })
+            .collect();
+        let runtime = runtime_from_parts(
+            router,
+            PipelineConfig::default(),
+            outbounds,
+            [("pool".into(), group)].into(),
+            None,
+        )
+        .expect("runtime");
+        let snapshot = runtime.snapshot();
+        let settings = SettingsDocument::default();
+        let mut request: TestRequest = serde_json::from_value(serde_json::json!({
+            "kind": "latency", "url": "https://target.example/"
+        }))
+        .expect("request");
+        let first = select_test_connector(&snapshot, &request, &settings)
+            .expect("selection")
+            .expect("first");
+        let second = select_test_connector(&snapshot, &request, &settings)
+            .expect("selection")
+            .expect("second");
+        assert_eq!(first.server(), "east.example");
+        assert_eq!(second.server(), "west.example");
+        request.url = Some("https://blocked.example/".into());
+        assert_eq!(
+            select_test_connector(&snapshot, &request, &settings).expect_err("blocked"),
+            "The test destination is blocked by the routing policy.",
+        );
+    }
+
+    #[test]
+    fn windows_packet_failure_only_overrides_live_active_status() {
+        let active = StatusResponse {
+            state: "active".into(),
+            resolver: Some("captured-local".into()),
+            bytes_up: 123,
+            ..StatusResponse::default()
+        };
+        assert_eq!(windows_packet_status(active.clone(), false).state, "active");
+        let failure = windows_packet_status(active.clone(), true);
+        assert_eq!(failure.state, "error");
+        assert!(failure.resolver.is_none());
+        assert_eq!(failure.bytes_up, 123);
+        assert!(failure.last_exit_reason.unwrap().contains("reconnect"));
+        for state in ["starting", "stopping", "idle", "error"] {
+            let mut status = active.clone();
+            status.state = state.into();
+            status.last_exit_reason = Some("previous".into());
+            let reported = windows_packet_status(status, true);
+            assert_eq!(reported.state, state);
+            assert_eq!(reported.last_exit_reason.as_deref(), Some("previous"));
+        }
+    }
+
+    fn backend_with_work_profile(dir: &Path) -> ControlBackend {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("work.ordn"),
+            r#"{
+            "config_version":1,
+            "outbounds":[{"type":"vless","tag":"mock","server":"127.0.0.1","server_port":9,
+                "uuid":"00112233-4455-6677-8899-aabbccddeeff","encryption":"none"}],
+            "dns":{"servers":[{"tag":"test","address":"udp://127.0.0.1:53"}],"final":"test"},
+            "route":{"final":"mock"}
+        }"#,
+        )
+        .unwrap();
+        ControlBackend::open(
+            dir.to_path_buf(),
+            dir.join("state"),
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn selected_profile_does_not_import_unrelated_profiles_during_connect() {
+        let dir = std::env::temp_dir().join(format!("ordonnanz-prepare-{}", std::process::id()));
+        let backend = backend_with_work_profile(&dir);
+        for index in 0..150 {
+            std::fs::copy(
+                dir.join("work.ordn"),
+                dir.join(format!("other-{index}.ordn")),
+            )
+            .unwrap();
+        }
+        let prepared = backend
+            .prepare_up(&UpRequest {
+                profile: Some("work".into()),
+                wait: Some(false),
+            })
+            .unwrap();
+        let count = backend.lock().profiles.profiles().count();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(prepared.name, "work");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn cancelled_worker_cannot_replace_a_new_attempt_for_the_same_profile() {
+        let dir = std::env::temp_dir().join(format!("ordonnanz-attempt-{}", std::process::id()));
+        let backend = backend_with_work_profile(&dir);
+        let request = || UpRequest {
+            profile: Some("work".into()),
+            wait: Some(false),
+        };
+        let stale = backend.prepare_up(&request()).unwrap();
+        let (_, first) = backend.mark_starting("work").unwrap();
+        assert_eq!(backend.up(request()).unwrap().state, "starting");
+        assert!(
+            backend
+                .up(UpRequest {
+                    profile: Some("other".into()),
+                    wait: Some(false)
+                })
+                .is_err()
+        );
+        backend.down(DownRequest { force: Some(true) }).unwrap();
+        let (_, second) = backend.mark_starting("work").unwrap();
+        backend.report_startup(second, "resolver");
+        backend.report_startup(first, "proxy");
+        assert_eq!(
+            backend.status().unwrap().startup_stage.as_deref(),
+            Some("resolver")
+        );
+        assert!(backend.activate_prepared(stale, first).is_err());
+        assert_eq!(backend.status().unwrap().state, "starting");
+        assert_eq!(backend.lock().attempt, second);
+        backend.down(DownRequest { force: Some(true) }).unwrap();
+        assert_eq!(backend.status().unwrap().startup_stage, None);
+        assert_eq!(backend.status().unwrap().state, "idle");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pending_cleanup_blocks_reactivation_until_recovery() {
+        let dir = std::env::temp_dir().join(format!("ordonnanz-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend =
+            ControlBackend::open(dir.clone(), dir.join("state"), None, false, false, None).unwrap();
+        backend.lock().cleanup_pending = true;
+        assert_eq!(
+            backend
+                .up(UpRequest {
+                    profile: None,
+                    wait: None
+                })
+                .unwrap_err()
+                .code,
+            "EBUSY"
+        );
+        assert!(
+            backend
+                .update_settings(SettingsDocument::default())
+                .is_err()
+        );
+        assert_eq!(
+            backend
+                .down(DownRequest { force: Some(true) })
+                .unwrap()
+                .state,
+            "idle"
+        );
+        assert!(!backend.lock().cleanup_pending);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_transitions_recover_without_reactivating_a_profile() {
+        let dir = std::env::temp_dir().join(format!("ordonnanz-transition-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            ControlBackend::open(dir.clone(), dir.join("state"), None, false, false, None).unwrap()
+        };
+        for phase in ["starting", "stopping"] {
+            let backend = open();
+            {
+                let mut state = backend.lock();
+                state.status.state = phase.into();
+                state.status.profile = Some("work".into());
+                backend.persist(&state).unwrap();
+            }
+            drop(backend);
+            let status = open().status().unwrap();
+            assert_eq!(status.state, "idle");
+            assert!(status.profile.is_none());
+            assert!(status.last_exit_reason.unwrap().contains("interrupted"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_migrates_persisted_iran_bypass_route_with_ir_suffix() {
+        let dir =
+            std::env::temp_dir().join(format!("ordonnanz-iran-migration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend =
+            ControlBackend::open(dir.clone(), dir.join("state"), None, false, false, None).unwrap();
+        {
+            let mut state = backend.lock();
+            state.bypass_route = Some(RouteConfig {
+                rules: vec![ordonnanz_config::RouteRule {
+                    outbound: Some("direct".to_string()),
+                    geosite: vec!["geosite-ir".to_string()],
+                    geoip: vec!["geoip-ir".to_string()],
+                    ..ordonnanz_config::RouteRule::default()
+                }],
+                final_outbound: Some("proxy".to_string()),
+                ..RouteConfig::default()
+            });
+            state.applied_config = Some(serde_json::json!({
+                "route": {
+                    "rules": [{
+                        "outbound": "direct",
+                        "geosite": ["geosite-ir"],
+                        "geoip": ["geoip-ir"]
+                    }],
+                    "final": "proxy"
+                }
+            }));
+            backend.persist(&state).unwrap();
+        }
+        drop(backend);
+        let reopened =
+            ControlBackend::open(dir.clone(), dir.join("state"), None, false, false, None).unwrap();
+        let state = reopened.lock();
+        assert_eq!(
+            state.bypass_route.as_ref().unwrap().rules[0].domain_suffix,
+            vec![".ir".to_string()]
+        );
+        let applied = state.applied_config.as_ref().unwrap();
+        assert_eq!(
+            applied["route"]["rules"][0]["domain_suffix"],
+            serde_json::json!([".ir"])
+        );
+        drop(state);
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reconnect_backoff_and_tunnel_error_hints_are_actionable() {
+        assert_eq!(reconnect_backoff(0), Duration::from_secs(1));
+        assert_eq!(reconnect_backoff(3), Duration::from_secs(4));
+        assert_eq!(reconnect_backoff(9), Duration::from_secs(15));
+        assert!(
+            macos_tunnel_error_hint("helper permission denied: authorize the helper")
+                .contains("Permissions")
+        );
+        assert!(
+            macos_tunnel_error_hint("cannot resolve outbound server example.net").contains("DNS")
+        );
+        assert!(macos_tunnel_error_hint("no default route").contains("network"));
+        assert!(macos_tunnel_error_hint("pfctl: syntax error").contains("firewall"));
+        let error = DaemonError::new("ETUNNEL", "helper unavailable", Some("retry"), 3);
+        assert_eq!(
+            connection_failure_detail(&error),
+            "helper unavailable — retry"
+        );
+    }
+
+    #[test]
+    fn stun_speed_request_is_a_valid_padded_binding_request() {
+        let request = stun_speed_request(7, DEFAULT_UDP_STUN_PAYLOAD_BYTES);
+        assert_eq!(request.len(), DEFAULT_UDP_STUN_PAYLOAD_BYTES);
+        assert_eq!(&request[0..2], &[0x00, 0x01]);
+        assert_eq!(&request[4..8], &[0x21, 0x12, 0xa4, 0x42]);
+        let message_len = usize::from(u16::from_be_bytes([request[2], request[3]]));
+        assert_eq!(20 + message_len, request.len());
+        assert_eq!(message_len % 4, 0);
+    }
+
+    #[test]
+    fn app_attribution_capability_is_reported_honestly() {
+        let capabilities = settings_capabilities(false, false, 0);
+        let capability = capabilities
+            .iter()
+            .find(|capability| capability.key == "visibility.app_attribution")
+            .expect("attribution capability is present");
+        assert_eq!(
+            capability.supported,
+            ordonnanz_platform::attribution::attribution_supported()
+        );
+        assert_eq!(
+            capability.supported,
+            cfg!(any(target_os = "macos", target_os = "linux"))
+        );
+        let lower = capability.detail.to_ascii_lowercase();
+        assert!(lower.contains("unknown app"));
+        assert!(lower.contains("best-effort") || lower.contains("not available"));
+        for secret_word in ["password", "private key", "token", "secret", "/opt/example"] {
+            assert!(
+                !lower.contains(secret_word),
+                "capability detail must not carry secret or local identity material: {}",
+                capability.detail
+            );
+        }
+    }
+
+    fn test_control_outbound() -> OutboundConfig {
+        OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+            server: "203.0.113.10".to_string(),
+            port: 443,
+            uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),
+            flow: None,
+            encryption: Some("none".to_string()),
+            tls: None,
+            xhttp: None,
+            post_quantum: Default::default(),
+            mark: None,
+        })
+    }
+
+    #[test]
+    fn linux_tunnel_marks_control_outbound_only_when_the_tunnel_is_active() {
+        let mut active = test_control_outbound();
+        mark_tunnel_outbound(&mut active, true);
+        #[cfg(target_os = "linux")]
+        assert_eq!(active.mark(), Some(TRANSPORT_MARK));
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(active.mark(), None);
+
+        let mut inactive = test_control_outbound();
+        mark_tunnel_outbound(&mut inactive, false);
+        assert_eq!(inactive.mark(), None);
+    }
+
+    #[test]
+    fn tun_resource_settings_default_validate_and_reach_the_stack() {
+        let mut settings = SettingsDocument {
+            connection: serde_json::from_str(r#"{"mtu":1420}"#).expect("older settings"),
+            ..SettingsDocument::default()
+        };
+        assert_eq!(settings.connection.macos_tun_dns_timeout_secs, 5);
+        settings.connection.macos_tun_dns_timeout_secs = 0;
+        assert!(validate_settings(&settings).is_err());
+        settings.connection.macos_tun_dns_timeout_secs = 3;
+        let defaults = tun_config(&settings);
+        assert_eq!(
+            (
+                defaults.tcp_buffer,
+                defaults.tcp_queue_chunks,
+                defaults.poll_interval_ms
+            ),
+            (65536, 32, 10)
+        );
+        for (buffer, queue, interval, valid) in [
+            (16, 4, 20, true),
+            (32, 8, 5, true),
+            (64, 16, 10, true),
+            (0, 4, 10, false),
+            (128, 4, 10, false),
+            (32, 0, 10, false),
+            (32, 64, 10, false),
+            (32, 8, 0, false),
+            (32, 8, 50, false),
+        ] {
+            settings.connection.tun_tcp_buffer_kib = buffer;
+            settings.connection.tun_tcp_queue_chunks = queue;
+            settings.connection.tun_poll_interval_ms = interval;
+            assert_eq!(validate_settings(&settings).is_ok(), valid);
+            if valid {
+                let saved = serde_json::to_string(&settings).expect("save");
+                let config = tun_config(&serde_json::from_str(&saved).expect("restore"));
+                assert_eq!(config.tcp_buffer, usize::from(buffer) * 1024);
+                assert_eq!(config.tcp_queue_chunks, usize::from(queue));
+                assert_eq!(config.poll_interval_ms, u64::from(interval));
+            }
+        }
+    }
+
+    #[test]
+    fn system_theme_pack_is_accepted_and_unknown_pack_is_rejected() {
+        let mut settings = SettingsDocument::default();
+        settings.appearance.theme_pack = "system".to_string();
+        settings.appearance.appearance = "system".to_string();
+        assert!(validate_settings(&settings).is_ok());
+        settings.appearance.theme_pack = "unknown".to_string();
+        assert!(validate_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn linux_profile_capability_reports_app_managed_profiles_honestly() {
+        let no_helper = linux_profile_capability(2, false);
+        assert_eq!(no_helper.key, "connection.linux_profile");
+        assert!(!no_helper.supported);
+        if cfg!(target_os = "linux") {
+            assert!(no_helper.detail.contains("helper/TUN is not configured"));
+            assert!(no_helper.detail.contains("app-managed by ordonnanz"));
+            assert!(no_helper.detail.contains("NetworkManager VPN menus"));
+        } else {
+            assert!(no_helper.detail.contains("only available on Linux"));
+        }
+
+        let no_profiles = linux_profile_capability(0, true);
+        assert!(!no_profiles.supported);
+        if cfg!(target_os = "linux") {
+            assert!(
+                no_profiles
+                    .detail
+                    .contains("No ordonnanz profiles are configured")
+            );
+            assert!(
+                no_profiles
+                    .detail
+                    .contains("do not appear in NetworkManager VPN menus")
+            );
+        } else {
+            assert!(no_profiles.detail.contains("only available on Linux"));
+        }
+
+        let ready = linux_profile_capability(3, true);
+        assert_eq!(ready.supported, cfg!(target_os = "linux"));
+        if cfg!(target_os = "linux") {
+            assert!(
+                ready
+                    .detail
+                    .contains("3 app-managed Linux profile(s) ready")
+            );
+            assert!(ready.detail.contains("managed by ordonnanz"));
+            assert!(
+                ready
+                    .detail
+                    .contains("do not appear in GNOME/KDE NetworkManager VPN menus")
+            );
+            assert!(
+                ready
+                    .detail
+                    .contains("no NetworkManager plugin is installed")
+            );
+        } else {
+            assert!(ready.detail.contains("only available on Linux"));
+        }
+        for capability in [&no_helper, &no_profiles, &ready] {
+            let lower = capability.detail.to_ascii_lowercase();
+            for secret_word in [
+                "password",
+                "uuid",
+                "private key",
+                "token",
+                "subscription url",
+            ] {
+                assert!(
+                    !lower.contains(secret_word),
+                    "capability detail must not carry secret material: {}",
+                    capability.detail
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dns_preference_validation_and_options_reflect_udp_capability() {
+        let tcp_only = dns_resolver_options(false);
+        let udp_disabled = tcp_only
+            .iter()
+            .find(|option| option.scope == "remote" && option.id == "cloudflare-udp")
+            .expect("udp remote option");
+        assert!(!udp_disabled.available);
+        assert!(
+            udp_disabled
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("TCP only")
+        );
+        let doh = tcp_only
+            .iter()
+            .find(|option| option.scope == "remote" && option.id == "cloudflare-doh")
+            .expect("doh option");
+        assert!(doh.available);
+        let local = tcp_only
+            .iter()
+            .find(|option| option.scope == "local" && option.id == "quad9-udp")
+            .expect("local option");
+        assert!(local.available);
+
+        assert!(normalize_remote_dns_preference("auto", false).is_ok());
+        assert!(normalize_remote_dns_preference("cloudflare-dot", false).is_ok());
+        assert!(normalize_local_dns_preference("google-udp").is_ok());
+        assert!(
+            normalize_remote_dns_preference("cloudflare-udp", false)
+                .expect_err("udp remote refused for Vision")
+                .contains("cannot carry")
+        );
+        assert!(normalize_remote_dns_preference("cloudflare-udp", true).is_ok());
+        assert!(normalize_remote_dns_preference("missing", true).is_err());
+        assert!(normalize_local_dns_preference("missing").is_err());
+        assert!(["remote", "local"].iter().all(|scope| {
+            tcp_only
+                .iter()
+                .any(|option| option.scope == *scope && option.id == "custom" && option.available)
+        }));
+
+        let mut pipeline = PipelineConfig {
+            servers: vec![Server {
+                tag: "public-cloudflare-doh".to_string(),
+                address: "https://cloudflare-dns.com/dns-query".to_string(),
+                detour: Some("proxy".to_string()),
+            }],
+            final_server: Some("public-cloudflare-doh".to_string()),
+            ..PipelineConfig::default()
+        };
+        ordonnanz_dns::apply_dns_preferences(
+            &mut pipeline,
+            &DnsPreferences {
+                remote: "google-doh".to_string(),
+                local: "cloudflare-udp".to_string(),
+            },
+            false,
+        )
+        .expect("applies preferences");
+        assert_eq!(pipeline.final_server.as_deref(), Some("remote-selected"));
+        let local_tag = dns_local_server_tag(&pipeline);
+        let remote_tag = dns_remote_server_tag(&pipeline);
+        assert_eq!(local_tag.as_deref(), Some("local"));
+        assert_eq!(remote_tag.as_deref(), Some("remote-selected"));
+        let views = dns_server_views(&pipeline);
+        assert!(
+            views
+                .iter()
+                .any(|server| server.tag == "local" && server.path == "local")
+        );
+        assert!(
+            views
+                .iter()
+                .any(|server| server.tag == "remote-selected" && server.path == "tunnel")
+        );
+    }
+}

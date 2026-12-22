@@ -1,0 +1,26 @@
+name: Prepare verified Windows tunnel library
+description: Extract the pinned architecture-specific DLL and verify it before staging
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $pin = Get-Content packaging/windows/wintun.json -Raw | ConvertFrom-Json
+        $arch = switch ($env:RUNNER_ARCH) {
+          'X64' { 'amd64' }
+          'ARM64' { 'arm64' }
+          default { throw 'Unsupported Windows runner' }
+        }
+        $zip = Join-Path $env:RUNNER_TEMP 'wintun.zip'
+        $dll = Join-Path $env:RUNNER_TEMP 'wintun.dll'
+        Invoke-WebRequest "https://www.wintun.net/builds/wintun-$($pin.version).zip" -OutFile $zip
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+          $entry = $archive.GetEntry("wintun/bin/$arch/wintun.dll")
+          if (!$entry) { throw 'Missing architecture-specific tunnel library' }
+          [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll, $true)
+        } finally { $archive.Dispose() }
+        node packaging/windows/stage-wintun.mjs --arch $arch --source $dll --output target/release/wintun.dll
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        "ORDONNANZ_WINTUN_DLL=$dll" >> $env:GITHUB_ENV

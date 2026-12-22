@@ -1,0 +1,10 @@
+{
+  "description": "Byte comparison cases for the conformance harness (M-09).",
+  "cases": [
+    { "name": "identical-bytes", "reference": "000102030405", "actual": "000102030405", "expect_match": true, "expected_offset": null },
+    { "name": "first-byte-mismatch", "reference": "00010203", "actual": "ff010203", "expect_match": false, "expected_offset": 0 },
+    { "name": "middle-byte-mismatch", "reference": "00010203", "actual": "00010204", "expect_match": false, "expected_offset": 3 },
+    { "name": "truncated-actual", "reference": "00010203", "actual": "000102", "expect_match": false, "expected_offset": 3 },
+    { "name": "extended-actual", "reference": "0001", "actual": "000102", "expect_match": false, "expected_offset": 2 }
+  ]
+}

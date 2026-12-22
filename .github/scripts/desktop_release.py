@@ -1,0 +1,152 @@
+"""Validate release inputs and assemble the exact desktop candidate set."""
+
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+
+FORMATS = {"linux": ("deb", "rpm"), "macos": ("pkg",), "windows": ("exe",)}
+ARCHES = ("x86_64", "aarch64")
+BINARIES = ("ordonnanz", "ordonnanzd", "ordonnanz-helper", "ordonnanz-server",
+            "ordonnanz-mcp", "ordonnanz-desktop")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def version():
+    value = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+    require(re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", value, re.ASCII),
+            "Expected a stable three-part workspace version")
+    return value
+
+
+def validate_ref(ref, sha):
+    v = version()
+    require(git("rev-parse", "HEAD") == sha, "Checkout does not match the event")
+    if ref == "refs/heads/main":
+        return
+    require(ref == f"refs/tags/v{v}", "Tag and workspace version must match")
+    require(git("cat-file", "-t", ref) == "tag", "Expected an annotated tag")
+    require(git("rev-parse", ref + "^{commit}") == sha, "Tag target changed")
+    subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"], check=True)
+    sections = re.split(r"(?m)(?=^## )", Path("CHANGELOG.md").read_text(encoding="utf-8"))
+    entries = [s.strip() for s in sections if s.startswith(f"## [{v}] ")]
+    require(len(entries) == 1, "Expected one dated changelog entry")
+    heading, _, body = entries[0].partition("\n")
+    date = re.fullmatch(r"## \[" + re.escape(v) + r"\] - (\d{4}-\d{2}-\d{2})", heading)
+    require(date and body.strip(), "Expected a dated, nonempty release section")
+    datetime.date.fromisoformat(date[1])
+    message = git("for-each-ref", "--format=%(contents)", ref)
+    message = re.split(r"(?m)^-----BEGIN (?:PGP |SSH )?SIGNATURE-----", message)[0].strip()
+    require(message == entries[0], "Tag message must equal the changelog section")
+
+
+def validate_components():
+    v = version()
+    for path in ("packaging/artifacts.json", "apps/ordonnanz-desktop/tauri.conf.json",
+                 "ui/desktop/package.json", "ui/desktop/package-lock.json"):
+        require(json.loads(Path(path).read_text())["version"] == v, f"Version mismatch in {path}")
+    packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+    local = [p for p in packages if "source" not in p and p["name"].startswith("ordonnanz-")]
+    require(local and all(p["version"] == v for p in local), "Cargo.lock version mismatch")
+    pins = subprocess.check_output(["git", "submodule", "status", "--recursive"], text=True)
+    entries = pins.splitlines()
+    require(len(entries) == 3 and all(line.startswith(" ") for line in entries)
+            and {line.split()[1] for line in entries} == {"docs", "website", "editors"},
+            "Invalid component pins")
+
+
+def filenames(system, arch, v):
+    require(arch in ARCHES and system in FORMATS, "Unknown target")
+    return [f"ordonnanz-{v}-{system}-{arch}.{ext}" for ext in FORMATS[system]]
+
+
+def digest(path):
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size, "Invalid package")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def stage(system, arch):
+    v = version()
+    host = subprocess.check_output(["rustc", "-vV"], text=True)
+    triple = arch + {"linux": "-unknown-linux-gnu", "macos": "-apple-darwin",
+                     "windows": "-pc-windows-msvc"}[system]
+    require(f"host: {triple}" in host.splitlines(), "Runner architecture mismatch")
+    bundle = Path("target/release/bundle")
+    output = Path("candidate")
+    output.mkdir()
+    for ext, name in zip(FORMATS[system], filenames(system, arch, v), strict=True):
+        folder = {"exe": "nsis", "pkg": ""}.get(ext, ext)
+        files = list((bundle / folder).glob(f"*.{ext}"))
+        require(len(files) == 1 and v in files[0].name, f"Missing or ambiguous {ext} output")
+        src = files[0]
+        if system == "linux":
+            cmd = ["dpkg-deb", "--contents"] if ext == "deb" else ["rpm", "-qplv"]
+            listing = subprocess.check_output([*cmd, src], text=True)
+            for binary in BINARIES:
+                prefix = "libexec" if binary == "ordonnanz-helper" else "bin"
+                require(any(line.startswith("-rwx") and line.endswith(f"/usr/{prefix}/{binary}")
+                            for line in listing.splitlines()), f"Missing executable {binary}")
+            require("ordonnanz-helper.service" in listing and "Helper1.policy" in listing,
+                    "Missing Linux helper integration")
+        if system == "windows":
+            listing = subprocess.check_output(["7z", "l", "-slt", src], text=True)
+            for item in [*(b + ".exe" for b in BINARIES), "wintun.dll", "configure-path.ps1",
+                         "wintun-LICENSE.txt"]:
+                require(f"Path = {item}" in listing.splitlines(), f"Missing {item}")
+        checksum = digest(src)
+        shutil.copyfile(src, output / name)
+        (output / (name + ".sha256")).write_bytes(f"{checksum}  {name}\n".encode())
+
+
+def assemble(folder, v, sha):
+    expected = sorted(name for system in FORMATS for arch in ARCHES
+                      for name in filenames(system, arch, v))
+    require({p.name for p in folder.iterdir()} == set(expected + [n + ".sha256" for n in expected]),
+            "Unexpected or incomplete matrix outputs")
+    records, checksums = [], []
+    for name in expected:
+        path = folder / name
+        checksum = digest(path)
+        line = f"{checksum}  {name}\n"
+        sidecar = folder / (name + ".sha256")
+        require(not sidecar.is_symlink() and sidecar.read_bytes() == line.encode(),
+                f"Checksum mismatch for {name}")
+        records.append(dict(name=name, size=path.stat().st_size, sha256=checksum))
+        checksums.append(line)
+    for name in expected:
+        (folder / (name + ".sha256")).unlink()
+    (folder / "SHA256SUMS").write_bytes("".join(checksums).encode())
+    manifest = dict(version=v, commit=sha, status="unsigned-candidate", packages=records)
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    command = sys.argv[1]
+    if command == "ref":
+        validate_ref(os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"])
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("version=" + version(), file=output)
+            print("epoch=" + git("show", "-s", "--format=%ct", "HEAD"), file=output)
+    elif command == "components":
+        validate_components()
+    elif command == "stage":
+        stage(*sys.argv[2:])
+    elif command == "assemble":
+        assemble(Path("candidate"), version(), os.environ["GITHUB_SHA"])
+    else:
+        raise SystemExit("Unknown release command")

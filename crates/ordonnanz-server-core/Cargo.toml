@@ -1,0 +1,19 @@
+[package]
+name = "ordonnanz-server-core"
+description = "The server engine: inbounds, users, quotas, accounting and server-side routing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ordonnanz-core.workspace = true
+ordonnanz-protocols.workspace = true
+ordonnanz-route.workspace = true
+ordonnanz-transport.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

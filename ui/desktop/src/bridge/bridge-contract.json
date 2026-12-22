@@ -1,0 +1,37 @@
+{
+  "status": {
+    "state": "idle",
+    "profile": null,
+    "since": null,
+    "bytes_up": 0,
+    "bytes_down": 0,
+    "resolver": null,
+    "last_exit_reason": null,
+    "generation": 1
+  },
+  "up": {
+    "state": "active",
+    "profile": "work",
+    "since": 1,
+    "bytes_up": 0,
+    "bytes_down": 0,
+    "resolver": null,
+    "last_exit_reason": null,
+    "generation": 2
+  },
+  "error": {
+    "code": "ENOENT",
+    "message": "profile `missing` does not exist",
+    "exit": 1,
+    "kind": "api"
+  },
+  "route": {
+    "target": "example.com",
+    "network": "tcp",
+    "port": 443,
+    "outbound": "proxy",
+    "rule": 0,
+    "stage": "domain",
+    "generation": 1
+  }
+}

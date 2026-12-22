@@ -1,0 +1,83 @@
+{
+  "srs": {
+    "tag": "sample",
+    "domains": [
+      "only.example.ir"
+    ],
+    "suffixes": [
+      "example.ir"
+    ],
+    "keywords": [
+      "telegram",
+      "ads",
+      "second"
+    ],
+    "cidrs": [
+      "5.22.0.0/16",
+      "2001:db8::/32"
+    ]
+  },
+  "geosite": {
+    "ir": {
+      "domains": [
+        "only.example.ir",
+        "filtered.example.ir"
+      ],
+      "suffixes": [
+        "example.ir"
+      ],
+      "keywords": [
+        "telegram"
+      ]
+    },
+    "cn": {
+      "domains": [
+        "www.gov.cn"
+      ],
+      "suffixes": [
+        "baidu.com"
+      ],
+      "keywords": []
+    },
+    "filtered": {
+      "domains": [
+        "filtered.example.ir"
+      ]
+    },
+    "ads_filtered": {
+      "keywords": [
+        "telegram"
+      ]
+    }
+  },
+  "geoip": {
+    "ir": [
+      "5.22.0.0/16",
+      "2001:db8::/32"
+    ],
+    "cn": [
+      "1.0.1.0/24",
+      "2400:3200::/32"
+    ]
+  },
+  "ordr": {
+    "tag": "native",
+    "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "domains": [
+      "only.example.ir"
+    ],
+    "suffixes": [
+      "example.ir"
+    ],
+    "keywords": [
+      "telegram"
+    ],
+    "cidrs": [
+      "5.22.0.0/16",
+      "2001:db8::/32"
+    ],
+    "source": "https://example.invalid/sets/sample.ordr",
+    "generated_at": "2026-12-16"
+  },
+  "ordr_public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+}

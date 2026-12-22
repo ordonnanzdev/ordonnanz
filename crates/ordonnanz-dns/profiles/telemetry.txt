@@ -1,0 +1,23 @@
+# source: builtin-telemetry
+# licence: AGPL-3.0-or-later
+! Curated seed for the telemetry blocklist profile.
+||telemetry.microsoft.com^
+||vortex.data.microsoft.com^
+||settings-win.data.microsoft.com^
+||watson.microsoft.com^
+||diagnostics.data.microsoft.com^
+||telemetry.apple.com^
+||metrics.icloud.com^
+||metrics.apple.com^
+||app-measurement.com^
+||firebaselogging.googleapis.com^
+||crashlytics.com^
+||mixpanel.com^
+||segment.io^
+||api.segment.io^
+||amplitude.com^
+||hotjar.com^
+||newrelic.com^
+||bam.nr-data.net^
+||bugsnag.com^
+||sentry.io^

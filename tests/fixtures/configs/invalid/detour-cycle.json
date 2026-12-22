@@ -1,0 +1,8 @@
+{
+  "config_version": 1,
+  "outbounds": [
+    { "type": "vless", "tag": "a", "detour": "b" },
+    { "type": "vless", "tag": "b", "detour": "a" }
+  ],
+  "route": { "final": "a" }
+}

@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "bundle_identifier": "org.ordonnanz.desktop",
+  "extension_bundle_identifier": "org.ordonnanz.desktop.packet-tunnel",
+  "app_group": "group.org.ordonnanz.desktop",
+  "entitlements": [
+    "macos/NetworkExtension/PacketTunnelProvider.entitlements",
+    "macos/ordonnanz-desktop.entitlements"
+  ],
+  "hardened_runtime": true,
+  "notarization_required": true,
+  "stapling_required": true,
+  "signing_identity_env": "APPLE_SIGNING_IDENTITY",
+  "team_id_env": "APPLE_TEAM_ID",
+  "notary_profile_env": "NOTARYTOOL_PROFILE",
+  "distribution_formats": [
+    "dmg",
+    "pkg"
+  ],
+  "required_entitlements": [
+    "com.apple.developer.system-extension.install",
+    "com.apple.developer.networking.networkextension",
+    "com.apple.security.application-groups"
+  ],
+  "live_extension_smoke": "blocked_without_developer_id_network_extension_profile",
+  "credential_policy": "operator_supplied_env_only; never commit, log or require owner credentials/identity",
+  "extension_bundle_path": "Contents/Library/SystemExtensions/org.ordonnanz.desktop.packet-tunnel.systemextension"
+}

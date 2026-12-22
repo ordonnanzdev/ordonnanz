@@ -1,0 +1,9 @@
+{
+  "rfc6455_key": "dGhlIHNhbXBsZSBub25jZQ==",
+  "rfc6455_accept": "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+  "sha1_abc": "a9993e364706816aba3e25717850c26c9cd0d89d",
+  "early_data": "hello-early",
+  "early_data_header": "aGVsbG8tZWFybHk",
+  "early_threshold_default": 2560,
+  "early_max": 8192
+}

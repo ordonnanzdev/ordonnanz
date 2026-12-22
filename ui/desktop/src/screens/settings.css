@@ -1,0 +1,52 @@
+.settings-screen { display: flex; flex-direction: column; gap: var(--space-4); }
+.settings-toolbar { display: flex; justify-content: space-between; align-items: center; gap: var(--space-4); flex-wrap: wrap; padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
+.settings-toolbar > p { flex: 1 1 240px; min-inline-size: 0; max-inline-size: 100%; margin: 0; }
+.settings-toolbar__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); margin-inline-start: auto; }
+.settings-tabs { display: flex; flex-direction: column; gap: var(--space-3); }
+.settings-tabs .ui-tabs__list { padding-inline: var(--space-1); }
+.settings-tabs .ui-tabs__panel > * { inline-size: 100%; min-inline-size: 0; }
+.settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--space-3); }
+.settings-notice { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--success); border-radius: var(--radius-sm); color: var(--success); background: var(--surface); }
+.theme-pack-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--space-2); }
+.theme-card { display: flex; flex-direction: column; gap: var(--space-1); text-align: start; border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); background: var(--surface-raised); color: var(--text); font: inherit; cursor: pointer; }
+.theme-card--active { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); background: var(--selected); }
+.theme-card__name { font-weight: 700; }
+.theme-card__description { font-size: 12px; color: var(--text-muted); }
+.settings-checks { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.settings-check { display: inline-flex; align-items: center; gap: var(--space-2); padding: var(--space-1) var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-raised); }
+.settings-capability { display: flex; align-items: flex-start; gap: var(--space-2); margin: 0; font-size: 12px; color: var(--text-muted); }
+.settings-backup-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
+.settings-backup-sections { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-3); margin: 0; min-inline-size: 0; }
+.settings-backup-sections legend { font-size: 12px; color: var(--text-muted); padding-inline: var(--space-1); }
+.settings-backup-sections__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: var(--space-2); }
+.settings-backup-passphrases { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: var(--space-3); align-items: start; }
+.settings-tip-page { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-3); flex-wrap: wrap; padding-block: var(--space-2); border-block-start: 1px solid var(--border); }
+.settings-tip-page:first-of-type { border-block-start: 0; padding-block-start: 0; }
+.settings-tip-page > div { flex: 1 1 220px; min-inline-size: 0; }
+.settings-onboarding-status { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: var(--space-3); }
+.settings-onboarding-status > div { flex: 1 1 220px; min-inline-size: 0; }
+.settings-onboarding-status p { margin: var(--space-1) 0 0; }
+.core-panel-stack { display: flex; flex-direction: column; gap: var(--space-4); min-inline-size: 0; }
+.core-install-locations { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: var(--space-2) var(--space-3); }
+.core-install-locations > div { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
+.core-install-label { font-size: 12px; color: var(--text-muted); }
+.core-path-code { overflow-wrap: anywhere; font-size: 12px; }
+.core-binary-list, .core-path-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.core-binary-list li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-inline-size: 0; }
+.core-path-target { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); flex-wrap: wrap; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-raised); }
+.core-path-target__info, .core-path-target__actions { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-1); min-inline-size: 0; }
+.core-path-target__actions { flex-direction: row; align-items: center; flex-wrap: wrap; }
+
+.settings-shortcuts-section { display: flex; flex-direction: column; gap: var(--space-2); margin-block-start: var(--space-3); }
+.settings-shortcuts-section h3 { margin: 0; font-size: 13px; }
+.settings-shortcuts-section > div > p { margin: 2px 0 0; }
+.shortcut-settings-group h4 { margin: var(--space-2) 0 0; font-size: 12px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.shortcut-settings-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.shortcut-settings-row { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); flex-wrap: wrap; padding-block: var(--space-2); border-block-start: 1px solid var(--border); }
+.shortcut-settings-row__text { flex: 1 1 220px; min-inline-size: 0; display: flex; flex-direction: column; gap: 2px; }
+.shortcut-settings-row__text p { margin: 0; }
+.shortcut-settings-row__controls { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.shortcut-recorder { display: flex; flex-direction: column; gap: var(--space-1); align-items: flex-end; min-inline-size: 0; }
+.shortcut-recorder__button { min-inline-size: 96px; min-block-size: 32px; padding: var(--space-1) var(--space-2); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface-raised); color: var(--text); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer; }
+.shortcut-recorder__button[aria-pressed="true"] { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); background: var(--selected); }
+.shortcut-recorder__hint { max-inline-size: 260px; font-size: 12px; color: var(--text-muted); text-align: end; }

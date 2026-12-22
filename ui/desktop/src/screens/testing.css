@@ -1,0 +1,12 @@
+.testing-screen { display: flex; flex-direction: column; gap: var(--space-4); container-type: inline-size; }
+.testing-jobs-table { table-layout: fixed; min-inline-size: 27rem; }
+.testing-jobs-table col:nth-child(1) { inline-size: 2.5rem; }
+.testing-jobs-table col:nth-child(2) { inline-size: 5.5rem; }
+.testing-jobs-table col:nth-child(3) { inline-size: 7.5rem; }
+.testing-jobs-table col:nth-child(5) { inline-size: 5.25rem; }
+.testing-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--space-3); align-items: start; }
+.testing-url-field { margin-block-start: var(--space-3); }
+.testing-layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr); gap: var(--space-4); align-items: start; }
+.testing-services { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-3); margin: 0; }
+@media (max-width: 860px) { .testing-layout { grid-template-columns: minmax(0, 1fr); } }
+@container (max-width: 48rem) { .testing-layout { grid-template-columns: minmax(0, 1fr); } }

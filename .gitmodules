@@ -1,0 +1,9 @@
+[submodule "docs"]
+	path = docs
+	url = https://github.com/ordonnanzdev/ordonnanz-docs.git
+[submodule "website"]
+	path = website
+	url = https://github.com/ordonnanzdev/ordonnanz-website.git
+[submodule "editors"]
+	path = editors
+	url = https://github.com/ordonnanzdev/ordonnanz-editors.git

@@ -1,0 +1,47 @@
+{
+  "description": "DoH/DoT bypass policy cases (REFUSED bootstrap names, DDR probe, opt-in 443 blocking).",
+  "cases": [
+    {
+      "name": "bootstrap_name_refused",
+      "name_query": "dns.google",
+      "policy": {},
+      "expect": { "blocked": true, "kind": "refused", "category": "doh_bypass", "matched": "dns.google" }
+    },
+    {
+      "name": "bootstrap_subdomain_refused",
+      "name_query": "doh.cloudflare-dns.com",
+      "policy": {},
+      "expect": { "blocked": true, "kind": "refused", "category": "doh_bypass", "matched": "cloudflare-dns.com" }
+    },
+    {
+      "name": "enterprise_allow_lifts_bootstrap",
+      "name_query": "cloudflare-dns.com",
+      "policy": { "enterprise_allow": ["cloudflare-dns.com"] },
+      "expect": { "blocked": false }
+    },
+    {
+      "name": "ddr_probe_refused",
+      "name_query": "_dns.resolver.arpa",
+      "policy": {},
+      "expect": { "blocked": true, "kind": "refused", "category": "doh_bypass", "matched": "_dns.resolver.arpa" }
+    },
+    {
+      "name": "ordinary_name_allowed",
+      "name_query": "example.com",
+      "policy": {},
+      "expect": { "blocked": false }
+    },
+    {
+      "name": "port_443_opt_in",
+      "flow": { "address": "1.1.1.1", "port": 443 },
+      "policy": { "block_resolver_443": true, "resolver_addresses": ["1.1.1.1"] },
+      "expect": { "blocked": true, "category": "doh_bypass" }
+    },
+    {
+      "name": "port_443_default_off",
+      "flow": { "address": "1.1.1.1", "port": 443 },
+      "policy": { "resolver_addresses": ["1.1.1.1"] },
+      "expect": { "blocked": false }
+    }
+  ]
+}

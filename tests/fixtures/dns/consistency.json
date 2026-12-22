@@ -1,0 +1,73 @@
+{
+  "description": "DNS exit consistency fixture (D-07).",
+  "expected": {
+    "resolver_identity": "cz-nic-odvr",
+    "exit_egress": "198.51.100.10",
+    "exit_country": "de"
+  },
+  "cases": [
+    {
+      "name": "www.example.com",
+      "evidence": {
+        "name": "www.example.com",
+        "resolver_identity": "cz-nic-odvr",
+        "resolver_egress": "198.51.100.10",
+        "resolver_country": "de",
+        "connection_egress": "198.51.100.10",
+        "exit_country": "de"
+      },
+      "expect": "clean"
+    },
+    {
+      "name": "bank.example.ir",
+      "evidence": {
+        "name": "bank.example.ir",
+        "resolver_identity": "cz-nic-odvr",
+        "resolver_egress": "198.51.100.10",
+        "resolver_country": "cz",
+        "connection_egress": "198.51.100.10",
+        "exit_country": "de"
+      },
+      "expect": "mismatch",
+      "reason_contains": "resolver country cz != exit de"
+    },
+    {
+      "name": "egress-mismatch.example",
+      "evidence": {
+        "name": "egress-mismatch.example",
+        "resolver_identity": "cz-nic-odvr",
+        "resolver_egress": "203.0.113.99",
+        "resolver_country": "de",
+        "connection_egress": "198.51.100.10",
+        "exit_country": "de"
+      },
+      "expect": "mismatch",
+      "reason_contains": "query egress 203.0.113.99 != connection egress 198.51.100.10"
+    },
+    {
+      "name": "identity-mismatch.example",
+      "evidence": {
+        "name": "identity-mismatch.example",
+        "resolver_identity": "other-resolver",
+        "resolver_egress": "198.51.100.10",
+        "resolver_country": "de",
+        "connection_egress": "198.51.100.10",
+        "exit_country": "de"
+      },
+      "expect": "mismatch",
+      "reason_contains": "resolver identity other-resolver != expected cz-nic-odvr"
+    },
+    {
+      "name": "inconclusive.example",
+      "evidence": {
+        "name": "inconclusive.example",
+        "resolver_egress": "198.51.100.10",
+        "resolver_country": "de",
+        "connection_egress": "198.51.100.10",
+        "exit_country": "de"
+      },
+      "expect": "inconclusive"
+    }
+  ],
+  "run_expect": "failed"
+}

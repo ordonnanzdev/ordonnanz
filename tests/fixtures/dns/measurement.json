@@ -1,0 +1,34 @@
+{
+  "description": "Resolver measurement report fixture (D-03): 10 samples, one failure, answers with one deviant set.",
+  "samples": [
+    { "success": true, "rtt_ms": 18.0, "answers": ["203.0.113.1", "203.0.113.2"] },
+    { "success": true, "rtt_ms": 22.0, "answers": ["203.0.113.2", "203.0.113.1"] },
+    { "success": true, "rtt_ms": 20.0, "answers": ["203.0.113.1", "203.0.113.2"] },
+    { "success": true, "rtt_ms": 25.0, "answers": ["203.0.113.1", "203.0.113.2"] },
+    { "success": true, "rtt_ms": 30.0, "answers": ["203.0.113.1", "203.0.113.2"] },
+    { "success": true, "rtt_ms": 19.0, "answers": ["203.0.113.1", "203.0.113.2"] },
+    { "success": true, "rtt_ms": 21.0, "answers": ["203.0.113.1", "203.0.113.2"] },
+    { "success": true, "rtt_ms": 40.0, "answers": ["203.0.113.9"] },
+    { "success": true, "rtt_ms": 24.0, "answers": ["203.0.113.1", "203.0.113.2"] },
+    { "success": false, "rtt_ms": null, "answers": [] }
+  ],
+  "evidence": {
+    "dnssec_ad": true,
+    "dnssec_bogus_servfail": true,
+    "ecs": "stripped",
+    "identity": "odvr.nic.cz"
+  },
+  "expected": {
+    "samples": 10,
+    "responses": 9,
+    "failures": 1,
+    "fail_rate": 0.1,
+    "rtt_p50_ms": 22.0,
+    "rtt_p95_ms": 40.0,
+    "consistency": 0.8888888888888888,
+    "dnssec": true,
+    "ecs": "stripped",
+    "identity": "odvr.nic.cz"
+  },
+  "empty_is_error": true
+}

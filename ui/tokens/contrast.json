@@ -1,0 +1,80 @@
+{
+  "description": "WCAG contrast pairs for all shipped theme packs; AA text 4.5:1 and non-text 3:1.",
+  "pairs": [
+    {
+      "fg": "text",
+      "bg": "bg",
+      "min": 4.5
+    },
+    {
+      "fg": "text",
+      "bg": "surface",
+      "min": 4.5
+    },
+    {
+      "fg": "text-muted",
+      "bg": "surface",
+      "min": 4.5
+    },
+    {
+      "fg": "text-muted",
+      "bg": "bg",
+      "min": 4.5
+    },
+    {
+      "fg": "link",
+      "bg": "surface",
+      "min": 4.5
+    },
+    {
+      "fg": "link",
+      "bg": "bg",
+      "min": 4.5
+    },
+    {
+      "fg": "on-primary",
+      "bg": "primary",
+      "min": 4.5
+    },
+    {
+      "fg": "on-accent",
+      "bg": "accent-fill",
+      "min": 4.5
+    },
+    {
+      "fg": "danger",
+      "bg": "surface",
+      "min": 4.5
+    },
+    {
+      "fg": "success",
+      "bg": "surface",
+      "min": 4.5
+    },
+    {
+      "fg": "warning",
+      "bg": "surface",
+      "min": 4.5
+    },
+    {
+      "fg": "text",
+      "bg": "selected",
+      "min": 4.5
+    },
+    {
+      "fg": "focus-ring",
+      "bg": "bg",
+      "min": 3
+    },
+    {
+      "fg": "border-strong",
+      "bg": "surface",
+      "min": 3
+    },
+    {
+      "fg": "primary",
+      "bg": "surface",
+      "min": 3
+    }
+  ]
+}

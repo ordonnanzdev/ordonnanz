@@ -1,0 +1,21 @@
+[package]
+name = "conformance"
+description = "CI-only reference oracle harness for byte-level protocol conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+conformance = []
+live = ["conformance"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,8 @@
+{
+  "key": "dGhlIHNhbXBsZSBub25jZQ==",
+  "accept": "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+  "path": "/up",
+  "host": "cdn.example.com",
+  "early_data_threshold": 1024,
+  "early_data_example": "early-before"
+}

@@ -1,0 +1,42 @@
+[package]
+name = "ordonnanz-helper"
+description = "The privileged helper: TUN, routes, firewall and DNS capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ordonnanz-helper"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+ordonnanz-client-core.workspace = true
+ordonnanz-ipc.workspace = true
+ordonnanz-observe.workspace = true
+ordonnanz-platform.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+ordonnanz-client-core.workspace = true
+ordonnanz-ipc.workspace = true
+ordonnanz-observe.workspace = true
+ordonnanz-platform.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ordonnanz-client-core.workspace = true
+ordonnanz-ipc.workspace = true
+ordonnanz-observe.workspace = true
+ordonnanz-platform.workspace = true
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Services",
+] }
+
+[lints]
+workspace = true

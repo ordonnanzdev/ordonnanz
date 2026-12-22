@@ -1,0 +1,12 @@
+{
+  "config_version": 1,
+  "outbounds": [
+    { "type": "vless", "tag": "proxy" }
+  ],
+  "route": {
+    "rules": [
+      { "outbound": "proxy", "network": "udp", "protocol": "http" }
+    ],
+    "final": "proxy"
+  }
+}

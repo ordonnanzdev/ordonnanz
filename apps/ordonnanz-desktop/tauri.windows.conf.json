@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": {
+      "script": "npm --prefix ui/desktop run build && cargo build --locked --release -p ordonnanz-cli -p ordonnanz-daemon -p ordonnanz-helper -p ordonnanz-mcp -p ordonnanz-server && node packaging/windows/stage-wintun.mjs --output target/release/wintun.dll",
+      "cwd": "../.."
+    }
+  },
+  "bundle": {
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "../../target/release/ordonnanz.exe": "ordonnanz.exe",
+      "../../target/release/ordonnanzd.exe": "ordonnanzd.exe",
+      "../../target/release/ordonnanz-helper.exe": "ordonnanz-helper.exe",
+      "../../target/release/ordonnanz-server.exe": "ordonnanz-server.exe",
+      "../../target/release/ordonnanz-mcp.exe": "ordonnanz-mcp.exe",
+      "../../target/release/wintun.dll": "wintun.dll",
+      "../../packaging/windows/configure-path.ps1": "configure-path.ps1",
+      "../../packaging/windows/wintun-LICENSE.txt": "wintun-LICENSE.txt",
+      "../../LICENSE": "LICENSE.txt"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller",
+        "silent": true
+      },
+      "allowDowngrades": true,
+      "nsis": {
+        "installMode": "perMachine",
+        "languages": [
+          "English"
+        ],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "startMenuFolder": "Ordonnanz",
+        "installerHooks": "./windows/installer-hooks.nsh"
+      }
+    }
+  }
+}

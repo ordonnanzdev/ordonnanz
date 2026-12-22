@@ -1,0 +1,3 @@
+# Iranian address blocks.
+5.22.0.0/16
+2a01:5ec0::/32

@@ -1,0 +1,38 @@
+// full tunnel: every flow leaves through the exit, both address families.
+{
+  "config_version": 1,
+
+  "dns": {
+    "servers": [
+      {
+        "tag": "remote-doh",
+        "address": "https://1.1.1.1/dns-query",
+        "detour": "proxy"
+      }
+    ],
+    "final": "remote-doh"
+  },
+
+  "inbounds": [
+    // capture IPv6 too, or v6 traffic leaves outside the tunnel
+    {
+      "type": "tun",
+      "tag": "tun0",
+      "listen": "172.19.0.1"
+    }
+  ],
+
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "edge.example.com",
+      "server_port": 443
+    }
+  ],
+
+  "route": {
+    "rules": [],
+    "final": "proxy"
+  }
+}

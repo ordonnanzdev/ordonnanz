@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ordonnanz Tutorial Media"
+  short_description: "Capture desktop demos and illustrate tutorial steps"
+  default_prompt: "Use $ordonnanz-demo-media to refresh a tutorial clip and check its caption and playback."

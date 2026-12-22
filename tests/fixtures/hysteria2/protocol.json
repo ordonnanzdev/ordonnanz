@@ -1,0 +1,169 @@
+{
+  "varints": [
+    {
+      "value": 0,
+      "hex": "00",
+      "length": 1
+    },
+    {
+      "value": 63,
+      "hex": "3f",
+      "length": 1
+    },
+    {
+      "value": 64,
+      "hex": "4040",
+      "length": 2
+    },
+    {
+      "value": 15293,
+      "hex": "7bbd",
+      "length": 2
+    },
+    {
+      "value": 16383,
+      "hex": "7fff",
+      "length": 2
+    },
+    {
+      "value": 16384,
+      "hex": "80004000",
+      "length": 4
+    },
+    {
+      "value": 494878333,
+      "hex": "9d7f3e7d",
+      "length": 4
+    },
+    {
+      "value": 1073741823,
+      "hex": "bfffffff",
+      "length": 4
+    },
+    {
+      "value": 1073741824,
+      "hex": "c000000040000000",
+      "length": 8
+    },
+    {
+      "value": "151288809941952652",
+      "hex": "c2197c5eff14e88c",
+      "length": 8
+    },
+    {
+      "value": "4611686018427387903",
+      "hex": "ffffffffffffffff",
+      "length": 8
+    }
+  ],
+  "tcp": {
+    "request_plain_hex": "44010e676f6f676c652e636f6d3a34343300",
+    "request_padded_hex": "44010b686f6c792e63633a343433026767",
+    "response_ok_hex": "000b68656c6c6f20776f726c6400",
+    "response_error_padded_hex": "010673746f702121057878787878",
+    "response_error_empty_padded_hex": "0100057878787878"
+  },
+  "udp": {
+    "plain_hex": "00000001000100010e6578616d706c652e636f6d3a3830474554202f6e6f7468696e6720485454502f312e310d0a",
+    "multibyte_addr_hex": "010203040506010240406161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613a3434337061796c6f6164"
+  },
+  "fragment": {
+    "session_id": 123,
+    "packet_id": 123,
+    "address": "test:123",
+    "data_hex": "68656c6c6f",
+    "max_size": 20,
+    "fragments": [
+      {
+        "frag_id": 0,
+        "frag_count": 2,
+        "data_hex": "68656c"
+      },
+      {
+        "frag_id": 1,
+        "frag_count": 2,
+        "data_hex": "6c6f"
+      }
+    ]
+  },
+  "auth": {
+    "request": {
+      "auth": "synthetic-password",
+      "rx": 10000000,
+      "padding": "abcdefgh",
+      "headers": [
+        [
+          "Hysteria-Auth",
+          "synthetic-password"
+        ],
+        [
+          "Hysteria-CC-RX",
+          "10000000"
+        ],
+        [
+          "Hysteria-Padding",
+          "abcdefgh"
+        ]
+      ]
+    },
+    "response": {
+      "udp_enabled": true,
+      "rx": 2000000,
+      "padding": "12345678",
+      "headers": [
+        [
+          "Hysteria-UDP",
+          "true"
+        ],
+        [
+          "Hysteria-CC-RX",
+          "2000000"
+        ],
+        [
+          "Hysteria-Padding",
+          "12345678"
+        ]
+      ]
+    },
+    "auto_rx_headers": [
+      [
+        "Hysteria-UDP",
+        "false"
+      ],
+      [
+        "Hysteria-CC-RX",
+        "auto"
+      ],
+      [
+        "Hysteria-Padding",
+        ""
+      ]
+    ],
+    "status_ok": 233,
+    "status_fail": 200
+  },
+  "padding_case": {
+    "range": {
+      "min": 4,
+      "max": 8
+    },
+    "entropy": [
+      3,
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "expected": "abcdefg"
+  },
+  "salamander": {
+    "psk": "synthetic-psk",
+    "salt_hex": "0011223344556677",
+    "payload_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627",
+    "key_hex": "ec7e82c5c5a4b0f14c690cd94c27120ee075fb2686f126be9aa9db81cc1abac6",
+    "packet_hex": "0011223344556677ed7c81c1c0a2b7f9456307d541291d1ef167e83293e731a683b3c09dd104a5e6cd5ca1e1e08297"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "config_version": 1,
+  "log": { "level": "info", "timestamp": true },
+  "dns": {
+    "servers": [
+      { "tag": "remote-doh", "address": "https://1.1.1.1/dns-query", "detour": "proxy" },
+      { "tag": "system", "address": "local" }
+    ],
+    "rules": [{ "server": "system", "domain_suffix": [".ir"] }],
+    "final": "remote-doh"
+  },
+  "inbounds": [{ "type": "tun", "tag": "tun0", "listen": "172.19.0.1" }],
+  "outbounds": [
+    { "type": "vless", "tag": "proxy", "server": "edge.example.com", "server_port": 443 }
+  ],
+  "route": {
+    "rules": [
+      {
+        "outbound": "direct",
+        "ip_cidr": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "127.0.0.0/8",
+          "169.254.0.0/16",
+          "::1/128",
+          "fc00::/7",
+          "fe80::/10"
+        ]
+      },
+      { "outbound": "direct", "geosite": ["ir"] },
+      { "outbound": "direct", "geoip": ["ir"] },
+      { "outbound": "reject", "geosite": ["category-ads-all"] }
+    ],
+    "final": "proxy"
+  }
+}

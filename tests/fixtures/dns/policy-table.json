@@ -1,0 +1,11 @@
+{
+  "description": "Destination class resolution table from the DNS-per-country policy specification (D-05).",
+  "classes": [
+    { "class": "streaming", "mode": "tunnel", "resolver_class": "remote", "firewall": "capture", "verification": "geo echo through exit; canary answer region matches" },
+    { "class": "national-service", "mode": "tunnel", "resolver_class": "remote", "firewall": "capture", "verification": "bank hostname resolves only via the selected slot" },
+    { "class": "lan", "mode": "direct", "resolver_class": "local", "firewall": "release_capture", "verification": "no query leaves for *.local" },
+    { "class": "corporate-split", "mode": "tunnel", "resolver_class": "remote", "firewall": "capture", "verification": "pinned suffix resolves locally by policy, not by failure" },
+    { "class": "blocked", "mode": "block", "resolver_class": "none", "firewall": "reject", "verification": "zero queries observed in the window" },
+    { "class": "default", "mode": "tunnel", "resolver_class": "remote", "firewall": "capture", "verification": "DNS-2 triple matches" }
+  ]
+}

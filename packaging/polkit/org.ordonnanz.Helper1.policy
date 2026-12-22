@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>ordonnanz</vendor>
+  <vendor_url>https://github.com/ordonnanzdev/ordonnanz</vendor_url>
+  <action id="org.ordonnanz.helper.manage">
+    <description>Manage the ordonnanz tunnel helper</description>
+    <message>Authentication is required to let the ordonnanz daemon configure TUN devices, routes, firewall rules and DNS capture</message>
+    <icon_name>network-vpn</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:ordonnanz-helper</annotate>
+  </action>
+</policyconfig>

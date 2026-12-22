@@ -1,0 +1,48 @@
+{
+  "description": "Log and error redaction fixture (O-04) with synthetic secrets only.",
+  "forbidden": [
+    "00112233-4455-6677-8899-aabbccddeeff",
+    "supersecrettokenvalue",
+    "hunter2-password",
+    "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    "session-cookie-value"
+  ],
+  "cases": [
+    {
+      "name": "uuid-redaction",
+      "input": "connecting profile 00112233-4455-6677-8899-aabbccddeeff",
+      "expected": "connecting profile <redacted-uuid>",
+      "finding": "uuid"
+    },
+    {
+      "name": "secret-field-redaction",
+      "input": "config loaded token=supersecrettokenvalue ok",
+      "expected": "config loaded token=<redacted> ok",
+      "finding": "credential_field"
+    },
+    {
+      "name": "password-field-redaction",
+      "input": "login password=hunter2-password user=alice",
+      "expected": "login password=<redacted> user=alice",
+      "finding": "credential_field"
+    },
+    {
+      "name": "authorization-header-redaction",
+      "input": "Authorization: Bearer supersecrettokenvalue",
+      "expected": "Authorization: <redacted>",
+      "finding": "credential_field"
+    },
+    {
+      "name": "cookie-header-redaction",
+      "input": "Cookie: ordonnanz_session=session-cookie-value; other=1",
+      "expected": "Cookie: <redacted>",
+      "finding": "credential_field"
+    },
+    {
+      "name": "long-token-redaction",
+      "input": "key material abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789 loaded",
+      "expected": "key material <redacted> loaded",
+      "finding": "token_material"
+    }
+  ]
+}

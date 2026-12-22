@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "platform": "windows",
+  "installer": "nsis",
+  "install_dir": "PROGRAMFILES64\\Ordonnanz",
+  "start_menu_folder": "Ordonnanz",
+  "start_menu_shortcut": "ordonnanz.lnk",
+  "deep_link_scheme": "ordonnanz",
+  "wintun_manifest": "wintun.json",
+  "path_script": "packaging/windows/configure-path.ps1",
+  "payload": [
+    {
+      "name": "ordonnanz-desktop.exe",
+      "source": "ordonnanz-desktop.exe",
+      "role": "desktop"
+    },
+    {
+      "name": "ordonnanz.exe",
+      "source": "ordonnanz.exe",
+      "role": "cli"
+    },
+    {
+      "name": "ordonnanzd.exe",
+      "source": "ordonnanzd.exe",
+      "role": "daemon"
+    },
+    {
+      "name": "ordonnanz-helper.exe",
+      "source": "ordonnanz-helper.exe",
+      "role": "helper"
+    },
+    {
+      "name": "ordonnanz-server.exe",
+      "source": "ordonnanz-server.exe",
+      "role": "server"
+    },
+    {
+      "name": "ordonnanz-mcp.exe",
+      "source": "ordonnanz-mcp.exe",
+      "role": "mcp"
+    },
+    {
+      "name": "wintun.dll",
+      "source": "wintun.dll",
+      "role": "signed-tun-driver"
+    },
+    {
+      "name": "configure-path.ps1",
+      "source": "configure-path.ps1",
+      "role": "path-integration"
+    }
+  ],
+  "license_files": [
+    {
+      "installed": "LICENSE.txt",
+      "source": "LICENSE"
+    },
+    {
+      "installed": "wintun-LICENSE.txt",
+      "source": "packaging/windows/wintun-LICENSE.txt"
+    }
+  ],
+  "signing": "operator-supplied; no certificate, key, publisher identity or local path is committed"
+}

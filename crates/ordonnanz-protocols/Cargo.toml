@@ -1,0 +1,30 @@
+[package]
+name = "ordonnanz-protocols"
+description = "Native protocol codecs: WireGuard, Shadowsocks 2022, Trojan, VLESS, VMess and the QUIC family."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aes.workspace = true
+blake2.workspace = true
+blake3.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+ordonnanz-core.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base64 = "0.22.1"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

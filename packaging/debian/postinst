@@ -1,0 +1,34 @@
+#!/bin/sh
+set -e
+if ! getent group ordonnanz-helper >/dev/null 2>&1; then
+    groupadd --system ordonnanz-helper >/dev/null
+fi
+if ! getent passwd ordonnanz-helper >/dev/null 2>&1; then
+    useradd --system --gid ordonnanz-helper --no-create-home --shell /usr/sbin/nologin ordonnanz-helper >/dev/null
+fi
+if ! getent group ordonnanz >/dev/null 2>&1; then
+    groupadd --system ordonnanz >/dev/null
+fi
+if ! getent passwd ordonnanz >/dev/null 2>&1; then
+    useradd --system --gid ordonnanz --no-create-home --shell /usr/sbin/nologin ordonnanz >/dev/null
+fi
+install -d -m 0755 -o root -g root /etc/ordonnanz
+install -d -m 0750 -o ordonnanz -g ordonnanz /etc/ordonnanz/profiles
+install -d -m 0700 -o ordonnanz -g ordonnanz /var/lib/ordonnanz
+install -d -m 0700 -o ordonnanz-helper -g ordonnanz-helper /var/lib/ordonnanz-helper
+# DEB passes configure [old-version]. RPM passes the installed instance count.
+if command -v systemctl >/dev/null 2>&1; then
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+    fi
+    if { [ "${1:-}" = configure ] && [ -z "${2:-}" ]; } || [ "${1:-}" = 1 ]; then
+        systemctl enable ordonnanz-helper.service
+        if [ -d /run/systemd/system ]; then
+            if [ "$1" = configure ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+                deb-systemd-invoke start ordonnanz-helper.service
+            else
+                systemctl start ordonnanz-helper.service
+            fi
+        fi
+    fi
+fi

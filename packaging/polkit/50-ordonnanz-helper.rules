@@ -1,0 +1,9 @@
+// Let the ordonnanz helper temporarily suspend NetworkManager's connectivity probe while
+// a Linux TUN session is active. The helper restores the previous setting on teardown and
+// remembers it across crashes in its own state directory. No other subject may change it.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.NetworkManager.enable-disable-connectivity-check" &&
+        subject.user == "ordonnanz-helper") {
+        return polkit.Result.YES;
+    }
+});

@@ -1,0 +1,19 @@
+{
+  "config_version": 1,
+  "outbounds": [
+    {
+      "type": "trojan",
+      "tag": "proxy",
+      "server": "edge.example.com",
+      "server_port": 443
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "outbound": "ghost"
+      }
+    ],
+    "final": "proxy"
+  }
+}

@@ -1,0 +1,109 @@
+{
+  "service_paths": [
+    {
+      "input": "hello",
+      "service": "hello",
+      "tun": "Tun",
+      "tun_multi": "TunMulti",
+      "tun_path": "/hello/Tun",
+      "tun_multi_path": "/hello/TunMulti"
+    },
+    {
+      "input": "hello/world!",
+      "service": "hello%2Fworld%21",
+      "tun": "Tun",
+      "tun_multi": "TunMulti",
+      "tun_path": "/hello%2Fworld%21/Tun",
+      "tun_multi_path": "/hello%2Fworld%21/TunMulti"
+    },
+    {
+      "input": "/my/sample/path/a|b",
+      "service": "my/sample/path",
+      "tun": "a",
+      "tun_multi": "b",
+      "tun_path": "/my/sample/path/a",
+      "tun_multi_path": "/my/sample/path/b"
+    },
+    {
+      "input": "/hello /world!/a|b",
+      "service": "hello%20/world%21",
+      "tun": "a",
+      "tun_multi": "b",
+      "tun_path": "/hello%20/world%21/a",
+      "tun_multi_path": "/hello%20/world%21/b"
+    },
+    {
+      "input": "/foo",
+      "service": "",
+      "tun": "foo",
+      "tun_multi": "foo",
+      "tun_path": "//foo",
+      "tun_multi_path": "//foo"
+    },
+    {
+      "input": "/my/sample/path/tun_service|multi_service",
+      "service": "my/sample/path",
+      "tun": "tun_service",
+      "tun_multi": "multi_service",
+      "tun_path": "/my/sample/path/tun_service",
+      "tun_multi_path": "/my/sample/path/multi_service"
+    },
+    {
+      "input": "/my/sample/path/tun_service",
+      "service": "my/sample/path",
+      "tun": "tun_service",
+      "tun_multi": "tun_service",
+      "tun_path": "/my/sample/path/tun_service",
+      "tun_multi_path": "/my/sample/path/tun_service"
+    },
+    {
+      "input": "/m y/sa !mple/pa\\th/tun\\_serv!ice",
+      "service": "m%20y/sa%20%21mple/pa%5Cth",
+      "tun": "tun%5C_serv%21ice",
+      "tun_multi": "tun%5C_serv%21ice",
+      "tun_path": "/m%20y/sa%20%21mple/pa%5Cth/tun%5C_serv%21ice",
+      "tun_multi_path": "/m%20y/sa%20%21mple/pa%5Cth/tun%5C_serv%21ice"
+    },
+    {
+      "input": "/m y/sa !mple/pa\\th/mu%lti\\_serv!ice",
+      "service": "m%20y/sa%20%21mple/pa%5Cth",
+      "tun": "mu%25lti%5C_serv%21ice",
+      "tun_multi": "mu%25lti%5C_serv%21ice",
+      "tun_path": "/m%20y/sa%20%21mple/pa%5Cth/mu%25lti%5C_serv%21ice",
+      "tun_multi_path": "/m%20y/sa%20%21mple/pa%5Cth/mu%25lti%5C_serv%21ice"
+    }
+  ],
+  "frames": {
+    "hunk_hello": {
+      "data_hex": "68656c6c6f",
+      "proto_hex": "0a0568656c6c6f",
+      "frame_hex": "00000000070a0568656c6c6f"
+    },
+    "hunk_empty": {
+      "data_hex": "",
+      "proto_hex": "",
+      "frame_hex": "0000000000"
+    },
+    "multi": {
+      "chunks_hex": [
+        "616263",
+        "6465"
+      ],
+      "proto_hex": "0a036162630a026465",
+      "frame_hex": "00000000090a036162630a026465"
+    },
+    "multi_with_empty": {
+      "chunks_hex": [
+        "",
+        "78"
+      ],
+      "proto_hex": "0a000a0178",
+      "frame_hex": "00000000050a000a0178"
+    }
+  },
+  "defaults": {
+    "content_type": "application/grpc",
+    "max_message_size": 4194304,
+    "max_buffer_bytes": 8388608
+  }
+}

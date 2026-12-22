@@ -1,0 +1,97 @@
+{
+  "description": "Per-flow tracing span fixture (O-02): two flows with rule, DNS, dial and close milestones.",
+  "steps": [
+    {
+      "op": "open",
+      "flow_id": 1,
+      "at_ms": 100,
+      "metadata": {
+        "inbound": "tun0",
+        "outbound": "proxy",
+        "user": "alice@example",
+        "resolved_target": "canary.example:443"
+      }
+    },
+    {
+      "op": "event",
+      "flow_id": 1,
+      "at_ms": 102,
+      "event": { "kind": "rule", "rule": null, "stage": "final", "outbound": "proxy" }
+    },
+    {
+      "op": "event",
+      "flow_id": 1,
+      "at_ms": 105,
+      "event": { "kind": "dns", "qname": "canary.example", "server": "remote-doh", "ms": 12 }
+    },
+    {
+      "op": "event",
+      "flow_id": 1,
+      "at_ms": 110,
+      "event": { "kind": "dial", "target": "canary.example:443" }
+    },
+    {
+      "op": "close",
+      "flow_id": 1,
+      "at_ms": 250,
+      "bytes_up": 1200,
+      "bytes_down": 4800,
+      "reason": "eof"
+    },
+    {
+      "op": "open",
+      "flow_id": 2,
+      "at_ms": 300,
+      "metadata": { "inbound": "tun0", "outbound": "direct", "resolved_target": "192.0.2.10:80" }
+    },
+    {
+      "op": "event",
+      "flow_id": 2,
+      "at_ms": 301,
+      "event": { "kind": "rule", "rule": 0, "stage": "domain", "outbound": "direct" }
+    },
+    {
+      "op": "close",
+      "flow_id": 2,
+      "at_ms": 305,
+      "bytes_up": 64,
+      "bytes_down": 128,
+      "reason": "reset"
+    }
+  ],
+  "expected_spans": [
+    {
+      "flow_id": 1,
+      "inbound": "tun0",
+      "outbound": "proxy",
+      "user": "alice@example",
+      "resolved_target": "canary.example:443",
+      "opened_at_ms": 100,
+      "closed_at_ms": 250,
+      "bytes_up": 1200,
+      "bytes_down": 4800,
+      "close_reason": "eof",
+      "events": [
+        { "at_ms": 102, "event": { "kind": "rule", "rule": null, "stage": "final", "outbound": "proxy" } },
+        { "at_ms": 105, "event": { "kind": "dns", "qname": "canary.example", "server": "remote-doh", "ms": 12 } },
+        { "at_ms": 110, "event": { "kind": "dial", "target": "canary.example:443" } },
+        { "at_ms": 250, "event": { "kind": "close", "reason": "eof" } }
+      ]
+    },
+    {
+      "flow_id": 2,
+      "inbound": "tun0",
+      "outbound": "direct",
+      "resolved_target": "192.0.2.10:80",
+      "opened_at_ms": 300,
+      "closed_at_ms": 305,
+      "bytes_up": 64,
+      "bytes_down": 128,
+      "close_reason": "reset",
+      "events": [
+        { "at_ms": 301, "event": { "kind": "rule", "rule": 0, "stage": "domain", "outbound": "direct" } },
+        { "at_ms": 305, "event": { "kind": "close", "reason": "reset" } }
+      ]
+    }
+  ]
+}

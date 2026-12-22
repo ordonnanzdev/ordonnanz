@@ -1,0 +1,27 @@
+{
+  "diagnostic_input": {
+    "game_id": "cs2",
+    "endpoint_addr": "203.0.113.10:27015",
+    "endpoint_class": "relay",
+    "endpoint_confidence": 0.8,
+    "start": "2026-12-14T19:02:00+03:30",
+    "duration_s": 600,
+    "samples": 612,
+    "hop1_ms": 3.0,
+    "idle_ms": 38.0,
+    "loaded_ms": 91.0,
+    "fibre_floor_ms": 9.0,
+    "server_tick_ms": null,
+    "verdict": "insufficient_data",
+    "control_drift_ms": null,
+    "control_ratio": null,
+    "evidence_bundle": null
+  },
+  "expected": {
+    "dominant": "loaded_delta",
+    "recommended_action": "apply_queue_discipline",
+    "unmeasurable": [
+      "server_tick"
+    ]
+  }
+}

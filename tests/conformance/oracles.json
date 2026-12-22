@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "description": "Pinned reference implementations that CI may run as byte-level oracles. No binary is committed or downloaded by production code.",
+  "release_markers": [
+    "sing-box",
+    "xray-core",
+    "wireguard-go",
+    "shadowsocks-rust",
+    "reality-server"
+  ],
+  "oracles": [
+    {
+      "name": "wireguard-go",
+      "binary": "wireguard-go",
+      "env_var": "CONFORMANCE_WIREGUARD_GO",
+      "repository": "https://git.zx2c4.com/wireguard-go",
+      "commit": "b3bc704",
+      "protocols": ["wireguard-handshake", "wireguard-transport"]
+    },
+    {
+      "name": "shadowsocks-rust",
+      "binary": "ssserver",
+      "env_var": "CONFORMANCE_SSSERVER",
+      "repository": "https://github.com/shadowsocks/shadowsocks-rust",
+      "commit": "e697eb2",
+      "protocols": ["ss2022-tcp", "ss2022-udp"]
+    },
+    {
+      "name": "sing-box",
+      "binary": "sing-box",
+      "env_var": "SINGBOX_BIN",
+      "repository": "https://github.com/SagerNet/sing-box",
+      "commit": "037d90a",
+      "protocols": ["config-check", "canonical-equivalence", "live-interop"]
+    },
+    {
+      "name": "Xray-core",
+      "binary": "xray",
+      "env_var": "XRAY_BIN",
+      "repository": "https://github.com/XTLS/Xray-core",
+      "commit": "919d0ae",
+      "protocols": ["vless", "reality-clienthello", "routing"]
+    }
+  ]
+}

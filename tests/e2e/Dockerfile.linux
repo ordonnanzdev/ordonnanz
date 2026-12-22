@@ -1,0 +1,11 @@
+# Linux verification image: the toolchain plus the networking tools the namespace tests need.
+FROM rust:1.98-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        iproute2 iputils-ping nftables ca-certificates \
+        gcc libc6-dev musl-tools musl-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV CARGO_TERM_COLOR=always
+WORKDIR /work

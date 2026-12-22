@@ -1,0 +1,22 @@
+[package]
+name = "ordonnanz-mcp"
+description = "The ordonnanz MCP server: stdio and streamable HTTP tools backed by the control API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ordonnanz-mcp"
+path = "src/main.rs"
+
+[dependencies]
+ordonnanz-agent.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ordonnanz-control.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,47 @@
+.connections-screen { display: flex; flex-direction: column; gap: var(--space-4); }
+.connections-screen p,
+.connections-screen dt,
+.connections-screen th,
+.connections-screen td,
+.connections-screen .ui-empty__title,
+.connections-screen .ui-empty__description,
+.connections-screen .ui-panel__title,
+.connections-screen .ui-panel__description { unicode-bidi: plaintext; }
+.connections-content { display: flex; flex-direction: column; gap: var(--space-4); }
+.connections-scope-note { margin: 0; padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); color: var(--text-muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.connections-scope-note strong { color: var(--text); }
+.connections-paused-note { margin: 0; padding: var(--space-2) var(--space-3); border-inline-start: 3px solid var(--warning, var(--primary)); border-radius: var(--radius-sm); background: var(--surface-raised); color: var(--text); }
+.connections-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: var(--space-3); align-items: start; }
+.connections-outcomes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: var(--space-3); }
+.connection-outcome { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3); border: 1px solid var(--border); border-inline-start: 3px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface); min-inline-size: 0; }
+.connection-outcome--direct { border-inline-start-color: var(--success, var(--primary)); }
+.connection-outcome--proxy { border-inline-start-color: var(--info, var(--primary)); }
+.connection-outcome--blocked { border-inline-start-color: var(--danger); }
+.connection-outcome--pending { border-inline-start-color: var(--warning, var(--primary)); }
+.connection-outcome__header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.connection-outcome__stats { display: flex; flex-direction: column; gap: var(--space-1); margin: 0; min-inline-size: 0; }
+.connection-outcome__stats > div { display: flex; flex-direction: column; gap: 1px; min-inline-size: 0; }
+.connection-outcome__stats dt { font-size: 11px; color: var(--text-muted); }
+.connection-outcome__stats dd { margin: 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.connection-outcome .ui-field__hint { margin: 0; }
+.connection-metrics__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: var(--space-3); margin: 0; }
+.conn-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--space-3); align-items: end; }
+.connections-filter-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); font-size: 13px; overflow-wrap: anywhere; }
+.connections-match-count { margin: 0 0 var(--space-2); font-size: 12px; color: var(--text-muted); }
+.connections-screen .log-table { min-inline-size: 640px; }
+.connections-table--apps { min-inline-size: 760px; }
+.connections-table--flows { min-inline-size: 1040px; }
+.connections-table th, .connections-table td { vertical-align: top; }
+.connection-flow-app { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
+.connection-flow-app strong { font-weight: 600; overflow-wrap: anywhere; }
+.connection-flow-meta { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; line-height: 1.35; }
+.connection-flow-destination, .connection-flow-decision { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
+.connection-flow-bytes { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.connections-table td[dir="ltr"] { font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) {
+  .conn-filters { grid-template-columns: minmax(0, 1fr); }
+  .connections-outcomes { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .connection-outcome { transition: none; }
+}

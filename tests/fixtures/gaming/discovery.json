@@ -1,0 +1,116 @@
+{
+  "now": 5000,
+  "default_ttl_s": 3600,
+  "observations": [
+    {
+      "addr": "203.0.113.10:27015",
+      "source": "client_observed",
+      "confidence": 0.95,
+      "observed_at": 1200
+    },
+    {
+      "addr": "198.51.100.20:443",
+      "source": "dns",
+      "class": "match_host_observed",
+      "confidence": 0.99,
+      "observed_at": 2000
+    },
+    {
+      "addr": "203.0.113.30:27015",
+      "source": "publisher_list",
+      "class": "relay",
+      "confidence": 0.8,
+      "observed_at": 1200
+    },
+    {
+      "addr": "203.0.113.40:27015",
+      "source": "publisher_list",
+      "class": "publisher_city",
+      "confidence": 0.7,
+      "observed_at": 1200
+    },
+    {
+      "addr": "203.0.113.30:27015",
+      "source": "client_observed",
+      "confidence": 0.98,
+      "observed_at": 1300
+    },
+    {
+      "addr": "192.0.2.1:443",
+      "source": "asn_prefixes",
+      "class": "shared_cdn",
+      "confidence": 0.9,
+      "observed_at": 1200
+    },
+    {
+      "addr": "192.0.2.2:443",
+      "source": "asn_prefixes",
+      "class": "publisher_asn",
+      "confidence": 0.85,
+      "observed_at": 1200
+    },
+    {
+      "addr": "203.0.113.99:27015",
+      "source": "client_observed",
+      "confidence": 0.9,
+      "observed_at": 100,
+      "expires_at": 4000
+    },
+    {
+      "addr": "203.0.113.98:27015",
+      "source": "unknown",
+      "confidence": 0.9,
+      "observed_at": 1200
+    }
+  ],
+  "expected": [
+    {
+      "addr": "192.0.2.1:443",
+      "class": "shared_cdn",
+      "source": "asn_prefixes",
+      "confidence": 0.9,
+      "expires_at": 606000
+    },
+    {
+      "addr": "192.0.2.2:443",
+      "class": "publisher_asn",
+      "source": "asn_prefixes",
+      "confidence": 0.85,
+      "expires_at": 606000
+    },
+    {
+      "addr": "198.51.100.20:443",
+      "class": "dns_front",
+      "source": "dns",
+      "confidence": 0.3,
+      "expires_at": 5600
+    },
+    {
+      "addr": "203.0.113.10:27015",
+      "class": "match_host_observed",
+      "source": "client_observed",
+      "confidence": 0.95,
+      "expires_at": 606000
+    },
+    {
+      "addr": "203.0.113.30:27015",
+      "class": "match_host_observed",
+      "source": "client_observed",
+      "confidence": 0.98,
+      "expires_at": 606100
+    },
+    {
+      "addr": "203.0.113.40:27015",
+      "class": "publisher_city",
+      "source": "publisher_list",
+      "confidence": 0.7,
+      "expires_at": 87600
+    }
+  ],
+  "expected_route_eligible": [
+    "192.0.2.2:443",
+    "203.0.113.10:27015",
+    "203.0.113.30:27015",
+    "203.0.113.40:27015"
+  ]
+}

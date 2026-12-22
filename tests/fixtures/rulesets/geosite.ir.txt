@@ -1,0 +1,4 @@
+# Iranian destinations, in domain-list format.
+domain:example.ir
+full:only.example.ir
+keyword:iran

@@ -1,0 +1,122 @@
+{
+  "weights": {
+    "median": 0.45,
+    "p95": 0.3,
+    "loss": 0.15,
+    "jitter": 0.1
+  },
+  "disqualify": {
+    "loss_pct": 2.0,
+    "mtu_blackhole": true,
+    "nat_type_regression": true
+  },
+  "hop_penalty_ms": 2.0,
+  "candidates": [
+    {
+      "name": "direct",
+      "stats": {
+        "median_ms": 38.0,
+        "p95_ms": 52.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 4.0,
+        "n": 300
+      },
+      "hops": 0
+    },
+    {
+      "name": "exit:auto",
+      "stats": {
+        "median_ms": 33.0,
+        "p95_ms": 48.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 5.0,
+        "n": 300
+      },
+      "hops": 2
+    },
+    {
+      "name": "relay:auto",
+      "stats": {
+        "median_ms": 32.0,
+        "p95_ms": 45.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 3.0,
+        "n": 300
+      },
+      "hops": 1
+    },
+    {
+      "name": "lossy",
+      "stats": {
+        "median_ms": 20.0,
+        "p95_ms": 30.0,
+        "loss_pct": 2.5,
+        "jitter_ms": 1.0,
+        "n": 300
+      },
+      "hops": 0
+    },
+    {
+      "name": "few",
+      "stats": {
+        "median_ms": 20.0,
+        "p95_ms": 30.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 1.0,
+        "n": 100
+      },
+      "hops": 0
+    },
+    {
+      "name": "blackhole",
+      "stats": {
+        "median_ms": 20.0,
+        "p95_ms": 30.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 1.0,
+        "n": 300
+      },
+      "hops": 1,
+      "mtu_blackhole": true
+    },
+    {
+      "name": "nat-regressed",
+      "stats": {
+        "median_ms": 20.0,
+        "p95_ms": 30.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 1.0,
+        "n": 300
+      },
+      "hops": 1,
+      "nat_regression": true
+    }
+  ],
+  "expected_ranking": [
+    {
+      "name": "relay:auto",
+      "score": 0.1775
+    },
+    {
+      "name": "direct",
+      "score": 0.1864
+    },
+    {
+      "name": "exit:auto",
+      "score": 0.20910000000000004
+    }
+  ],
+  "expected_ineligible": [
+    "lossy",
+    "few",
+    "blackhole",
+    "nat-regressed"
+  ],
+  "expected_hysteresis": {
+    "min_gain_ms": 6.0,
+    "min_gain_pct": 8.0,
+    "windows": 3,
+    "cooldown_min": 30,
+    "max_switches_per_hour": 2
+  }
+}

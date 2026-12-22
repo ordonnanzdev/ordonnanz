@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RouteTrace",
+  "description": "One flow's evaluation record.",
+  "type": "object",
+  "properties": {
+    "counters": {
+      "description": "Evaluation counters.",
+      "$ref": "#/$defs/TraceCounters"
+    },
+    "decision": {
+      "description": "The final decision.",
+      "$ref": "#/$defs/TraceDecision"
+    },
+    "flow": {
+      "description": "The flow that was evaluated.",
+      "$ref": "#/$defs/TraceFlow"
+    },
+    "generation": {
+      "description": "Router generation the decision came from.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "matches": {
+      "description": "Every rule the engine tested, in evaluation order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TraceMatch"
+      }
+    },
+    "version": {
+      "description": "Schema version.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "version",
+    "generation",
+    "flow",
+    "matches",
+    "decision",
+    "counters"
+  ],
+  "$defs": {
+    "TraceCounters": {
+      "description": "Evaluation counters.",
+      "type": "object",
+      "properties": {
+        "candidates": {
+          "description": "Rules the indexes or scan offered for evaluation.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "rules_checked": {
+          "description": "Rules actually compared against the flow, not counting skipped gates.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "candidates",
+        "rules_checked"
+      ]
+    },
+    "TraceDecision": {
+      "description": "What the engine decided.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "description": "Action name; currently always `route`.",
+          "type": "string"
+        },
+        "final": {
+          "description": "Whether the final outbound answered instead of a rule.",
+          "type": "boolean"
+        },
+        "outbound": {
+          "description": "Outbound the rule or the final action selected.",
+          "type": "string"
+        },
+        "rule": {
+          "description": "Matched rule index, when a rule answered.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "stage": {
+          "description": "Stage that answered.",
+          "$ref": "#/$defs/TraceStage"
+        }
+      },
+      "required": [
+        "action",
+        "outbound",
+        "stage",
+        "final"
+      ]
+    },
+    "TraceFlow": {
+      "description": "The evaluated flow.",
+      "type": "object",
+      "properties": {
+        "domain": {
+          "description": "Hostname, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ip": {
+          "description": "Destination address, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "network": {
+          "description": "`tcp` or `udp`.",
+          "type": "string"
+        },
+        "port": {
+          "description": "Destination port.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "process": {
+          "description": "Process name, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocol": {
+          "description": "Sniffed protocol, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "port",
+        "network"
+      ]
+    },
+    "TraceMatch": {
+      "description": "One rule's check, or its exclusion by gates.",
+      "type": "object",
+      "properties": {
+        "outbound": {
+          "description": "Outbound the rule would select.",
+          "type": "string"
+        },
+        "result": {
+          "description": "Hit, miss or skipped.",
+          "$ref": "#/$defs/TraceResult"
+        },
+        "rule": {
+          "description": "Zero-based rule index, the same index `explain` reports.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "stage": {
+          "description": "Stage that tested the rule.",
+          "$ref": "#/$defs/TraceStage"
+        }
+      },
+      "required": [
+        "rule",
+        "outbound",
+        "stage",
+        "result"
+      ]
+    },
+    "TraceResult": {
+      "description": "What testing a rule produced.",
+      "oneOf": [
+        {
+          "description": "The rule matched.",
+          "type": "string",
+          "const": "hit"
+        },
+        {
+          "description": "The rule was tested and did not match.",
+          "type": "string",
+          "const": "miss"
+        },
+        {
+          "description": "The rule's gates (network, process, protocol) excluded it.",
+          "type": "string",
+          "const": "skipped"
+        }
+      ]
+    },
+    "TraceStage": {
+      "description": "The stage that tested a rule.",
+      "oneOf": [
+        {
+          "description": "Domain matching.",
+          "type": "string",
+          "const": "domain"
+        },
+        {
+          "description": "Address or catch-all matching.",
+          "type": "string",
+          "const": "ip"
+        },
+        {
+          "description": "No rule matched.",
+          "type": "string",
+          "const": "final"
+        }
+      ]
+    }
+  }
+}

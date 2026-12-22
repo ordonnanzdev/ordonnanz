@@ -1,0 +1,388 @@
+{
+  "improved": {
+    "schema": "ordennanz.gaming.evidence/1",
+    "game_id": "cs2",
+    "endpoint": "203.0.113.30:27015",
+    "baseline": {
+      "label": "baseline",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-baseline",
+      "stats": {
+        "median_ms": 45.0,
+        "p95_ms": 70.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "intervention": {
+      "label": "intervention",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-intervention",
+      "stats": {
+        "median_ms": 38.0,
+        "p95_ms": 58.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "control": {
+      "window": {
+        "label": "control",
+        "start": "2026-12-14T19:00:00+03:30",
+        "duration_s": 600,
+        "samples_hash": "sha256:synthetic-control",
+        "stats": {
+          "median_ms": 40.0,
+          "p95_ms": 60.0,
+          "loss_pct": 0.0,
+          "jitter_ms": 2.0,
+          "n": 612
+        }
+      },
+      "drift_ms": 1.0,
+      "drift_ratio": 0.05
+    },
+    "routing_snapshot_id": "snap-1",
+    "config_diff": "qos.queue: none -> fq_codel",
+    "restore_token": {
+      "schema": 1,
+      "platform": "linux",
+      "created_at": 0,
+      "expires_at": 7200,
+      "targets": [
+        "os_update"
+      ],
+      "snapshot": {
+        "linux.apt_timers": "active\nactive",
+        "linux.auto_upgrades": "APT::Periodic::Update-Package-Lists \"1\";\n"
+      },
+      "restored": false
+    },
+    "min_samples": 300,
+    "require_control_window": true,
+    "control_drift_ratio": 0.33
+  },
+  "control_drift": {
+    "schema": "ordennanz.gaming.evidence/1",
+    "game_id": "cs2",
+    "endpoint": "203.0.113.30:27015",
+    "baseline": {
+      "label": "baseline",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-baseline",
+      "stats": {
+        "median_ms": 40.0,
+        "p95_ms": 60.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "intervention": {
+      "label": "intervention",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-intervention",
+      "stats": {
+        "median_ms": 38.0,
+        "p95_ms": 58.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "control": {
+      "window": {
+        "label": "control",
+        "start": "2026-12-14T19:00:00+03:30",
+        "duration_s": 600,
+        "samples_hash": "sha256:synthetic-control",
+        "stats": {
+          "median_ms": 40.0,
+          "p95_ms": 60.0,
+          "loss_pct": 0.0,
+          "jitter_ms": 2.0,
+          "n": 612
+        }
+      },
+      "drift_ms": 2.0,
+      "drift_ratio": 0.1
+    },
+    "routing_snapshot_id": "snap-1",
+    "config_diff": "qos.queue: none -> fq_codel",
+    "restore_token": {
+      "schema": 1,
+      "platform": "linux",
+      "created_at": 0,
+      "expires_at": 7200,
+      "targets": [
+        "os_update"
+      ],
+      "snapshot": {
+        "linux.apt_timers": "active\nactive",
+        "linux.auto_upgrades": "APT::Periodic::Update-Package-Lists \"1\";\n"
+      },
+      "restored": false
+    },
+    "min_samples": 300,
+    "require_control_window": true,
+    "control_drift_ratio": 0.33
+  },
+  "worse": {
+    "schema": "ordennanz.gaming.evidence/1",
+    "game_id": "cs2",
+    "endpoint": "203.0.113.30:27015",
+    "baseline": {
+      "label": "baseline",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-baseline",
+      "stats": {
+        "median_ms": 45.0,
+        "p95_ms": 70.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "intervention": {
+      "label": "intervention",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-intervention",
+      "stats": {
+        "median_ms": 50.0,
+        "p95_ms": 80.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "control": {
+      "window": {
+        "label": "control",
+        "start": "2026-12-14T19:00:00+03:30",
+        "duration_s": 600,
+        "samples_hash": "sha256:synthetic-control",
+        "stats": {
+          "median_ms": 40.0,
+          "p95_ms": 60.0,
+          "loss_pct": 0.0,
+          "jitter_ms": 2.0,
+          "n": 612
+        }
+      },
+      "drift_ms": 1.0,
+      "drift_ratio": 0.05
+    },
+    "routing_snapshot_id": "snap-1",
+    "config_diff": "qos.queue: none -> fq_codel",
+    "restore_token": {
+      "schema": 1,
+      "platform": "linux",
+      "created_at": 0,
+      "expires_at": 7200,
+      "targets": [
+        "os_update"
+      ],
+      "snapshot": {
+        "linux.apt_timers": "active\nactive",
+        "linux.auto_upgrades": "APT::Periodic::Update-Package-Lists \"1\";\n"
+      },
+      "restored": false
+    },
+    "min_samples": 300,
+    "require_control_window": true,
+    "control_drift_ratio": 0.33
+  },
+  "mixed": {
+    "schema": "ordennanz.gaming.evidence/1",
+    "game_id": "cs2",
+    "endpoint": "203.0.113.30:27015",
+    "baseline": {
+      "label": "baseline",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-baseline",
+      "stats": {
+        "median_ms": 45.0,
+        "p95_ms": 70.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "intervention": {
+      "label": "intervention",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-intervention",
+      "stats": {
+        "median_ms": 42.0,
+        "p95_ms": 72.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "control": {
+      "window": {
+        "label": "control",
+        "start": "2026-12-14T19:00:00+03:30",
+        "duration_s": 600,
+        "samples_hash": "sha256:synthetic-control",
+        "stats": {
+          "median_ms": 40.0,
+          "p95_ms": 60.0,
+          "loss_pct": 0.0,
+          "jitter_ms": 2.0,
+          "n": 612
+        }
+      },
+      "drift_ms": 1.0,
+      "drift_ratio": 0.05
+    },
+    "routing_snapshot_id": "snap-1",
+    "config_diff": "qos.queue: none -> fq_codel",
+    "restore_token": {
+      "schema": 1,
+      "platform": "linux",
+      "created_at": 0,
+      "expires_at": 7200,
+      "targets": [
+        "os_update"
+      ],
+      "snapshot": {
+        "linux.apt_timers": "active\nactive",
+        "linux.auto_upgrades": "APT::Periodic::Update-Package-Lists \"1\";\n"
+      },
+      "restored": false
+    },
+    "min_samples": 300,
+    "require_control_window": true,
+    "control_drift_ratio": 0.33
+  },
+  "insufficient": {
+    "schema": "ordennanz.gaming.evidence/1",
+    "game_id": "cs2",
+    "endpoint": "203.0.113.30:27015",
+    "baseline": {
+      "label": "baseline",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-baseline",
+      "stats": {
+        "median_ms": 45.0,
+        "p95_ms": 70.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 100
+      }
+    },
+    "intervention": {
+      "label": "intervention",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-intervention",
+      "stats": {
+        "median_ms": 38.0,
+        "p95_ms": 58.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "control": {
+      "window": {
+        "label": "control",
+        "start": "2026-12-14T19:00:00+03:30",
+        "duration_s": 600,
+        "samples_hash": "sha256:synthetic-control",
+        "stats": {
+          "median_ms": 40.0,
+          "p95_ms": 60.0,
+          "loss_pct": 0.0,
+          "jitter_ms": 2.0,
+          "n": 612
+        }
+      },
+      "drift_ms": 1.0,
+      "drift_ratio": 0.05
+    },
+    "routing_snapshot_id": "snap-1",
+    "config_diff": "qos.queue: none -> fq_codel",
+    "restore_token": {
+      "schema": 1,
+      "platform": "linux",
+      "created_at": 0,
+      "expires_at": 7200,
+      "targets": [
+        "os_update"
+      ],
+      "snapshot": {
+        "linux.apt_timers": "active\nactive",
+        "linux.auto_upgrades": "APT::Periodic::Update-Package-Lists \"1\";\n"
+      },
+      "restored": false
+    },
+    "min_samples": 300,
+    "require_control_window": true,
+    "control_drift_ratio": 0.33
+  },
+  "missing_control": {
+    "schema": "ordennanz.gaming.evidence/1",
+    "game_id": "cs2",
+    "endpoint": "203.0.113.30:27015",
+    "baseline": {
+      "label": "baseline",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-baseline",
+      "stats": {
+        "median_ms": 45.0,
+        "p95_ms": 70.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "intervention": {
+      "label": "intervention",
+      "start": "2026-12-14T19:00:00+03:30",
+      "duration_s": 600,
+      "samples_hash": "sha256:synthetic-intervention",
+      "stats": {
+        "median_ms": 38.0,
+        "p95_ms": 58.0,
+        "loss_pct": 0.0,
+        "jitter_ms": 2.0,
+        "n": 612
+      }
+    },
+    "control": null,
+    "routing_snapshot_id": "snap-1",
+    "config_diff": "qos.queue: none -> fq_codel",
+    "restore_token": {
+      "schema": 1,
+      "platform": "linux",
+      "created_at": 0,
+      "expires_at": 7200,
+      "targets": [
+        "os_update"
+      ],
+      "snapshot": {
+        "linux.apt_timers": "active\nactive",
+        "linux.auto_upgrades": "APT::Periodic::Update-Package-Lists \"1\";\n"
+      },
+      "restored": false
+    },
+    "min_samples": 300,
+    "require_control_window": true,
+    "control_drift_ratio": 0.33
+  }
+}

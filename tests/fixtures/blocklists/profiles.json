@@ -1,0 +1,24 @@
+{
+  "description": "Synthetic acceptance cases for the built-in blocklist category profiles. Categories block on label boundaries and default policies exclude the opt-in adult profile.",
+  "default_profiles": ["ads-trackers", "telemetry"],
+  "profiles": {
+    "ads-trackers": {
+      "opt_in": false,
+      "block": ["ad.doubleclick.net", "sub.googlesyndication.com", "www.google-analytics.com", "connect.facebook.net"],
+      "allow": ["example.com", "doubleclick.net.example", "notdoubleclick.net", "facebook.com"]
+    },
+    "telemetry": {
+      "opt_in": false,
+      "block": ["vortex.data.microsoft.com", "telemetry.apple.com", "api.segment.io", "bam.nr-data.net"],
+      "allow": ["example.com", "microsoft.com", "notmixpanel.com", "segment.io.example"]
+    },
+    "adult": {
+      "opt_in": true,
+      "block": ["pornhub.com", "www.xvideos.com", "livejasmin.com", "naughtyamerica.com"],
+      "allow": ["example.com", "notpornhub.com", "pornhub.com.example", "onlyfriends.example"]
+    }
+  },
+  "override_cases": [
+    { "profile": "ads-trackers", "allow_exact": "ad.doubleclick.net", "name": "ad.doubleclick.net", "decision": "allow" }
+  ]
+}

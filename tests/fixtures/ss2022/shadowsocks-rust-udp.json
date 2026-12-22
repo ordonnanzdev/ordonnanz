@@ -1,0 +1,22 @@
+{
+  "description": "Known-answer SS2022 UDP client-to-server and server-to-client packets produced by the pinned shadowsocks-rust e697eb2 shadowsocks crate with deterministic timestamp and fixed inputs.",
+  "oracle": {
+    "name": "shadowsocks-rust",
+    "commit": "e697eb2",
+    "crate": "shadowsocks-crypto 0.8.0",
+    "feature": "aead-cipher-2022",
+    "deterministic_inputs": "timestamp=1700000000, padding=0 (non-empty payload)"
+  },
+  "method": "2022-blake3-aes-128-gcm",
+  "key": "11111111111111111111111111111111",
+  "client_session_id": "9999999999999999",
+  "server_session_id": "8888888888888888",
+  "client_packet_id": 42,
+  "server_packet_id": 7,
+  "timestamp": 1700000000,
+  "target": "198.51.100.7:53",
+  "client_payload": "question",
+  "server_payload": "answer",
+  "client_packet": "092ead83dcad0269ab1af304b7911f73013e3eb39db754e2197ed5fdd679ed7134dd5077747a9abb8b1f36872350799d8cae7fa3a1ff2484a2e1",
+  "server_packet": "e5b5f4b103ca2f4122a44216e33e48fce92e72ecd971d7654ca4f33f494cbffe59c3ea0c3e1513c8f402c7509e4936292adaa6830047d80392111b10bd026e50"
+}

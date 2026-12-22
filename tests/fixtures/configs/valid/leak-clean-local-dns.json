@@ -1,0 +1,16 @@
+{
+  "config_version": 1,
+  "dns": {
+    "servers": [
+      { "tag": "remote", "address": "https://1.1.1.1/dns-query", "detour": "proxy" },
+      { "tag": "system", "address": "local" }
+    ],
+    "rules": [{ "server": "system", "domain_suffix": [".ir"] }],
+    "final": "remote"
+  },
+  "outbounds": [{ "type": "vless", "tag": "proxy", "server": "edge.example.com", "server_port": 443 }],
+  "route": {
+    "rules": [{ "outbound": "direct", "domain_suffix": [".ir"] }],
+    "final": "proxy"
+  }
+}

@@ -1,0 +1,36 @@
+# Maintainer: The ordonnanz authors <maintainers@ordonnanz.invalid>
+pkgname=ordonnanz
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Native Rust VPN client and server core"
+arch=('x86_64' 'aarch64')
+url="https://github.com/ordonnanzdev/ordonnanz"
+license=('AGPL-3.0-or-later')
+depends=('glibc' 'iproute2' 'nftables')
+optdepends=('polkit: helper authorization prompt'
+            'openresolv: system resolver integration'
+            'libwebkit2gtk-4.1: desktop GUI'
+            'libgtk-3: desktop GUI')
+makedepends=('cargo' 'gcc')
+install=('ordonnanz.install')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('@SHA256SUMS@')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo build --release --locked -p ordonnanz-cli -p ordonnanz-daemon -p ordonnanz-helper -p ordonnanz-server -p ordonnanz-mcp
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm755 target/release/ordonnanz "$pkgdir/usr/bin/ordonnanz"
+  install -Dm755 target/release/ordonnanzd "$pkgdir/usr/bin/ordonnanzd"
+  install -Dm755 target/release/ordonnanz-server "$pkgdir/usr/bin/ordonnanz-server"
+  install -Dm755 target/release/ordonnanz-mcp "$pkgdir/usr/bin/ordonnanz-mcp"
+  install -Dm755 target/release/ordonnanz-helper "$pkgdir/usr/libexec/ordonnanz-helper"
+  install -Dm644 packaging/systemd/user/ordonnanzd.service "$pkgdir/usr/lib/systemd/user/ordonnanzd.service"
+  install -Dm644 packaging/systemd/system/ordonnanz-helper.service "$pkgdir/usr/lib/systemd/system/ordonnanz-helper.service"
+  install -Dm644 packaging/polkit/org.ordonnanz.Helper1.policy "$pkgdir/usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy"
+  install -Dm644 packaging/polkit/50-ordonnanz-helper.rules "$pkgdir/usr/share/polkit-1/rules.d/50-ordonnanz-helper.rules"
+  install -Dm644 packaging/artifacts.json "$pkgdir/usr/share/doc/ordonnanz/artifacts.json"
+}

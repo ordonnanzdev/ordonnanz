@@ -1,0 +1,7 @@
+module ordonnanz_mobileFFI {
+    header "ordonnanz_mobileFFI.h"
+    export *
+    use "Darwin"
+    use "_Builtin_stdbool"
+    use "_Builtin_stdint"
+}

@@ -1,0 +1,21 @@
+{
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "edge.example.com",
+      "server_port": 443,
+      "uuid": "11111111-1111-1111-1111-111111111111",
+      "tls": {
+        "enabled": true,
+        "server_name": "dl.google.com",
+        "insecure": true,
+        "reality": { "enabled": true, "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "short_id": "abcd" }
+      },
+      "transport": { "type": "xhttp", "path": "/", "host": "cdn.example.com" }
+    },
+    { "type": "hysteria2", "tag": "hy2", "server": "hy.example.com", "server_port": 8443 }
+  ],
+  "route": { "final": "proxy" },
+  "dns": { "servers": [{ "tag": "remote", "address": "https://1.1.1.1/dns-query", "detour": "proxy" }] }
+}

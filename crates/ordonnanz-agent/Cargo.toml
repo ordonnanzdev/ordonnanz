@@ -1,0 +1,24 @@
+[package]
+name = "ordonnanz-agent"
+description = "The MCP server and knowledge-base client used by agentic configuration."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+ordonnanz-config.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ordonnanz-control.workspace = true
+
+[lints]
+workspace = true

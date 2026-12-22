@@ -1,0 +1,32 @@
+// A hand-written profile, kept in the format the documentation recommends.
+{
+  "config_version": 1,
+
+  /* Split DNS: .ir names resolve through the system resolver. */
+  "dns": {
+    "servers": [
+      { "tag": "remote-doh", "address": "https://1.1.1.1/dns-query", "detour": "proxy" },
+      { "tag": "system", "address": "local" },
+    ],
+    "rules": [
+      { "server": "system", "domain_suffix": [".ir"] },
+    ],
+    "final": "remote-doh",
+  },
+
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "edge.example.com",
+      "server_port": 443,
+    },
+  ],
+
+  "route": {
+    "rules": [
+      { "outbound": "direct", "geosite": ["ir"], "geoip": ["ir"] },
+    ],
+    "final": "proxy",
+  },
+}

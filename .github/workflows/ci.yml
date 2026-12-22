@@ -1,0 +1,190 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep generated contracts byte-identical across recursive Windows checkouts.
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  NEXTEST_TEST_THREADS: '3'
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUSTFLAGS: -D warnings
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install pinned toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.0"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm --prefix ui/desktop ci
+      - run: npm --prefix ui/desktop run build
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf nftables iproute2
+
+      - name: Prepare Windows tunnel runtime
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/wintun
+
+      - name: Build Windows integration test helper
+        if: runner.os == 'Windows'
+        run: cargo build --locked -p ordonnanz-helper
+
+      - name: Build Windows resources before the desktop build script
+        if: runner.os == 'Windows'
+        run: cargo xtask build --locked --release -p ordonnanz-cli -p ordonnanz-daemon -p ordonnanz-helper -p ordonnanz-mcp -p ordonnanz-server
+
+      - name: Install repository tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-deny
+
+      - name: Verify the lock file
+        run: cargo fetch --locked
+
+      - name: Check desktop release automation
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s .github/scripts
+
+      - name: Prepare isolated Linux integration tests
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p ordonnanz-helper
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=python3 $GITHUB_WORKSPACE/.github/scripts/linux_test_runner.py" >> "$GITHUB_ENV"
+
+      - name: Check
+        # The Windows tunnel tests change host routes and firewall rules.
+        env:
+          NEXTEST_TEST_THREADS: ${{ runner.os == 'Windows' && '1' || '3' }}
+        run: cargo xtask check --strict
+
+  cross:
+    name: cross-compile (musl, android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install the C toolchain SQLite needs
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools gcc libc6-dev pkg-config
+
+      - name: Install pinned toolchain with targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.0"
+          targets: x86_64-unknown-linux-musl,aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      # GTK and WebKit belong to the desktop jobs on native hosts.
+      - name: Static Linux server build compiles
+        run: cargo check --locked --workspace --exclude ordonnanz-desktop --target x86_64-unknown-linux-musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+
+      - name: Android build compiles
+        run: |
+          tools="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$tools/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$tools/llvm-ar"
+          cargo check --locked --workspace --exclude ordonnanz-desktop --target aarch64-linux-android
+
+      # The ARM64 musl build links bundled SQLite, so it needs a cross C toolchain. `cross`
+      # supplies one in a container instead of asking every contributor to install gcc.
+      - name: Install cross
+        run: cargo install cross --locked
+
+      - name: ARM64 Linux build compiles
+        run: cross check --locked --workspace --exclude ordonnanz-desktop --target aarch64-unknown-linux-musl
+
+  netns:
+    name: network namespace smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install pinned toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the checker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nftables iproute2 iputils-ping
+          cargo build --locked -p ordonnanz-cli
+
+      - name: Run one namespace assertion
+        run: sudo --preserve-env=PATH tests/e2e/netns-smoke.sh
+
+      - name: Run the privileged TUN, route and firewall tests
+        # Keep Cargo and rustup under the runner account. Only elevate test binaries.
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: python3 ${{ github.workspace }}/.github/scripts/linux_test_runner.py
+        run: cargo test -p ordonnanz-platform --locked -- --include-ignored
+  fuzz:
+    name: parser fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Fuzz JSONC parser and protocol decoders (20k runs each)
+        run: |
+          cargo +nightly fuzz run jsonc --target x86_64-unknown-linux-gnu -- -runs=20000
+          cargo +nightly fuzz run protocol_frames --target x86_64-unknown-linux-gnu -- -runs=20000

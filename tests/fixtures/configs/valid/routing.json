@@ -1,0 +1,28 @@
+{
+  "config_version": 1,
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "edge.example.com",
+      "server_port": 443
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "outbound": "direct",
+        "domain_suffix": [".ir"]
+      },
+      {
+        "outbound": "proxy",
+        "domain": ["api.example.com"]
+      },
+      {
+        "outbound": "direct",
+        "ip_cidr": ["203.0.113.0/24"]
+      }
+    ],
+    "final": "proxy"
+  }
+}

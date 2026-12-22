@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "scenarios": [
+    {
+      "kind": "selector",
+      "id": "sni-and-active-probing-choose-reality",
+      "input": {
+        "conditions": ["condition.sni-filtering", "condition.active-probing"],
+        "threat_model": "ip-leak-sensitive",
+        "device": "laptop",
+        "path": { "udp_permitted": false, "rtt_ms": 35, "loss_percent": 0, "port_443_only": true },
+        "requirements": { "throughput_mbps": 50, "server_supports": ["proto.vless.reality", "proto.vless.xhttp", "proto.shadowsocks-2022", "proto.wireguard"] },
+        "weights": { "reach": 3, "leak": 2, "perf": 2, "cost": 1 }
+      },
+      "expected_top": "proto.vless.reality",
+      "expected_filtered": "proto.wireguard"
+    },
+    {
+      "kind": "selector",
+      "id": "udp-blocked-filters-wireguard",
+      "input": {
+        "conditions": ["condition.sni-filtering"],
+        "threat_model": "balanced",
+        "device": "mobile",
+        "path": { "udp_permitted": false, "rtt_ms": 120, "loss_percent": 2, "port_443_only": true },
+        "requirements": { "throughput_mbps": 20, "server_supports": ["proto.vless.reality", "proto.wireguard"] },
+        "weights": { "reach": 3, "leak": 2, "perf": 2, "cost": 1 }
+      },
+      "expected_top": "proto.vless.reality",
+      "expected_filtered": "proto.wireguard"
+    },
+    {
+      "kind": "selector",
+      "id": "server-capability-filters-unsupported",
+      "input": {
+        "conditions": ["condition.http-egress-only"],
+        "threat_model": "ip-leak-sensitive",
+        "device": "laptop",
+        "path": { "udp_permitted": false, "rtt_ms": 80, "loss_percent": 1, "port_443_only": true },
+        "requirements": { "throughput_mbps": 100, "server_supports": ["proto.vless.xhttp", "proto.vless.reality"] },
+        "weights": { "reach": 3, "leak": 2, "perf": 2, "cost": 1 }
+      },
+      "expected_top": "proto.vless.xhttp",
+      "expected_filtered": "proto.wireguard"
+    },
+    {
+      "kind": "evidence",
+      "id": "empty-evidence-is-not-verified",
+      "suite": ["leak", "dns"],
+      "config_hash": "abc",
+      "checks": [],
+      "expected_verified": false,
+      "expected_contract_complete": false
+    },
+    {
+      "kind": "evidence",
+      "id": "partial-suite-is-verified-but-not-contract-complete",
+      "suite": ["leak", "dns"],
+      "config_hash": "abc",
+      "checks": [
+        { "suite": "leak", "name": "LI-1..LI-12", "ok": true, "detail": "all pass" },
+        { "suite": "dns", "name": "resolver-identity", "ok": true, "detail": "remote resolver" }
+      ],
+      "expected_verified": true,
+      "expected_contract_complete": false
+    },
+    {
+      "kind": "evidence",
+      "id": "failed-check-blocks-success",
+      "suite": ["leak", "dns", "throughput", "latency"],
+      "config_hash": "abc",
+      "checks": [
+        { "suite": "leak", "name": "leak", "ok": true, "detail": "ok" },
+        { "suite": "dns", "name": "dns", "ok": true, "detail": "ok" },
+        { "suite": "throughput", "name": "throughput", "ok": true, "detail": "ok" },
+        { "suite": "latency", "name": "latency", "ok": false, "detail": "over budget" }
+      ],
+      "expected_verified": false,
+      "expected_contract_complete": false
+    },
+    {
+      "kind": "evidence",
+      "id": "unbound-hash-blocks-success",
+      "suite": ["leak", "dns", "throughput", "latency"],
+      "checks": [
+        { "suite": "leak", "name": "leak", "ok": true, "detail": "ok" },
+        { "suite": "dns", "name": "dns", "ok": true, "detail": "ok" },
+        { "suite": "throughput", "name": "throughput", "ok": true, "detail": "ok" },
+        { "suite": "latency", "name": "latency", "ok": true, "detail": "ok" }
+      ],
+      "expected_verified": false,
+      "expected_contract_complete": false
+    },
+    {
+      "kind": "evidence",
+      "id": "full-contract-with-hash-passes",
+      "suite": ["leak", "dns", "throughput", "latency"],
+      "config_hash": "abc",
+      "checks": [
+        { "suite": "leak", "name": "leak", "ok": true, "detail": "ok" },
+        { "suite": "dns", "name": "dns", "ok": true, "detail": "ok" },
+        { "suite": "throughput", "name": "throughput", "ok": true, "detail": "ok" },
+        { "suite": "latency", "name": "latency", "ok": true, "detail": "ok" }
+      ],
+      "expected_verified": true,
+      "expected_contract_complete": true
+    }
+  ]
+}

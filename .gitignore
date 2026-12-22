@@ -1,0 +1,44 @@
+/target
+**/*.rs.bk
+.DS_Store
+.idea/
+.vscode/
+node_modules/
+/editors/vscode/out/
+/docs/book/book/
+# pinned upstream source: readable reference only, never part of the product tree
+examples/specs/full-core-spec/repos/
+
+# local state, keys, databases and captures never belong in the tree
+.local/
+.env
+.env.*
+!.env.example
+*.provisionprofile
+*.mobileprovision
+*.p12
+*.db
+*.db-journal
+*.db-wal
+*.log
+*.pcap
+*.pcapng
+# build output of the web panel (source lives in ui/)
+/ui/web/dist/
+/ui/desktop/dist/
+# generated documentation site output and synced docs (sources live in docs/ and website/content/)
+/website/.docusaurus/
+/website/build/
+/website/docs/
+/website/src/data/project.generated.json
+/website/static/agents/
+/website/static/llms/
+/website/static/llms.txt
+/website/static/llms-full.txt
+# native app build output
+/apps/ordonnanz-desktop/macos/Widgets/.build/
+/apps/ordonnanz-desktop/macos/NetworkExtension/.build/
+/bindings/android/.gradle/
+/bindings/android/build/
+/bindings/android/app/build/
+/bindings/android/local.properties

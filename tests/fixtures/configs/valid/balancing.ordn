@@ -1,0 +1,23 @@
+{
+  "config_version": 1,
+  "outbounds": [
+    { "type": "vless", "tag": "edge-a" },
+    { "type": "vless", "tag": "edge-b" },
+    { "type": "vless", "tag": "backup" }
+  ],
+  "route": {
+    "rules": [
+      { "outbound": "direct", "inbound_tag": ["other"] },
+      { "balancer": "pool", "inbound_tag": ["local"], "domain": ["traffic.example.test"] }
+    ],
+    "final": "backup",
+    "balancers": [
+      {
+        "tag": "pool",
+        "members": ["edge-a", "edge-b"],
+        "strategy": "round_robin",
+        "fallback": "backup"
+      }
+    ]
+  }
+}

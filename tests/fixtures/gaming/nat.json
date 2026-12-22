@@ -1,0 +1,43 @@
+{
+  "assessments": [
+    {
+      "mapping": "endpoint_independent",
+      "filtering": "endpoint_independent",
+      "nat_type": "open",
+      "regression": false
+    },
+    {
+      "mapping": "endpoint_independent",
+      "filtering": "address_dependent",
+      "nat_type": "moderate",
+      "regression": true
+    },
+    {
+      "mapping": "address_and_port_dependent",
+      "filtering": "address_and_port_dependent",
+      "nat_type": "strict",
+      "regression": true
+    },
+    {
+      "mapping": "address_dependent",
+      "filtering": "endpoint_independent",
+      "nat_type": "moderate",
+      "regression": true
+    }
+  ],
+  "probes": [
+    {
+      "port": 27015,
+      "protocol": "udp",
+      "reachable": false,
+      "reason": "timeout"
+    },
+    {
+      "port": 27036,
+      "protocol": "tcp",
+      "reachable": true
+    }
+  ],
+  "expected_mappings": 3,
+  "expected_advice_contains": "NAT-PMP"
+}

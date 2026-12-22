@@ -1,0 +1,8 @@
+#!/bin/sh
+for service in ordonnanzd ordonnanz-helper; do
+    if [ -x "/etc/init.d/$service" ] && command -v rc-service >/dev/null 2>&1; then
+        rc-service "$service" stop >/dev/null 2>&1 || true
+        rc-update del "$service" >/dev/null 2>&1 || true
+    fi
+done
+exit 0

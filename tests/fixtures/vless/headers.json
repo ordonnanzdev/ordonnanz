@@ -1,0 +1,72 @@
+{
+  "user_id": "00112233445566778899aabbccddeeff",
+  "requests": [
+    {
+      "name": "tcp_domain",
+      "command": "tcp",
+      "host": "example.com",
+      "port": 443,
+      "addons": null,
+      "request_hex": "0000112233445566778899aabbccddeeff000101bb020b6578616d706c652e636f6d",
+      "response_hex": "0000"
+    },
+    {
+      "name": "tcp_ipv4",
+      "command": "tcp",
+      "host": "203.0.113.9",
+      "port": 80,
+      "addons": null,
+      "request_hex": "0000112233445566778899aabbccddeeff0001005001cb007109",
+      "response_hex": "0000"
+    },
+    {
+      "name": "udp_ipv6",
+      "command": "udp",
+      "host": "2001:db8::1",
+      "port": 53,
+      "addons": null,
+      "request_hex": "0000112233445566778899aabbccddeeff000200350320010db8000000000000000000000001",
+      "response_hex": "0000"
+    },
+    {
+      "name": "mux",
+      "command": "mux",
+      "host": null,
+      "port": null,
+      "addons": null,
+      "request_hex": "0000112233445566778899aabbccddeeff0003",
+      "response_hex": "0000"
+    },
+    {
+      "name": "rvs",
+      "command": "rvs",
+      "host": null,
+      "port": null,
+      "addons": null,
+      "request_hex": "0000112233445566778899aabbccddeeff0004",
+      "response_hex": "0000"
+    },
+    {
+      "name": "vision_tcp_domain",
+      "command": "tcp",
+      "host": "example.com",
+      "port": 443,
+      "addons": {
+        "flow": "xtls-rprx-vision",
+        "seed": "aabb"
+      },
+      "request_hex": "0000112233445566778899aabbccddeeff160a1078746c732d727072782d766973696f6e1202aabb0101bb020b6578616d706c652e636f6d",
+      "response_hex": "0000"
+    }
+  ],
+  "udp_frames": [
+    {
+      "payload_hex": "010203",
+      "frame_hex": "0003010203"
+    },
+    {
+      "payload_hex": "",
+      "frame_hex": "0000"
+    }
+  ]
+}

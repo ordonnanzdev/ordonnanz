@@ -1,0 +1,33 @@
+[package]
+name = "xtask"
+description = "Repository automation for ordonnanz: check, codegen, release"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+conformance.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+getrandom.workspace = true
+ordonnanz-config.workspace = true
+ordonnanz-observe.workspace = true
+ordonnanz-route.workspace = true
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+url = "2"
+
+# The control plane does not exist on Android (its store needs bundled SQLite), so the
+# OpenAPI artifact is generated on every other target and skipped there.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ordonnanz-control.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "id": "builtin-ads-trackers",
+      "name": "ordonnanz curated ads and trackers seed",
+      "origin": "project",
+      "licence": "AGPL-3.0-or-later",
+      "format": "adblock",
+      "path": "profiles/ads-trackers.txt",
+      "categories": ["ads-trackers"],
+      "attribution": "Curated by the ordonnanz project; no third-party list is redistributed."
+    },
+    {
+      "id": "builtin-telemetry",
+      "name": "ordonnanz curated telemetry seed",
+      "origin": "project",
+      "licence": "AGPL-3.0-or-later",
+      "format": "adblock",
+      "path": "profiles/telemetry.txt",
+      "categories": ["telemetry"],
+      "attribution": "Curated by the ordonnanz project; no third-party list is redistributed."
+    },
+    {
+      "id": "builtin-adult",
+      "name": "ordonnanz curated adult seed",
+      "origin": "project",
+      "licence": "AGPL-3.0-or-later",
+      "format": "adblock",
+      "path": "profiles/adult.txt",
+      "categories": ["adult"],
+      "attribution": "Curated by the ordonnanz project; opt-in only."
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "description": "Deterministic resolver ranking and hysteresis fixture (D-04).",
+  "observations": [
+    {
+      "id": "cz-nic-odvr",
+      "observation": { "rtt_p95_ms": 40.0, "fail_rate": 0.0, "consistency": 0.98, "dnssec": true, "ecs": "none" }
+    },
+    {
+      "id": "global-cloudflare",
+      "observation": { "rtt_p95_ms": 20.0, "fail_rate": 0.0, "consistency": 0.99, "dnssec": true, "ecs": "stripped" }
+    },
+    {
+      "id": "global-quad9",
+      "observation": { "rtt_p95_ms": 30.0, "fail_rate": 0.05, "consistency": 0.95, "dnssec": true, "ecs": "unknown" }
+    }
+  ],
+  "expected_ranking": ["global-cloudflare", "global-quad9", "cz-nic-odvr"],
+  "incumbent": "global-cloudflare",
+  "incumbent_score": 0.82,
+  "samples": [
+    { "at": 0, "scores": { "global-cloudflare": 0.82, "cz-nic-odvr": 0.90 } },
+    { "at": 900, "scores": { "global-cloudflare": 0.82, "cz-nic-odvr": 0.91 } },
+    { "at": 1200, "scores": { "global-cloudflare": 0.82, "cz-nic-odvr": 0.92 } },
+    { "at": 1800, "scores": { "global-cloudflare": 0.82, "cz-nic-odvr": 0.80 } },
+    { "at": 2000, "scores": { "global-cloudflare": 0.82, "cz-nic-odvr": 0.90 } },
+    { "at": 2900, "scores": { "global-cloudflare": 0.82, "cz-nic-odvr": 0.91 } },
+    { "at": 3800, "scores": { "global-cloudflare": 0.82, "cz-nic-odvr": 0.92 } },
+    { "at": 4700, "scores": { "global-cloudflare": 0.82, "cz-nic-odvr": 0.82 } }
+  ],
+  "expected_switches": [null, null, null, null, null, null, "cz-nic-odvr", null]
+}

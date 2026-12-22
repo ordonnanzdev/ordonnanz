@@ -1,0 +1,42 @@
+{
+  "description": "M-05/M-06 compatibility share-link fixtures with structured loss reports (synthetic credentials only).",
+  "cases": [
+    {
+      "name": "trojan-tls",
+      "link": "trojan://synthetic-password@edge.example.com:443?security=tls&sni=cdn.example.com&fp=chrome&type=ws&path=%2Fws&insecure=1#trojan-profile",
+      "tag": "trojan-profile",
+      "kind": "trojan",
+      "losses": [
+        { "severity": "lossy", "pointer": "?insecure", "reason": "parameter `insecure` would weaken validation and is not applied" }
+      ]
+    },
+    {
+      "name": "ss-sip002",
+      "link": "ss://MjAyMi1ibGFrZTMtYWVzLTEyOC1nY206c3ludGhldGljLXBhc3N3b3Jk@edge.example.com:8388?plugin=v2ray-plugin#ss-profile",
+      "tag": "ss-profile",
+      "kind": "shadowsocks",
+      "losses": [
+        { "severity": "ignored", "pointer": "?plugin", "reason": "SIP002 plugins are inert and never executed" }
+      ]
+    },
+    {
+      "name": "vmess-ws-tls",
+      "link": "vmess://eyJ2IjoiMiIsInBzIjoidm1lc3MtcHJvZmlsZSIsImFkZCI6ImVkZ2UuZXhhbXBsZS5jb20iLCJwb3J0Ijo0NDMsImlkIjoiMTExMTExMTEtMTExMS0xMTExLTExMTEtMTExMTExMTExMTExIiwiYWlkIjowLCJzY3kiOiJhdXRvIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJjZG4uZXhhbXBsZS5jb20iLCJwYXRoIjoiL3dzIiwidGxzIjoidGxzIiwic25pIjoiY2RuLmV4YW1wbGUuY29tIiwiZnAiOiJjaHJvbWUiLCJhbHBuIjoiaDIiLCJpbnNlY3VyZSI6dHJ1ZX0=",
+      "tag": "vmess-profile",
+      "kind": "vmess",
+      "losses": [
+        { "severity": "ignored", "pointer": "$.alpn", "reason": "ALPN override is not applied by this build" },
+        { "severity": "lossy", "pointer": "$.insecure", "reason": "verification-weakening field is not applied" }
+      ]
+    },
+    {
+      "name": "hysteria2-salamander",
+      "link": "hysteria2://synthetic-password@edge.example.com:8443?sni=cdn.example.com&obfs=salamander&obfs-password=obfs-secret&insecure=1#hy2-profile",
+      "tag": "hy2-profile",
+      "kind": "hysteria2",
+      "losses": [
+        { "severity": "lossy", "pointer": "?insecure", "reason": "parameter `insecure` would weaken validation and is not applied" }
+      ]
+    }
+  ]
+}

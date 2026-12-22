@@ -1,0 +1,21 @@
+{
+  "id": "p-01J8",
+  "group": "provider-a",
+  "type": "trojan",
+  "engine": "ordonnanz",
+  "outbound": {
+    "server": "a.example.net",
+    "port": 443,
+    "password": "secret"
+  },
+  "routing_profile": "rp-default",
+  "dns_profile": "dp-strict",
+  "chain": [],
+  "revision": 12,
+  "updated_at": "2026-12-14T09:12:00+03:30",
+  "origin": {
+    "kind": "subscription",
+    "url_hash": "sha256:abc",
+    "etag": "\"7f3\""
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "description": "Synthetic XHTTP stream-one request and response heads shaped like the pinned Xray reference (default 100-1000 padding, Referer x_padding, Chrome fetch headers).",
+  "settings": {
+    "path": "/",
+    "mode": "auto",
+    "x_padding_bytes": "100-1000"
+  },
+  "reality": true,
+  "has_download_settings": false,
+  "expected_mode": "stream-one",
+  "scheme": "https",
+  "authority": "example.com",
+  "padding_len": 120,
+  "request_head": "POST / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nSec-CH-UA: \"Not_A Brand\";v=\"99\", \"Chromium\";v=\"131\", \"Google Chrome\";v=\"131\"\r\nSec-CH-UA-Mobile: ?0\r\nSec-CH-UA-Platform: \"Windows\"\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.9\r\nDNT: 1\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\nSec-Fetch-Site: same-origin\r\nPriority: u=1, i\r\nCache-Control: no-cache\r\nPragma: no-cache\r\nReferer: https://example.com/?x_padding=XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\r\nContent-Type: application/grpc\r\nTransfer-Encoding: chunked\r\n\r\n",
+  "response_origin": null,
+  "response_padding_len": 100,
+  "response_head": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nX-Padding: XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\r\nX-Accel-Buffering: no\r\nCache-Control: no-store\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+  "upload_payload_chunks_hex": [
+    "68656c6c6f20",
+    "78687474702073747265616d"
+  ],
+  "upload_payload_hex": "68656c6c6f2078687474702073747265616d"
+}

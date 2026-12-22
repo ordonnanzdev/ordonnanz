@@ -1,0 +1,14 @@
+{
+  "config_version": 1,
+  "outbounds": [
+    { "type": "vless", "tag": "direct" },
+    { "type": "vless", "tag": "proxy" }
+  ],
+  "route": {
+    "rules": [
+      { "outbound": "direct", "domain_suffix": [".com"] },
+      { "outbound": "proxy", "domain": ["api.example.com"] }
+    ],
+    "final": "proxy"
+  }
+}

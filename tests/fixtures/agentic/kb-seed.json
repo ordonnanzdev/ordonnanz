@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "bundle": { "version": 1, "generated_at": "2026-12-14" },
+  "records": [
+    {
+      "id": "proto.vless.reality",
+      "kind": "protocol",
+      "claim": "VLESS with REALITY hides a proxy handshake inside a real site's TLS handshake and resists SNI-based blocking.",
+      "mechanism": "The client authenticates a forged-looking ClientHello using a session id sealed with X25519 against the server public key; the server only completes the REALITY path when the HMAC matches, otherwise it relays to the fallback site.",
+      "conditions": ["condition.sni-filtering", "condition.active-probing"],
+      "confidence": "high",
+      "source_url": "https://github.com/XTLS/REALITY",
+      "retrieved_at": "2026-12-14",
+      "observed_at": "2026-12-14",
+      "supersedes": null
+    },
+    {
+      "id": "proto.vless.xhttp",
+      "kind": "protocol",
+      "claim": "VLESS over XHTTP stream-one carries proxy frames inside HTTP chunked upload/download bodies.",
+      "mechanism": "An HTTP POST upload and a chunked SSE response downstream carry the VLESS target stream; stream-one uses one request for both directions and padding bytes shape request size.",
+      "conditions": ["condition.http-egress-only"],
+      "confidence": "high",
+      "source_url": "https://github.com/XTLS/Xray-core",
+      "retrieved_at": "2026-12-14",
+      "observed_at": "2026-12-14",
+      "supersedes": null
+    },
+    {
+      "id": "proto.shadowsocks-2022",
+      "kind": "protocol",
+      "claim": "Shadowsocks 2022 derives per-session subkeys from BLAKE3 and authenticates every TCP chunk and UDP packet.",
+      "mechanism": "The pre-shared key and session id feed BLAKE3 key derivation; each chunk carries a length and AEAD tag, and UDP uses separate client and server headers with replay protection.",
+      "conditions": ["condition.udp-permitted", "condition.tls-not-required"],
+      "confidence": "medium",
+      "source_url": "https://github.com/shadowsocks/shadowsocks-rust",
+      "retrieved_at": "2026-12-14",
+      "observed_at": null,
+      "supersedes": null
+    },
+    {
+      "id": "proto.wireguard",
+      "kind": "protocol",
+      "claim": "WireGuard uses fixed-size handshake messages and a fixed UDP listener, which makes it easier to fingerprint than TLS-shaped transports.",
+      "mechanism": "Noise IK initiation and response messages have fixed sizes and ride on UDP; an active prober can classify the endpoint without a TLS ClientHello.",
+      "conditions": ["condition.sni-filtering", "condition.udp-permitted"],
+      "confidence": "medium",
+      "source_url": "https://www.wireguard.com/protocol/",
+      "retrieved_at": "2026-12-14",
+      "observed_at": null,
+      "supersedes": null
+    },
+    {
+      "id": "condition.sni-filtering",
+      "kind": "condition",
+      "claim": "SNI filtering inspects or blocks TLS ClientHello server names on the path.",
+      "mechanism": "A middlebox reads the plaintext SNI extension and rejects connections whose name matches a policy list, so a transport should look like an allowed ordinary HTTPS site.",
+      "conditions": [],
+      "confidence": "high",
+      "source_url": "https://datatracker.ietf.org/doc/html/rfc8446",
+      "retrieved_at": "2026-12-14",
+      "observed_at": null,
+      "supersedes": null
+    },
+    {
+      "id": "rule.no-direct-with-tunnel-dns",
+      "kind": "rule",
+      "claim": "A direct route must resolve through the local resolver, while a tunnelled route must resolve through the tunnel exit.",
+      "mechanism": "The resolver slot follows the destination mode; resolving a tunnelled name locally leaks the name to the local network and returns the wrong country's CDN edge.",
+      "conditions": ["condition.sni-filtering"],
+      "confidence": "high",
+      "source_url": "https://github.com/XTLS/Xray-core",
+      "retrieved_at": "2026-12-14",
+      "observed_at": "2026-12-14",
+      "supersedes": null
+    }
+  ]
+}

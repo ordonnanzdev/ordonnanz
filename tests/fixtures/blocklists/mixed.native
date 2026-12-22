@@ -1,0 +1,10 @@
+# ordonnanz blocklist native v1
+exact ads.example.com
+exact ipv6host.example
+exact tracker.example
+suffix ads.example
+suffix plain.example
+suffix telemetry.example
+suffix upper.example
+suffix wild.example
+allow-suffix allowed.example

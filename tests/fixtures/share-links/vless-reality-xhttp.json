@@ -1,0 +1,12 @@
+{
+  "note": "Synthetic fixture. Values are placeholders, not credentials for any server.",
+  "link": "vless://00112233-4455-6677-8899-aabbccddeeff@example.net:443?type=xhttp&security=reality&sni=dl.google.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=c5e6c93c&spx=%2F&pqv=synthetic-pq-verification-value&flow=&encryption=none&path=%2F&mode=auto&x_padding_bytes=100-1000&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D#goal-profile",
+  "expected_tag": "goal-profile",
+  "expected_losses": [
+    {
+      "severity": "ignored",
+      "pointer": "?extra",
+      "reason": "duplicates x_padding_bytes"
+    }
+  ]
+}

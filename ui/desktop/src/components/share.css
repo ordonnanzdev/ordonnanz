@@ -1,0 +1,5 @@
+.share-panel { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-5); align-items: start; }
+.ui-qr { border: 1px solid var(--border); border-radius: var(--radius-md); background: #fff; padding: var(--space-2); inline-size: auto; block-size: auto; max-inline-size: 100%; }
+.share-panel__details { display: flex; flex-direction: column; gap: var(--space-3); }
+.share-panel__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
+@media (max-width: 640px) { .share-panel { grid-template-columns: minmax(0, 1fr); } }

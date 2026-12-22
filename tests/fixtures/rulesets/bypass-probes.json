@@ -1,0 +1,13 @@
+{
+  "description": "Route probes for the audited bypass profile (R-06).",
+  "cases": [
+    { "name": "iranian-bank-domain", "query": { "domain": "bank.example.ir" }, "expect_outbound": "direct", "expect_rule": 1 },
+    { "name": "iranian-map-domain", "query": { "domain": "maps.example.ir" }, "expect_outbound": "direct", "expect_rule": 1 },
+    { "name": "cdn-hosted-national-site", "query": { "domain": "cdn.example.ir" }, "expect_outbound": "direct", "expect_rule": 1 },
+    { "name": "foreign-site", "query": { "domain": "foreign.example" }, "expect_outbound": "proxy", "expect_rule": null },
+    { "name": "ad-tracker", "query": { "domain": "ads.example" }, "expect_outbound": "reject", "expect_rule": 3 },
+    { "name": "iranian-address", "query": { "ip": "5.22.1.1", "port": 443 }, "expect_outbound": "direct", "expect_rule": 2 },
+    { "name": "private-address", "query": { "ip": "192.168.1.10", "port": 443 }, "expect_outbound": "direct", "expect_rule": 0 },
+    { "name": "foreign-address", "query": { "ip": "203.0.113.5", "port": 443 }, "expect_outbound": "proxy", "expect_rule": null }
+  ]
+}

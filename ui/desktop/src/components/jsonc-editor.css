@@ -1,0 +1,13 @@
+.jsonc-editor { display: flex; flex-direction: column; gap: var(--space-2); }
+.jsonc-editor__header { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+.jsonc-editor__meta { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.jsonc-editor__counts { font-size: 12px; color: var(--text-muted); }
+.jsonc-editor__body { display: grid; grid-template-columns: auto minmax(0, 1fr); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface); overflow: hidden; }
+.jsonc-editor[aria-invalid="true"] .jsonc-editor__body, .jsonc-editor__textarea[aria-invalid="true"] { border-color: var(--danger); }
+.jsonc-editor__gutter { list-style: none; margin: 0; padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3); background: var(--surface-raised); color: var(--text-muted); font-family: var(--font-mono); font-size: 12px; line-height: 1.5; text-align: end; user-select: none; border-inline-end: 1px solid var(--border); min-inline-size: 44px; }
+.jsonc-editor__gutter li { block-size: 1.5em; }
+.jsonc-editor__textarea { border: 0; margin: 0; padding: var(--space-2); resize: vertical; background: var(--surface); color: var(--text); font-family: var(--font-mono); font-size: 13px; line-height: 1.5; white-space: pre; overflow: auto; min-block-size: 220px; inline-size: 100%; tab-size: 2; }
+.jsonc-editor__textarea:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.jsonc-editor__diagnostics { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); font-size: 13px; }
+.jsonc-editor__diagnostics li { display: flex; gap: var(--space-2); flex-wrap: wrap; align-items: center; }
+@media (max-width: 640px) { .jsonc-editor__gutter { display: none; } .jsonc-editor__body { grid-template-columns: minmax(0, 1fr); } }

@@ -1,0 +1,19 @@
+# Hosts, Adblock and domain entries in one source.
+! Adblock comment
+[Adblock Plus 2.0]
+127.0.0.1 localhost
+0.0.0.0 ads.example.com # inline comment
+0.0.0.0 tracker.example
+::1 ipv6host.example
+*.wild.example
+||ads.example^
+||telemetry.example^
+@@||allowed.example^
+plain.example
+bad..domain
+0.0.0.0
+||modifier.example^$important
+example.com##.ad
+|exact.example^
+not a valid line
+UPPER.EXAMPLE.

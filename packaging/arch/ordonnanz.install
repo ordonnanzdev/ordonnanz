@@ -1,0 +1,28 @@
+_ordonnanz_configure() {
+  getent group ordonnanz-helper >/dev/null 2>&1 || groupadd --system ordonnanz-helper
+  getent passwd ordonnanz-helper >/dev/null 2>&1 || useradd --system --gid ordonnanz-helper --no-create-home --shell /usr/bin/nologin ordonnanz-helper
+  getent group ordonnanz >/dev/null 2>&1 || groupadd --system ordonnanz
+  getent passwd ordonnanz >/dev/null 2>&1 || useradd --system --gid ordonnanz --no-create-home --shell /usr/bin/nologin ordonnanz
+  install -d -m 0755 -o root -g root /etc/ordonnanz
+  install -d -m 0750 -o ordonnanz -g ordonnanz /etc/ordonnanz/profiles
+  install -d -m 0700 -o ordonnanz -g ordonnanz /var/lib/ordonnanz
+  install -d -m 0700 -o ordonnanz-helper -g ordonnanz-helper /var/lib/ordonnanz-helper
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+post_install() {
+  _ordonnanz_configure
+  systemctl try-restart ordonnanz-helper.service >/dev/null 2>&1 || true
+}
+
+post_upgrade() {
+  _ordonnanz_configure
+}
+
+pre_remove() {
+  systemctl disable --now ordonnanz-helper.service >/dev/null 2>&1 || true
+}
+
+post_remove() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}

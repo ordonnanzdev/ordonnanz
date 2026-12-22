@@ -1,0 +1,144 @@
+{
+  "user_id": "00112233445566778899aabbccddeeff",
+  "default_seed": [
+    900,
+    500,
+    900,
+    256
+  ],
+  "short_seed": [
+    32,
+    8,
+    24,
+    16
+  ],
+  "tls_application_record_hex": "170303000568656c6c6f",
+  "cases": {
+    "first_short": {
+      "command": 0,
+      "content_hex": "68656c6c6f",
+      "long_padding": false,
+      "entropy": 42,
+      "seed": [
+        900,
+        500,
+        900,
+        256
+      ],
+      "prefix_user_id": true,
+      "buffer_size": 8192,
+      "padding_len": 42,
+      "block_hex": "00112233445566778899aabbccddeeff000005002a68656c6c6f000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "first_long": {
+      "command": 0,
+      "content_hex": "616263",
+      "long_padding": true,
+      "entropy": 5,
+      "seed": [
+        32,
+        8,
+        24,
+        16
+      ],
+      "prefix_user_id": true,
+      "buffer_size": 8192,
+      "padding_len": 26,
+      "block_hex": "00112233445566778899aabbccddeeff000003001a6162630000000000000000000000000000000000000000000000000000"
+    },
+    "continue_short": {
+      "command": 0,
+      "content_hex": "776f726c64",
+      "long_padding": false,
+      "entropy": 200,
+      "seed": [
+        900,
+        500,
+        900,
+        256
+      ],
+      "prefix_user_id": false,
+      "buffer_size": 8192,
+      "padding_len": 200,
+      "block_hex": "00000500c8776f726c640000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "continue_long": {
+      "command": 0,
+      "content_hex": "7061796c6f6164",
+      "long_padding": true,
+      "entropy": 7,
+      "seed": [
+        32,
+        8,
+        24,
+        16
+      ],
+      "prefix_user_id": false,
+      "buffer_size": 8192,
+      "padding_len": 24,
+      "block_hex": "00000700187061796c6f6164000000000000000000000000000000000000000000000000"
+    },
+    "end": {
+      "command": 1,
+      "content_hex": "170303000568656c6c6f",
+      "long_padding": true,
+      "entropy": 6,
+      "seed": [
+        32,
+        8,
+        24,
+        16
+      ],
+      "prefix_user_id": false,
+      "buffer_size": 8192,
+      "padding_len": 20,
+      "block_hex": "01000a0014170303000568656c6c6f0000000000000000000000000000000000000000"
+    },
+    "direct": {
+      "command": 2,
+      "content_hex": "170303000568656c6c6f",
+      "long_padding": false,
+      "entropy": 5,
+      "seed": [
+        32,
+        8,
+        24,
+        16
+      ],
+      "prefix_user_id": false,
+      "buffer_size": 8192,
+      "padding_len": 5,
+      "block_hex": "02000a0005170303000568656c6c6f0000000000"
+    },
+    "clamp": {
+      "command": 0,
+      "content_hex": "abababababababababababababababababababababababababababababababababababababababab",
+      "long_padding": true,
+      "entropy": 200,
+      "seed": [
+        900,
+        500,
+        900,
+        256
+      ],
+      "prefix_user_id": false,
+      "buffer_size": 64,
+      "padding_len": 3,
+      "block_hex": "0000280003abababababababababababababababababababababababababababababababababababababababab000000"
+    }
+  },
+  "stream_after_end": {
+    "blocks": [
+      "first_short",
+      "end"
+    ],
+    "trailing_hex": "deadbeef"
+  },
+  "stream_after_direct": {
+    "blocks": [
+      "first_short",
+      "direct"
+    ],
+    "trailing_hex": "cafebabe"
+  }
+}

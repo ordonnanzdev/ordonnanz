@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=ordonnanz
+GenericName=VPN Client
+Comment=Private VPN client for the ordonnanz core
+Exec=ordonnanz-desktop %u
+TryExec=ordonnanz-desktop
+Icon=ordonnanz
+Terminal=false
+Categories=Network;Utility;
+Keywords=VPN;Network;Proxy;Tunnel;
+StartupNotify=true
+StartupWMClass=ordonnanz
+MimeType=x-scheme-handler/ordonnanz;

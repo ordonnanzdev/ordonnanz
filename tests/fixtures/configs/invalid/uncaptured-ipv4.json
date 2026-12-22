@@ -1,0 +1,9 @@
+{
+  "config_version": 1,
+  "inbounds": [{ "type": "tun", "tag": "tun0", "listen": "fd00::1" }],
+  "outbounds": [{ "type": "vless", "tag": "proxy", "server": "edge.example.com", "server_port": 443 }],
+  "route": {
+    "rules": [{ "outbound": "proxy", "ip_cidr": ["::/0"] }],
+    "final": "proxy"
+  }
+}

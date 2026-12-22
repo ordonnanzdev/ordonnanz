@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "header_len": 8,
+  "max_payload": 4096,
+  "packet_frame_hex": "01040000002a000c7061636b65742d6279746573",
+  "kinds": [
+    "start",
+    "stop",
+    "status",
+    "packet",
+    "ack",
+    "error"
+  ]
+}

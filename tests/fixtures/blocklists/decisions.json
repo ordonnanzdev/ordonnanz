@@ -1,0 +1,69 @@
+{
+  "action": "nxdomain",
+  "hard_deny": { "suffix": ["allowed.example"] },
+  "allow": {
+    "allow_exact": ["allowed.example", "pin.example.com"],
+    "allow_suffix": ["good.example"]
+  },
+  "app_exceptions": [
+    { "app": "OkApp", "allow_suffix": ["exception.example"] }
+  ],
+  "categories": [
+    { "name": "ads", "suffix": ["ads.example", "example.com"] },
+    { "name": "telemetry", "suffix": ["exception.example", "metrics.example"] }
+  ],
+  "cases": [
+    {
+      "name": "allowed.example",
+      "app": null,
+      "decision": "block",
+      "kind": "nxdomain",
+      "category": "hard_deny",
+      "matched": "allowed.example"
+    },
+    {
+      "name": "pin.example.com",
+      "app": null,
+      "decision": "allow"
+    },
+    {
+      "name": "ads.example",
+      "app": null,
+      "decision": "block",
+      "kind": "nxdomain",
+      "category": "ads",
+      "matched": "ads.example"
+    },
+    {
+      "name": "sub.ads.example",
+      "app": null,
+      "decision": "block",
+      "kind": "nxdomain",
+      "category": "ads",
+      "matched": "ads.example"
+    },
+    {
+      "name": "exception.example",
+      "app": null,
+      "decision": "block",
+      "kind": "nxdomain",
+      "category": "telemetry",
+      "matched": "exception.example"
+    },
+    {
+      "name": "exception.example",
+      "app": "OkApp",
+      "decision": "allow"
+    },
+    {
+      "name": "sub.good.example",
+      "app": null,
+      "decision": "allow"
+    },
+    {
+      "name": "unknown.invalid",
+      "app": null,
+      "decision": "allow"
+    }
+  ]
+}

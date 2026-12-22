@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+if ! grep -q '^ordonnanz:' /etc/group; then
+    addgroup -S ordonnanz
+fi
+if ! grep -q '^ordonnanz:' /etc/passwd; then
+    adduser -S -D -H -h /var/lib/ordonnanz -s /sbin/nologin -G ordonnanz ordonnanz
+fi
+if ! grep -q '^ordonnanz-helper:' /etc/group; then
+    addgroup -S ordonnanz-helper
+fi
+if ! grep -q '^ordonnanz-helper:' /etc/passwd; then
+    adduser -S -D -H -h /var/lib/ordonnanz -s /sbin/nologin -G ordonnanz-helper ordonnanz-helper
+fi
+exit 0

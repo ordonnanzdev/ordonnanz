@@ -1,0 +1,291 @@
+{
+  "build": {
+    "title": "Build the CLI",
+    "steps": [
+      [
+        "git submodule status --recursive",
+        "A leading minus means a component is missing."
+      ],
+      [
+        "git submodule update --init --recursive",
+        "Use a fresh checkout with access to all components."
+      ],
+      [
+        "cargo xtask build --locked -p ordonnanz-cli",
+        "Find the binary under target/debug by default."
+      ]
+    ]
+  },
+  "launch": {
+    "title": "Start the desktop app",
+    "steps": [
+      [
+        "npm --prefix ui/desktop ci",
+        "Install the locked webview dependencies."
+      ],
+      [
+        "npm --prefix ui/desktop run dev",
+        "Keep this terminal open while the development server runs."
+      ],
+      [
+        "cargo run -p ordonnanz-desktop",
+        "In a second terminal, launch the desktop host."
+      ]
+    ]
+  },
+  "check": {
+    "title": "Read a validation report",
+    "steps": [
+      [
+        "ordonnanz check spec/schema/examples/minimal.json",
+        "Use the CLI from the workspace root with the binary on PATH."
+      ],
+      [
+        "0 error(s), 0 warning(s)",
+        "The example is valid. No connection has been attempted."
+      ],
+      [
+        "--format json   →   summary.errors",
+        "Append this option to the check command for structured output."
+      ]
+    ]
+  },
+  "link": {
+    "title": "Inspect a fictional import",
+    "steps": [
+      [
+        "trojan://example-only@edge.example.com:443#demo",
+        "Only use synthetic input in shell arguments."
+      ],
+      [
+        "--output demo.ordn --json",
+        "Use a fresh filename. Review path, tag and losses in the report."
+      ],
+      [
+        "ordonnanz check demo.ordn",
+        "Check the saved file and leave this example disconnected."
+      ]
+    ]
+  },
+  "lists": {
+    "title": "Check a bypass policy",
+    "steps": [
+      [
+        "geosite.ir.txt    geoip.ir.txt    geosite.category-ads-all.txt",
+        "Keep the three reviewed catalogs together in the rules directory."
+      ],
+      [
+        "ordonnanz check bypass.ordn --rule-sets rules",
+        "Review any freshness warning before using this policy."
+      ],
+      [
+        "192.168.1.10   →   IP stage   →   direct",
+        "Run the example explain command with the same catalog directory."
+      ]
+    ]
+  },
+  "access": {
+    "title": "Separate the two ports",
+    "steps": [
+      [
+        "127.0.0.1:8787   →   management API",
+        "Start the lab on loopback with a fresh database."
+      ],
+      [
+        "GET /api/v1/stats   →   401",
+        "An unauthenticated stats request should be refused."
+      ],
+      [
+        "lab_api stats   →   []",
+        "Use the tutorial helper with the hidden token. Expect no listeners yet."
+      ]
+    ]
+  },
+  "provision": {
+    "title": "Load a sample listener",
+    "steps": [
+      [
+        "POST /api/v1/inbounds   →   201",
+        "Check the returned ID and the loopback address on port 8443."
+      ],
+      [
+        "POST /api/v1/clients   →   201",
+        "Use that inbound ID. Keep the subscription identifier private."
+      ],
+      [
+        "Restart   →   one stats entry   →   private feed",
+        "Check the feed without printing its contents. Test traffic separately."
+      ]
+    ]
+  },
+  "restore": {
+    "title": "Rehearse a restore",
+    "steps": [
+      [
+        "control.db   →   control.backup.db",
+        "Stop the lab server and back up the original database."
+      ],
+      [
+        "control.backup.db   →   rehearsal.db",
+        "Restore into a new file. Keep the original intact."
+      ],
+      [
+        "lab-admin   →   restart   →   one stats entry",
+        "Verify the token name and run only the restored instance."
+      ]
+    ]
+  },
+  "mobile": {
+    "title": "Verify mobile bindings",
+    "steps": [
+      [
+        "cargo xtask bindings",
+        "Generate Kotlin and Swift from the shared interface."
+      ],
+      [
+        "cargo xtask bindings --check",
+        "Check for drift. Make changes at the source."
+      ],
+      [
+        "Device permission   →   tunnel   →   leak probes",
+        "Verify on the intended device. Inconclusive results need evidence."
+      ]
+    ]
+  },
+  "editors": {
+    "title": "Check an editor setup",
+    "steps": [
+      [
+        "profile.ordn   →   JSON with comments",
+        "Associate the file extension with the JSONC language."
+      ],
+      [
+        "ordonnanz lsp",
+        "Configure the editor to start the language server over stdio."
+      ],
+      [
+        "ordonnanz check profile.ordn",
+        "Save the buffer before comparing diagnostics with the CLI."
+      ]
+    ]
+  },
+  "gaming": {
+    "title": "Read a latency comparison",
+    "steps": [
+      [
+        "Median     42 ms   →   36 ms",
+        "The typical sample improved in this fictional run."
+      ],
+      [
+        "p95        75 ms   →   89 ms",
+        "The slower end of the distribution got worse."
+      ],
+      [
+        "Verdict    improvement unproven",
+        "Both metrics need to improve. Check sample and control quality too."
+      ]
+    ]
+  },
+  "quic": {
+    "title": "Check a keepalive interval",
+    "steps": [
+      [
+        "Idle timeout    30 s",
+        "Choose an idle timeout within the supported range."
+      ],
+      [
+        "Keepalive       30 s   →   invalid",
+        "Equal intervals fail the configuration check."
+      ],
+      [
+        "Keepalive       10 s   →   shorter than 30 s",
+        "This satisfies the timing rule. Validate the other fields separately."
+      ]
+    ]
+  },
+  "release": {
+    "title": "Review a release candidate",
+    "steps": [
+      [
+        "cargo xtask check --strict",
+        "Resolve any failed tests or generated file drift."
+      ],
+      [
+        "cargo xtask release --dry-run",
+        "Read the packaging and signing checks before proceeding."
+      ],
+      [
+        "cargo xtask reproducible",
+        "Compare the two builds. Record any unavailable checks."
+      ]
+    ]
+  },
+  "layers": {
+    "title": "Follow a dependency",
+    "steps": [
+      [
+        "apps   →   platform",
+        "The application picks the platform implementation."
+      ],
+      [
+        "client-core     /     server-core",
+        "Each side uses shared libraries independently."
+      ],
+      [
+        "cargo xtask check",
+        "Check the dependency graph and review module imports."
+      ]
+    ]
+  },
+  "tokens": {
+    "title": "Change a theme token",
+    "steps": [
+      [
+        "ui/tokens/tokens.json",
+        "Edit the semantic value in the source palette."
+      ],
+      [
+        "cargo xtask tokens",
+        "Regenerate the shared style sheet."
+      ],
+      [
+        "cargo xtask check --strict",
+        "Check for drift and inspect the result in both light and dark modes."
+      ]
+    ]
+  },
+  "agent": {
+    "title": "Find the right source",
+    "steps": [
+      [
+        "llms.txt   →   guide   →   source",
+        "Start with the documentation index and find the owning file."
+      ],
+      [
+        "docs/book/src   or   website/content",
+        "Edit the book or site guide. Generated copies are rebuilt."
+      ],
+      [
+        "npm --prefix website run build",
+        "Check links and inspect the rendered page before reporting success."
+      ]
+    ]
+  },
+  "package": {
+    "title": "Inspect a desktop bundle",
+    "steps": [
+      [
+        "Desktop host   +   daemon   +   helper",
+        "Check the packaged components for the intended platform."
+      ],
+      [
+        "Signed manifest   →   version and artifact digest",
+        "Verify the update metadata and the artifact separately."
+      ],
+      [
+        "Validation   →   installation   →   launch",
+        "Record which steps actually ran. A manifest check covers only the first."
+      ]
+    ]
+  }
+}

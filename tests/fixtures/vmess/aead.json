@@ -1,0 +1,12 @@
+{
+  "kdf": "53e9d7e1bd7bd25022b71ead07d8a596efc8a845c7888652fd684b4903dc8892",
+  "kdf16": "66e41ad47fa745fbfd1e97325e93dbf4",
+  "auth_id": "648b4398a049babde2a3ace9ff3240e2",
+  "sealed_request": "648b4398a049babde2a3ace9ff3240e2c67de107eb5c17c024ff8c8b1fc778f12d9208090a0b0c0d0e0fcde291cfa15f0fc173d1def35816c0fec003a00c862ce2a5f05cdd",
+  "response_sealed": "22b2b731cc45fa460e84841090208dc23e136a98cb628641c33122c25139f689fb9269466e4c",
+  "timestamp": 1700000000,
+  "random": [1, 2, 3, 4],
+  "connection_nonce": [8, 9, 10, 11, 12, 13, 14, 15],
+  "response_key": "be45cb2605bf36bebde684841a28f0fd",
+  "response_iv": "36db1adc807ac50e4c85bd86a174b4aa"
+}

@@ -1,0 +1,175 @@
+name: Desktop release candidates
+run-name: Desktop candidates · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Keep generated contracts byte-identical across recursive Windows checkouts.
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  NEXTEST_TEST_THREADS: '3'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_STRIP: debuginfo
+
+jobs:
+  source:
+    if: github.repository == 'ordonnanzdev/ordonnanz' && !github.event.deleted && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.ref.outputs.version }}
+      epoch: ${{ steps.ref.outputs.epoch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate source and annotated tag
+        id: ref
+        run: python3 .github/scripts/desktop_release.py ref
+      - name: Test release checks
+        run: python3 -m unittest discover -s .github/scripts
+
+  verify:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - run: python3 .github/scripts/desktop_release.py components
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Test desktop and panel
+        run: |
+          npm --prefix ui/desktop ci
+          npm --prefix ui/desktop run test:all
+          npm --prefix ui/desktop run build
+          npm --prefix ui/panel ci
+          npm --prefix ui/panel test
+      - name: Check workspace, contracts and package definitions
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          cargo fetch --locked
+          cargo install cargo-deny --version '=0.22.3' --locked
+          sudo apt-get install -y nftables iproute2
+          cargo build --locked -p ordonnanz-helper
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $GITHUB_WORKSPACE/.github/scripts/linux_test_runner.py"
+          cargo xtask check --strict
+          cargo xtask package --check
+          cargo xtask conformance
+          git diff --exit-code -- Cargo.lock
+
+  build:
+    needs: [source, verify]
+    environment: desktop-candidates
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, system: linux, arch: x86_64, bundles: 'deb,rpm'}
+          - {runner: ubuntu-24.04-arm, system: linux, arch: aarch64, bundles: 'deb,rpm'}
+          - {runner: macos-15-intel, system: macos, arch: x86_64, bundles: app}
+          - {runner: macos-26, system: macos, arch: aarch64, bundles: app}
+          - {runner: windows-2025, system: windows, arch: x86_64, bundles: nsis}
+          - {runner: windows-11-arm, system: windows, arch: aarch64, bundles: nsis}
+    runs-on: ${{ matrix.runner }}
+    env:
+      SOURCE_DATE_EPOCH: ${{ needs.source.outputs.epoch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install Linux packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm
+      - name: Prepare Windows tunnel runtime
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/wintun
+      - name: Install locked build tools
+        run: cargo install tauri-cli --version '=2.11.4' --locked
+      - run: npm --prefix ui/desktop ci
+      - name: Build frontend and core through the Tauri hook, then package the desktop
+        working-directory: apps/ordonnanz-desktop
+        run: cargo tauri build --ci --bundles ${{ matrix.bundles }} -- --locked
+      - name: Verify the local Mac app and build the installer
+        if: runner.os == 'macOS'
+        run: |
+          app=target/release/bundle/macos/ordonnanz.app
+          codesign --force --deep --sign - "$app"
+          "$app/Contents/MacOS/ordonnanz-desktop" --smoke
+          make -f packaging/macos/Makefile
+      - name: Inspect native package contents and record checksums
+        run: python .github/scripts/desktop_release.py stage ${{ matrix.system }} ${{ matrix.arch }}
+      - name: Require clean lockfile and release checks on the populated tree
+        run: git diff --exit-code -- Cargo.lock
+      - name: Scan release outputs
+        run: cargo --config 'profile.dev.package.conformance.opt-level=3' xtask release --dry-run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-${{ github.run_id }}-${{ matrix.system }}-${{ matrix.arch }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+
+  assemble:
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 .github/scripts/desktop_release.py ref
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: desktop-${{ github.run_id }}-*
+          path: candidate
+          merge-multiple: true
+      - name: Verify all eight packages before assembling the candidate
+        run: |
+          python3 .github/scripts/desktop_release.py assemble
+          cd candidate
+          sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ordonnanz-v${{ needs.source.outputs.version }}-${{ github.sha }}-unsigned
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true

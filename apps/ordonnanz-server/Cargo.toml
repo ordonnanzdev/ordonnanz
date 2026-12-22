@@ -1,0 +1,36 @@
+[package]
+name = "ordonnanz-server"
+description = "The ordonnanz server: inbounds, control plane and panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ordonnanz-server"
+path = "src/main.rs"
+
+[dev-dependencies]
+base64 = "0.22.1"
+serde_json.workspace = true
+tempfile = "3.27.0"
+tokio.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+ordonnanz-client-core.workspace = true
+ordonnanz-control.workspace = true
+ordonnanz-core.workspace = true
+ordonnanz-observe.workspace = true
+ordonnanz-protocols.workspace = true
+ordonnanz-route.workspace = true
+ordonnanz-server-core.workspace = true
+ordonnanz-transport.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,44 @@
+# Maintainer: The ordonnanz authors <maintainers@ordonnanz.invalid>
+pkgname=ordonnanz
+pkgver=@VERSION@
+pkgrel=0
+pkgdesc="Native Rust VPN client and server core"
+url="https://github.com/ordonnanzdev/ordonnanz"
+arch="x86_64 aarch64"
+license="AGPL-3.0-or-later"
+depends="iproute2 nftables openresolv ca-certificates libcap-setcap openrc"
+makedepends="cargo rust musl-dev gcc pkgconf"
+install="$pkgname.pre-install $pkgname.post-install $pkgname.pre-deinstall"
+source="$pkgname-$pkgver.tar.gz"
+builddir="$srcdir/$pkgname-$pkgver"
+sha512sums="@SHA512SUMS@"
+
+build() {
+    cd "$builddir"
+    if [ -d vendor ]; then
+        mkdir -p .cargo
+        cat > .cargo/config.toml <<'EOF'
+[source.crates-io]
+replace-with = "vendored-sources"
+[source.vendored-sources]
+directory = "vendor"
+EOF
+        cargo build --release --locked --offline -p ordonnanz-cli -p ordonnanz-daemon -p ordonnanz-helper -p ordonnanz-server -p ordonnanz-mcp
+    else
+        cargo build --release --locked -p ordonnanz-cli -p ordonnanz-daemon -p ordonnanz-helper -p ordonnanz-server -p ordonnanz-mcp
+    fi
+}
+
+package() {
+    cd "$builddir"
+    install -D -m 0755 target/release/ordonnanz "$pkgdir/usr/bin/ordonnanz"
+    install -D -m 0755 target/release/ordonnanzd "$pkgdir/usr/bin/ordonnanzd"
+    install -D -m 0755 target/release/ordonnanz-server "$pkgdir/usr/bin/ordonnanz-server"
+    install -D -m 0755 target/release/ordonnanz-mcp "$pkgdir/usr/bin/ordonnanz-mcp"
+    install -D -m 0755 target/release/ordonnanz-helper "$pkgdir/usr/libexec/ordonnanz-helper"
+    install -D -m 0755 packaging/openrc/ordonnanzd "$pkgdir/etc/init.d/ordonnanzd"
+    install -D -m 0755 packaging/openrc/ordonnanz-helper "$pkgdir/etc/init.d/ordonnanz-helper"
+    install -D -m 0644 packaging/polkit/org.ordonnanz.Helper1.policy "$pkgdir/usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy"
+    install -D -m 0644 packaging/polkit/50-ordonnanz-helper.rules "$pkgdir/usr/share/polkit-1/rules.d/50-ordonnanz-helper.rules"
+    install -D -m 0644 packaging/artifacts.json "$pkgdir/usr/share/doc/ordonnanz/artifacts.json"
+}

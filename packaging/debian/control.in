@@ -1,0 +1,12 @@
+Package: ordonnanz
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: @ARCH@
+Maintainer: The ordonnanz authors <maintainers@ordonnanz.invalid>
+Depends: libc6 (>= 2.34), iproute2, nftables
+Recommends: polkitd | policykit-1, ca-certificates, openresolv | resolvconf
+Description: VPN client and server core
+ ordonnanz provides a native Rust VPN client and server core, a persistent
+ control daemon, a privileged TUN helper, a CLI and an MCP configuration
+ interface.

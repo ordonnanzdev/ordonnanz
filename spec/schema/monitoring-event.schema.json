@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EventRecord",
+  "description": "One record in the monitoring stream.",
+  "type": "object",
+  "properties": {
+    "revision": {
+      "description": "Active profile revision when the record was produced.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "seq": {
+      "description": "Sequence number, starting at 1 and never reused.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "t": {
+      "description": "RFC 3339 timestamp; records must share one UTC offset so string order is time order.",
+      "type": "string"
+    }
+  },
+  "oneOf": [
+    {
+      "description": "A probe against an outbound finished.",
+      "type": "object",
+      "properties": {
+        "ev": {
+          "type": "string",
+          "const": "outbound.latency"
+        },
+        "ms": {
+          "description": "Round-trip time in milliseconds.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "ok": {
+          "description": "Whether the probe succeeded.",
+          "type": "boolean"
+        },
+        "tag": {
+          "description": "Outbound tag.",
+          "type": "string"
+        },
+        "url": {
+          "description": "Probe target URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ev",
+        "tag",
+        "ms",
+        "url",
+        "ok"
+      ]
+    },
+    {
+      "description": "A connection opened through an outbound.",
+      "type": "object",
+      "properties": {
+        "ev": {
+          "type": "string",
+          "const": "conn.open"
+        },
+        "host": {
+          "description": "Destination host.",
+          "type": "string"
+        },
+        "id": {
+          "description": "Connection identifier.",
+          "type": "string"
+        },
+        "outbound": {
+          "description": "Outbound tag.",
+          "type": "string"
+        },
+        "pid": {
+          "description": "Process id, when attributable.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "process": {
+          "description": "Process name, when attributable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rule": {
+          "description": "Routing rule that selected the outbound.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ev",
+        "id",
+        "outbound",
+        "rule",
+        "host"
+      ]
+    },
+    {
+      "description": "A connection closed and its traffic was accounted.",
+      "type": "object",
+      "properties": {
+        "down": {
+          "description": "Bytes downloaded.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "dur_ms": {
+          "description": "Duration in milliseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ev": {
+          "type": "string",
+          "const": "conn.close"
+        },
+        "id": {
+          "description": "Connection identifier.",
+          "type": "string"
+        },
+        "up": {
+          "description": "Bytes uploaded.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ev",
+        "id",
+        "up",
+        "down",
+        "dur_ms"
+      ]
+    },
+    {
+      "description": "A routing rule matched.",
+      "type": "object",
+      "properties": {
+        "count": {
+          "description": "Hits in this report.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ev": {
+          "type": "string",
+          "const": "rule.hit"
+        },
+        "rule": {
+          "description": "Rule identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ev",
+        "rule",
+        "count"
+      ]
+    },
+    {
+      "description": "A DNS question was answered.",
+      "type": "object",
+      "properties": {
+        "cached": {
+          "description": "Whether the answer came from cache.",
+          "type": "boolean"
+        },
+        "ev": {
+          "type": "string",
+          "const": "dns.query"
+        },
+        "ms": {
+          "description": "Time in milliseconds.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "qname": {
+          "description": "Queried name.",
+          "type": "string"
+        },
+        "server": {
+          "description": "Resolver tag.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ev",
+        "qname",
+        "server",
+        "ms",
+        "cached"
+      ]
+    },
+    {
+      "description": "The tunnel state machine changed state.",
+      "type": "object",
+      "properties": {
+        "ev": {
+          "type": "string",
+          "const": "state"
+        },
+        "from": {
+          "description": "Previous state.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the transition happened.",
+          "type": "string"
+        },
+        "to": {
+          "description": "New state.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ev",
+        "from",
+        "to",
+        "reason"
+      ]
+    },
+    {
+      "description": "A daemon control or lifecycle event mirrored for monitoring.",
+      "type": "object",
+      "properties": {
+        "detail": {
+          "description": "Short redacted event detail.",
+          "type": "string"
+        },
+        "ev": {
+          "type": "string",
+          "const": "daemon"
+        },
+        "kind": {
+          "description": "Stable event kind, for example down, settings or subscription.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ev",
+        "kind",
+        "detail"
+      ]
+    }
+  ],
+  "required": [
+    "seq",
+    "t",
+    "revision"
+  ]
+}

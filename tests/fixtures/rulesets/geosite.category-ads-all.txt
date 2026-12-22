@@ -1,0 +1,2 @@
+// synthetic ads list for bypass route probes
+domain:ads.example

@@ -1,0 +1,6 @@
+{"seq":1,"t":"2026-12-14T09:12:03+03:30","revision":12,"ev":"outbound.latency","tag":"proxy-a","ms":42,"url":"http://cp.cloudflare.com/","ok":true}
+{"seq":2,"t":"2026-12-14T09:12:04+03:30","revision":12,"ev":"conn.open","id":"c-88","outbound":"proxy-a","rule":"rule-7f3a","host":"example.com","process":"Safari","pid":912}
+{"seq":3,"t":"2026-12-14T09:12:05+03:30","revision":12,"ev":"dns.query","qname":"example.com","server":"remote","ms":31,"cached":false}
+{"seq":4,"t":"2026-12-14T09:12:06+03:30","revision":12,"ev":"rule.hit","rule":"rule-7f3a","count":1}
+{"seq":5,"t":"2026-12-14T09:12:08+03:30","revision":12,"ev":"conn.close","id":"c-88","up":18342,"down":918233,"dur_ms":4210}
+{"seq":6,"t":"2026-12-14T09:12:09+03:30","revision":13,"ev":"state","from":"running","to":"stopping","reason":"profile.switch"}

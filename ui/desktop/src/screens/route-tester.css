@@ -1,0 +1,7 @@
+.route-tester-screen { display: flex; flex-direction: column; gap: var(--space-4); }
+.route-tester-screen .log-table { min-inline-size: 560px; }
+.route-tester-outbound { display: block; min-inline-size: 0; max-inline-size: 100%; }
+.route-tester-screen .connection-metrics__grid .ui-kv { min-inline-size: 0; }
+.route-tester-form { display: grid; grid-template-columns: minmax(200px, 2fr) minmax(110px, 1fr) minmax(100px, 0.7fr) auto; gap: var(--space-3); align-items: end; }
+.route-tester-form > .ui-button { justify-self: end; }
+@media (max-width: 760px) { .route-tester-form { grid-template-columns: minmax(0, 1fr); } }

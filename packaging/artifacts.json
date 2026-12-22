@@ -1,0 +1,98 @@
+{
+  "schema": 1,
+  "name": "ordonnanz",
+  "version": "0.1.0",
+  "license": "AGPL-3.0-or-later",
+  "formats": [
+    "deb",
+    "rpm",
+    "apk",
+    "arch",
+    "nix",
+    "static"
+  ],
+  "binaries": [
+    {
+      "name": "ordonnanz",
+      "package": "ordonnanz-cli",
+      "path": "/usr/bin/ordonnanz"
+    },
+    {
+      "name": "ordonnanzd",
+      "package": "ordonnanz-daemon",
+      "path": "/usr/bin/ordonnanzd"
+    },
+    {
+      "name": "ordonnanz-server",
+      "package": "ordonnanz-server",
+      "path": "/usr/bin/ordonnanz-server"
+    },
+    {
+      "name": "ordonnanz-mcp",
+      "package": "ordonnanz-mcp",
+      "path": "/usr/bin/ordonnanz-mcp"
+    },
+    {
+      "name": "ordonnanz-helper",
+      "package": "ordonnanz-helper",
+      "path": "/usr/libexec/ordonnanz-helper"
+    }
+  ],
+  "files": [
+    {
+      "source": "packaging/polkit/org.ordonnanz.Helper1.policy",
+      "path": "/usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy",
+      "mode": "0644"
+    },
+    {
+      "source": "packaging/polkit/50-ordonnanz-helper.rules",
+      "path": "/usr/share/polkit-1/rules.d/50-ordonnanz-helper.rules",
+      "mode": "0644"
+    }
+  ],
+  "systemd_files": [
+    {
+      "source": "packaging/systemd/user/ordonnanzd.service",
+      "path": "/usr/lib/systemd/user/ordonnanzd.service",
+      "mode": "0644"
+    },
+    {
+      "source": "packaging/systemd/system/ordonnanz-helper.service",
+      "path": "/usr/lib/systemd/system/ordonnanz-helper.service",
+      "mode": "0644"
+    }
+  ],
+  "openrc_files": [
+    {
+      "source": "packaging/openrc/ordonnanzd",
+      "path": "/etc/init.d/ordonnanzd",
+      "mode": "0755"
+    },
+    {
+      "source": "packaging/openrc/ordonnanz-helper",
+      "path": "/etc/init.d/ordonnanz-helper",
+      "mode": "0755"
+    }
+  ],
+  "services": [
+    "ordonnanzd",
+    "ordonnanz-helper"
+  ],
+  "users": [
+    {
+      "name": "ordonnanz",
+      "group": "ordonnanz",
+      "system": true
+    },
+    {
+      "name": "ordonnanz-helper",
+      "group": "ordonnanz-helper",
+      "system": true
+    }
+  ],
+  "config_dirs": [
+    "/etc/ordonnanz",
+    "/var/lib/ordonnanz",
+    "/run/ordonnanz"
+  ]
+}

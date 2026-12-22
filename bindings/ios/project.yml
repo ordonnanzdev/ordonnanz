@@ -1,0 +1,53 @@
+name: Ordonnanz
+options:
+  bundleIdPrefix: dev.ordonnanz.mobile
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    DEVELOPMENT_TEAM: ""
+targets:
+  OrdonnanzTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Tunnel
+        excludes:
+          - Info.plist
+          - OrdonnanzTunnel.entitlements
+      - path: Shared
+      - path: FFI
+      - path: ../generated/swift/ordonnanz_mobile.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ordonnanz.mobile.tunnel
+        INFOPLIST_FILE: Tunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Tunnel/OrdonnanzTunnel.entitlements
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/FFI"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        PRODUCT_NAME: OrdonnanzTunnel
+  Ordonnanz:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+          - Ordonnanz.entitlements
+      - path: Shared
+      - path: FFI
+      - path: ../generated/swift/ordonnanz_mobile.swift
+    dependencies:
+      - target: OrdonnanzTunnel
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ordonnanz.mobile
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/Ordonnanz.entitlements
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/FFI"
+        PRODUCT_NAME: Ordonnanz

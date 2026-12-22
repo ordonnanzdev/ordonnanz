@@ -1,0 +1,28 @@
+[package]
+name = "ordonnanz-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ordonnanz-config = { path = "../crates/ordonnanz-config" }
+ordonnanz-core = { path = "../crates/ordonnanz-core" }
+ordonnanz-protocols = { path = "../crates/ordonnanz-protocols" }
+
+[[bin]]
+name = "jsonc"
+path = "fuzz_targets/jsonc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol_frames"
+path = "fuzz_targets/protocol_frames.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,29 @@
+# source: builtin-ads-trackers
+# licence: AGPL-3.0-or-later
+! Curated seed for the ads-trackers blocklist profile.
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+||googletagservices.com^
+||amazon-adsystem.com^
+||adnxs.com^
+||adsrvr.org^
+||pubmatic.com^
+||rubiconproject.com^
+||openx.net^
+||criteo.com^
+||criteo.net^
+||taboola.com^
+||outbrain.com^
+||scorecardresearch.com^
+||quantserve.com^
+||moatads.com^
+||adsafeprotected.com^
+||advertising.com^
+||ads.linkedin.com^
+||ads.twitter.com^
+||analytics.twitter.com^
+||adservice.google.com^
+||pagead2.googlesyndication.com^
+||google-analytics.com^
+||connect.facebook.net^

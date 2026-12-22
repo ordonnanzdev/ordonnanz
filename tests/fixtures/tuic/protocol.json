@@ -1,0 +1,50 @@
+{
+  "version": 5,
+  "uuid": "00112233445566778899aabbccddeeff",
+  "token": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "commands": {
+    "authenticate_hex": "050000112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "connect_domain_hex": "0501000b6578616d706c652e636f6d01bb",
+    "connect_ipv4_hex": "050101cb0071070035",
+    "connect_ipv6_hex": "05010220010db800000000000000000000000101bb",
+    "packet_single_hex": "05020001000101000005000b6578616d706c652e636f6d005068656c6c6f",
+    "packet_fragment_first_hex": "050200071234020000030006612e746573740035616263",
+    "packet_fragment_second_hex": "05020007123402010002ff6465",
+    "dissociate_hex": "05030102",
+    "heartbeat_hex": "0504"
+  },
+  "fragment": {
+    "assoc_id": 7,
+    "packet_id": 4660,
+    "address": {
+      "type": "domain",
+      "host": "a.test",
+      "port": 53
+    },
+    "payload_hex": "61626364656667",
+    "max_payload": 3,
+    "fragments": [
+      {
+        "frag_id": 0,
+        "frag_total": 3,
+        "size": 3,
+        "addr_none": false,
+        "payload_hex": "616263"
+      },
+      {
+        "frag_id": 1,
+        "frag_total": 3,
+        "size": 3,
+        "addr_none": true,
+        "payload_hex": "646566"
+      },
+      {
+        "frag_id": 2,
+        "frag_total": 3,
+        "size": 1,
+        "addr_none": true,
+        "payload_hex": "67"
+      }
+    ]
+  }
+}

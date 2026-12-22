@@ -1,0 +1,2897 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ordonnanz control API",
+    "description": "Clients, generations, stats and health for the ordonnanz server. Every endpoint except /healthz, /metrics and /sub/{sub_id} needs a bearer token with the read or write scope.",
+    "license": {
+      "name": "AGPL-3.0-or-later",
+      "identifier": "AGPL-3.0-or-later"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/login": {
+      "post": {
+        "tags": [],
+        "summary": "Exchange an API token for an HttpOnly session cookie and CSRF token.",
+        "operationId": "login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/api/logout": {
+      "post": {
+        "tags": [],
+        "summary": "Revoke the current cookie session and clear the cookie.",
+        "operationId": "logout",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogoutResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/me": {
+      "get": {
+        "tags": [],
+        "summary": "Current authentication identity and session expiry.",
+        "operationId": "me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/accounting/export": {
+      "get": {
+        "tags": [],
+        "summary": "Export per-user accounting samples as raw, hourly or daily series.",
+        "operationId": "accounting_export",
+        "parameters": [
+          {
+            "name": "window",
+            "in": "query",
+            "description": "raw (default), hour or day",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "inclusive lower bound on sampled_at",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "inclusive upper bound on sampled_at",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountingExportView"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/clients": {
+      "get": {
+        "tags": [],
+        "summary": "List clients.",
+        "operationId": "list_clients",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ClientView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [],
+        "summary": "Create a client.",
+        "operationId": "create_client",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateClientRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientView"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/clients/{email}": {
+      "put": {
+        "tags": [],
+        "summary": "Replace a client's limits and enabled state.",
+        "operationId": "update_client",
+        "parameters": [
+          {
+            "name": "email",
+            "in": "path",
+            "description": "client email",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateClientRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientView"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [],
+        "summary": "Delete a client.",
+        "operationId": "delete_client",
+        "parameters": [
+          {
+            "name": "email",
+            "in": "path",
+            "description": "client email",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/clients/{email}/rotate": {
+      "post": {
+        "tags": [],
+        "summary": "Rotate a client's credential. The new secret is never returned; the subscription link\nreflects it on the next fetch.",
+        "operationId": "rotate_client",
+        "parameters": [
+          {
+            "name": "email",
+            "in": "path",
+            "description": "client email",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/generations/current": {
+      "get": {
+        "tags": [],
+        "summary": "The generation the server is running.",
+        "operationId": "current_generation",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerationView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/generations/{id}/activate": {
+      "post": {
+        "tags": [],
+        "summary": "Make an existing generation current.",
+        "operationId": "activate_generation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "generation id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerationView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/inbounds": {
+      "get": {
+        "tags": [],
+        "summary": "List inbounds.",
+        "operationId": "list_inbounds",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/InboundView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [],
+        "summary": "Create an inbound.",
+        "operationId": "create_inbound",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateInboundRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundView"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/inbounds/{tag}": {
+      "delete": {
+        "tags": [],
+        "summary": "Delete an inbound and its clients.",
+        "operationId": "delete_inbound",
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "description": "inbound tag",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/routing": {
+      "get": {
+        "tags": [],
+        "summary": "Read the active server routing policy.",
+        "operationId": "get_routing",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [],
+        "summary": "Validate, store and atomically apply a server routing policy.",
+        "operationId": "update_routing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutingPolicy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingView"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/routing/balancers": {
+      "get": {
+        "tags": [],
+        "summary": "Read active server balancers without advancing their selection state.",
+        "operationId": "get_server_balancers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerBalancerStatusView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/stats": {
+      "get": {
+        "tags": [],
+        "summary": "Inbound counters. An empty list means the engine is not running in this process.",
+        "operationId": "stats",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/InboundStatsView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/stats/clients": {
+      "get": {
+        "tags": [],
+        "summary": "Per-client counters. Clients appear once they have authenticated at least one connection.",
+        "operationId": "client_stats",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ClientStatsView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/stats/online": {
+      "get": {
+        "tags": [],
+        "summary": "Clients with at least one active authenticated connection right now.",
+        "operationId": "online_clients",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/OnlineClientView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": [],
+        "summary": "Liveness probe. This endpoint needs no token.",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": [],
+        "summary": "Prometheus scrape endpoint. It exposes counters only, never client secrets.",
+        "operationId": "metrics",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; version=0.0.4": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/sub/{sub_id}": {
+      "get": {
+        "tags": [],
+        "summary": "Public subscription feed. The subscription id in the path is the capability; no bearer\ntoken is needed because client applications cannot hold one.",
+        "operationId": "subscription_feed",
+        "parameters": [
+          {
+            "name": "sub_id",
+            "in": "path",
+            "description": "subscription identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "plain, base64 (default) or clash",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "host",
+            "in": "query",
+            "description": "host to advertise for wildcard inbounds",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AccountingExportView": {
+        "type": "object",
+        "description": "Accounting series export response.",
+        "required": [
+          "window",
+          "series"
+        ],
+        "properties": {
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Inclusive lower bound applied, when given."
+          },
+          "series": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountingPointView"
+            },
+            "description": "Per-user series in deterministic `(email, sampled_at)` order."
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Inclusive upper bound applied, when given."
+          },
+          "window": {
+            "type": "string",
+            "description": "Aggregation window (`raw`, `hour` or `day`)."
+          }
+        }
+      },
+      "AccountingPointView": {
+        "type": "object",
+        "description": "One accounting export point.",
+        "required": [
+          "email",
+          "sampled_at",
+          "up_bytes",
+          "down_bytes"
+        ],
+        "properties": {
+          "down_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes from targets to the client.",
+            "minimum": 0
+          },
+          "email": {
+            "type": "string",
+            "description": "Client email."
+          },
+          "sampled_at": {
+            "type": "string",
+            "description": "Sample timestamp or window key."
+          },
+          "up_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes from the client to targets.",
+            "minimum": 0
+          }
+        }
+      },
+      "ClientStatsView": {
+        "type": "object",
+        "description": "One client's counters, as the API reports them.",
+        "required": [
+          "inbound_tag",
+          "email",
+          "bytes_up",
+          "bytes_down",
+          "connections"
+        ],
+        "properties": {
+          "bytes_down": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes from targets to the client.",
+            "minimum": 0
+          },
+          "bytes_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes from the client to targets.",
+            "minimum": 0
+          },
+          "connections": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Authenticated connections.",
+            "minimum": 0
+          },
+          "email": {
+            "type": "string",
+            "description": "Client email."
+          },
+          "inbound_tag": {
+            "type": "string",
+            "description": "Inbound tag the client belongs to."
+          }
+        }
+      },
+      "ClientView": {
+        "type": "object",
+        "description": "A client as the API exposes it. The secret is deliberately absent.",
+        "required": [
+          "email",
+          "inbound_id",
+          "subscription_id",
+          "enabled",
+          "used_bytes",
+          "total_bytes",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Creation time, Unix seconds."
+          },
+          "email": {
+            "type": "string",
+            "description": "Unique email."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the client may connect."
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Expiry time, Unix seconds; absent means never."
+          },
+          "inbound_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Inbound the client belongs to."
+          },
+          "ip_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Maximum distinct source addresses active at once; absent means unlimited.",
+            "minimum": 0
+          },
+          "subscription_id": {
+            "type": "string",
+            "description": "Subscription identifier used by `/sub/{sub_id}`."
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Traffic allowance in bytes; `0` means unlimited.",
+            "minimum": 0
+          },
+          "used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Traffic recorded so far, in bytes.",
+            "minimum": 0
+          }
+        }
+      },
+      "CreateClientRequest": {
+        "type": "object",
+        "description": "A request to create a client.",
+        "required": [
+          "email",
+          "inbound_id"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "description": "Unique email."
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Expiry time, Unix seconds; absent means never."
+          },
+          "inbound_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Inbound the client belongs to."
+          },
+          "ip_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Maximum distinct source addresses active at once; absent means unlimited.",
+            "minimum": 0
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Credential; omitted means a generated 128-bit hex secret."
+          },
+          "total_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Traffic allowance in bytes; `0` or absent means unlimited.",
+            "minimum": 0
+          }
+        }
+      },
+      "CreateInboundRequest": {
+        "type": "object",
+        "description": "A request to create an inbound.",
+        "required": [
+          "tag",
+          "protocol"
+        ],
+        "properties": {
+          "listen": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Address to bind."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Port to bind.",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Protocol, for example `vless`."
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Shared credential for the inbound; stored but never returned."
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InboundSettings",
+                "description": "Protocol-specific settings, for example the Shadowsocks method."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tag": {
+            "type": "string",
+            "description": "Unique tag."
+          }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "description": "The uniform error envelope.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail",
+            "description": "The failure."
+          }
+        }
+      },
+      "ErrorDetail": {
+        "type": "object",
+        "description": "The failure itself.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Stable machine code, for example `client_exists`."
+          },
+          "message": {
+            "type": "string",
+            "description": "One line a human can act on."
+          }
+        }
+      },
+      "GenerationView": {
+        "type": "object",
+        "description": "A configuration generation.",
+        "required": [
+          "id",
+          "created_at",
+          "current"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Creation time, Unix seconds."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether the server is running this generation."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Generation identifier."
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "description": "Liveness answer.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "Always `ok` when the process is serving."
+          }
+        }
+      },
+      "InboundSettings": {
+        "type": "object",
+        "description": "Per-protocol inbound settings, stored as one JSON column.\n\nOnly the fields the application queries or the share-link encoder needs are typed;\n`method` names the AEAD for Shadowsocks 2022 and is ignored by other protocols.",
+        "properties": {
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Shadowsocks 2022 method, for example `2022-blake3-aes-128-gcm`."
+          },
+          "tls": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InboundTlsSettings",
+                "description": "Optional TLS transport for a Trojan listener."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "InboundStatsView": {
+        "type": "object",
+        "description": "One inbound's counters, as the API reports them.",
+        "required": [
+          "tag",
+          "bytes_up",
+          "bytes_down",
+          "connections",
+          "rejected"
+        ],
+        "properties": {
+          "bytes_down": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes from targets to clients.",
+            "minimum": 0
+          },
+          "bytes_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes from clients to targets.",
+            "minimum": 0
+          },
+          "connections": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Authenticated connections.",
+            "minimum": 0
+          },
+          "rejected": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rejected connections.",
+            "minimum": 0
+          },
+          "tag": {
+            "type": "string",
+            "description": "Inbound tag."
+          }
+        }
+      },
+      "InboundTlsKeyKind": {
+        "type": "string",
+        "description": "File encoding of the server certificate's signing credential.",
+        "enum": [
+          "ed25519",
+          "ecdsa_p256",
+          "ml_dsa65"
+        ]
+      },
+      "InboundTlsSettings": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "TLS using a configured DER certificate chain and its signing credential.",
+            "required": [
+              "certificate_chain",
+              "signing_key",
+              "key_kind",
+              "mode"
+            ],
+            "properties": {
+              "certificate_chain": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Credential-directory file names for the DER certificates, leaf first."
+              },
+              "key_kind": {
+                "$ref": "#/components/schemas/InboundTlsKeyKind",
+                "description": "Private signing key format."
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "certificate"
+                ]
+              },
+              "require_hybrid": {
+                "type": "boolean",
+                "description": "Require X25519MLKEM768 before accepting application traffic."
+              },
+              "signing_key": {
+                "type": "string",
+                "description": "Credential-directory file name for the private signing key."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "REALITY listener with opaque fallback for unauthenticated connections.",
+            "required": [
+              "private_key",
+              "short_ids",
+              "server_names",
+              "fallback",
+              "mode"
+            ],
+            "properties": {
+              "fallback": {
+                "type": "string",
+                "description": "Fallback socket address for unauthenticated input."
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "reality"
+                ]
+              },
+              "pqv_key": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Optional credential-directory file containing a 32-byte ML-DSA-65 seed."
+              },
+              "private_key": {
+                "type": "string",
+                "description": "Credential-directory file name for the 32-byte X25519 private key."
+              },
+              "require_hybrid": {
+                "type": "boolean",
+                "description": "Require X25519MLKEM768 before accepting application traffic."
+              },
+              "server_names": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "DNS names allowed in the client SNI extension."
+              },
+              "short_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Accepted short IDs in hexadecimal."
+              }
+            }
+          }
+        ],
+        "description": "TLS credentials and transport policy for a server listener."
+      },
+      "InboundView": {
+        "type": "object",
+        "description": "An inbound as the API exposes it.",
+        "required": [
+          "id",
+          "tag",
+          "protocol",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Creation time, Unix seconds."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Row identifier, which clients reference."
+          },
+          "listen": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Bound address, when one is set."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Bound port, when one is set.",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Protocol, for example `vless`."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Unique tag."
+          }
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "description": "Request to exchange an API token for a cookie-backed login session.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "remember": {
+            "type": "boolean",
+            "description": "Extend the session lifetime to 30 days instead of 12 hours."
+          },
+          "token": {
+            "type": "string",
+            "description": "API token secret created with `ordonnanz-server token create`."
+          }
+        }
+      },
+      "LoginResponse": {
+        "type": "object",
+        "description": "Login response: the cookie is set via Set-Cookie and the CSRF token is returned here.",
+        "required": [
+          "token_name",
+          "scopes",
+          "expires_at",
+          "csrf_token"
+        ],
+        "properties": {
+          "csrf_token": {
+            "type": "string",
+            "description": "CSRF token required in `X-CSRF-Token` for cookie-authenticated mutations."
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Session expiry time, Unix seconds."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Scopes the session carries."
+          },
+          "token_name": {
+            "type": "string",
+            "description": "Token name the session was created from."
+          }
+        }
+      },
+      "LogoutResponse": {
+        "type": "object",
+        "description": "Logout response.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "Always `logged_out`."
+          }
+        }
+      },
+      "MeView": {
+        "type": "object",
+        "description": "Current authentication identity for `/api/me`.",
+        "required": [
+          "token_name",
+          "scopes",
+          "session"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Session expiry when authenticated by cookie."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Scopes carried by the token."
+          },
+          "session": {
+            "type": "boolean",
+            "description": "Whether authentication used a cookie session rather than a bearer token."
+          },
+          "token_name": {
+            "type": "string",
+            "description": "Token name."
+          }
+        }
+      },
+      "OnlineClientView": {
+        "type": "object",
+        "description": "One client with active authenticated connections, as the API reports them.",
+        "required": [
+          "inbound_tag",
+          "email",
+          "active_connections"
+        ],
+        "properties": {
+          "active_connections": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Active authenticated connections right now.",
+            "minimum": 0
+          },
+          "email": {
+            "type": "string",
+            "description": "Client email."
+          },
+          "inbound_tag": {
+            "type": "string",
+            "description": "Inbound tag the client belongs to."
+          }
+        }
+      },
+      "OutboundTlsStatus": {
+        "type": "object",
+        "description": "Evidence from the last successful TLS handshake on a named outbound.",
+        "required": [
+          "outbound",
+          "key_exchange",
+          "reality_pqv_verified"
+        ],
+        "properties": {
+          "key_exchange": {
+            "$ref": "#/components/schemas/TlsKeyExchangeStatus",
+            "description": "The authenticated key exchange selected by the peer."
+          },
+          "outbound": {
+            "type": "string",
+            "description": "Outbound name in the active profile."
+          },
+          "reality_pqv_verified": {
+            "type": "boolean",
+            "description": "Whether REALITY ML-DSA-65 authentication also verified."
+          }
+        }
+      },
+      "PostQuantumAuthentication": {
+        "type": "string",
+        "description": "Peer authentication observed independently of key establishment.",
+        "enum": [
+          "post_quantum",
+          "classical",
+          "symmetric_psk",
+          "none",
+          "unknown"
+        ]
+      },
+      "PostQuantumKeyExchange": {
+        "type": "string",
+        "description": "Key establishment observed on the managed path.",
+        "enum": [
+          "hybrid",
+          "classical",
+          "symmetric_psk",
+          "none",
+          "unknown"
+        ]
+      },
+      "PostQuantumPolicy": {
+        "type": "string",
+        "description": "Effective policy for managed outbound key exchange.",
+        "enum": [
+          "warn",
+          "require"
+        ]
+      },
+      "PostQuantumStatus": {
+        "type": "object",
+        "description": "Sanitized post-quantum status for an active managed connection.",
+        "required": [
+          "key_exchange",
+          "authentication",
+          "policy"
+        ],
+        "properties": {
+          "authentication": {
+            "$ref": "#/components/schemas/PostQuantumAuthentication",
+            "description": "How the peer proved its identity, independent of key exchange."
+          },
+          "downgraded": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether a hybrid offer resulted in a classical exchange, when observed."
+          },
+          "key_exchange": {
+            "$ref": "#/components/schemas/PostQuantumKeyExchange",
+            "description": "Key establishment as observed for the managed route."
+          },
+          "policy": {
+            "$ref": "#/components/schemas/PostQuantumPolicy",
+            "description": "Policy applied when activating this connection."
+          },
+          "protocol": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Canonical protocol name when the route has one."
+          }
+        }
+      },
+      "RoutingAction": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Send the flow to a named outbound tag such as `direct`.",
+            "required": [
+              "outbound",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "route"
+                ]
+              },
+              "outbound": {
+                "type": "string",
+                "description": "Outbound tag."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Exit through a named egress.",
+            "required": [
+              "egress",
+              "kind"
+            ],
+            "properties": {
+              "egress": {
+                "type": "string",
+                "description": "Egress tag."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "egress"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Let a balancer select a member.",
+            "required": [
+              "tag",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "balancer"
+                ]
+              },
+              "tag": {
+                "type": "string",
+                "description": "Balancer tag."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Close the connection without dialing.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "reject"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "What a matching server routing rule does."
+      },
+      "RoutingBalancer": {
+        "type": "object",
+        "description": "A named balancer group.",
+        "required": [
+          "tag",
+          "strategy"
+        ],
+        "properties": {
+          "fallback": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Outbound used when no member is eligible."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exact member outbound tags in preference order. Use this or selector."
+          },
+          "selector": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Case-sensitive outbound prefixes, resolved in declaration order. Use this or members."
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingLeastLoad",
+                "description": "Optional thresholds and costs for the least-load strategy."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/RoutingStrategy",
+            "description": "Selection strategy."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Stable tag rules reference."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RoutingBurstProbe": {
+        "type": "object",
+        "description": "Destination and sampling settings for the burst observatory.",
+        "required": [
+          "destination"
+        ],
+        "properties": {
+          "destination": {
+            "type": "string",
+            "description": "HTTP or HTTPS destination reached through each outbound."
+          },
+          "http_method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTP method, GET or HEAD."
+          },
+          "interval": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pause between rounds."
+          },
+          "sampling": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Maximum attempts retained per outbound, between 1 and 1024.",
+            "minimum": 0
+          },
+          "timeout": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Deadline per attempt."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RoutingEgress": {
+        "type": "object",
+        "description": "A named egress entry.",
+        "required": [
+          "tag"
+        ],
+        "properties": {
+          "interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Interface name bound by the server dialer where the OS supports it."
+          },
+          "mark": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Firewall mark applied on Linux (SO_MARK); unsupported elsewhere.",
+            "minimum": 0
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Source address to bind outgoing connections to."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Egress tag referenced by rules."
+          }
+        }
+      },
+      "RoutingLeastLoad": {
+        "type": "object",
+        "description": "Optional limits for deciding which observed outbounds are stable enough.",
+        "properties": {
+          "baselines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exclusive thresholds for RTT deviation, such as [\"50ms\", \"150ms\"]."
+          },
+          "costs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutingOutboundCost"
+            },
+            "description": "Outbound ranking adjustments in first-match order."
+          },
+          "expected": {
+            "type": "integer",
+            "description": "Preferred size of the selection pool.",
+            "minimum": 0
+          },
+          "max_rtt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Latest RTT limit, such as \"1s\". Zero disables the limit."
+          },
+          "tolerance": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Maximum fraction of failed probes. Zero disables the limit."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RoutingNetwork": {
+        "type": "string",
+        "description": "Transport a routing rule applies to.",
+        "enum": [
+          "tcp",
+          "udp"
+        ]
+      },
+      "RoutingObservatory": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Keep the latest attempt for each outbound.",
+            "required": [
+              "subject_selector",
+              "probe_url",
+              "mode"
+            ],
+            "properties": {
+              "enable_concurrency": {
+                "type": "boolean",
+                "description": "Allow up to eight concurrent attempts."
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "background"
+                ]
+              },
+              "probe_interval": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Pause between rounds, such as \"10s\"."
+              },
+              "probe_url": {
+                "type": "string",
+                "description": "HTTP or HTTPS destination reached through each outbound."
+              },
+              "subject_selector": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Case-sensitive prefixes of outbound tags to probe."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Keep a bounded window of attempts for each outbound.",
+            "required": [
+              "subject_selector",
+              "probe",
+              "mode"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "burst"
+                ]
+              },
+              "probe": {
+                "$ref": "#/components/schemas/RoutingBurstProbe",
+                "description": "Destination and sampling settings."
+              },
+              "subject_selector": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Case-sensitive prefixes of outbound tags to probe."
+              }
+            }
+          }
+        ],
+        "description": "Active outbound probes configured in a server routing policy."
+      },
+      "RoutingOutbound": {
+        "type": "object",
+        "description": "A named server outbound tag usable by route rules and balancer members.",
+        "required": [
+          "tag"
+        ],
+        "properties": {
+          "interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Fixed interface name to bind before dialing."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RoutingOutboundKind",
+            "description": "Outbound transport kind."
+          },
+          "mark": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Fixed Linux firewall mark to apply before dialing.",
+            "minimum": 0
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Fixed source address to bind before dialing."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Unique outbound tag; direct is reserved for the built-in dialer."
+          }
+        }
+      },
+      "RoutingOutboundCost": {
+        "type": "object",
+        "description": "Adjust how least-load ranks outbounds whose tags match a pattern.",
+        "required": [
+          "match"
+        ],
+        "properties": {
+          "match": {
+            "type": "string",
+            "description": "Tag substring or regular expression to match."
+          },
+          "regexp": {
+            "type": "boolean",
+            "description": "Interpret the match as a regular expression when enabled."
+          },
+          "value": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Higher values penalize the outbound. Zero derives the weight from the match."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RoutingOutboundKind": {
+        "type": "string",
+        "description": "Server outbound transport kind; only direct is implemented.",
+        "enum": [
+          "direct"
+        ]
+      },
+      "RoutingPolicy": {
+        "type": "object",
+        "description": "The server routing policy document accepted and returned by the control API.",
+        "properties": {
+          "balancers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutingBalancer"
+            },
+            "description": "Named balancers referenced by rules."
+          },
+          "egresses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutingEgress"
+            },
+            "description": "Named egresses referenced by rules."
+          },
+          "final_action": {
+            "$ref": "#/components/schemas/RoutingAction",
+            "description": "Action when no rule matches; defaults to `route` with outbound `direct`."
+          },
+          "observatory": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingObservatory",
+                "description": "Optional per-outbound active probing."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outbounds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutingOutbound"
+            },
+            "description": "Named server outbounds; direct is always built in and cannot be redefined."
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RoutingRule"
+            },
+            "description": "Rules in evaluation order."
+          }
+        }
+      },
+      "RoutingRule": {
+        "type": "object",
+        "description": "One server routing rule; empty conditions match everything.",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/RoutingAction",
+            "description": "Action on a match."
+          },
+          "cidrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Destination CIDRs."
+          },
+          "domain_suffixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Hostname suffixes matched on label boundaries."
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exact hostnames."
+          },
+          "inbounds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Inbound tags the rule applies to; empty means any inbound."
+          },
+          "network": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoutingNetwork",
+                "description": "Transport, when the rule is limited to one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Client emails the rule applies to; empty means any user."
+          }
+        }
+      },
+      "RoutingStrategy": {
+        "type": "string",
+        "description": "How a balancer selects among healthy members.",
+        "enum": [
+          "round_robin",
+          "failover",
+          "random",
+          "least_ping",
+          "least_load"
+        ]
+      },
+      "RoutingView": {
+        "type": "object",
+        "description": "The active server routing policy.",
+        "required": [
+          "generation",
+          "policy"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Active generation; 0 before the first stored update.",
+            "minimum": 0
+          },
+          "policy": {
+            "$ref": "#/components/schemas/RoutingPolicy",
+            "description": "Active policy document."
+          },
+          "updated_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last save time, Unix seconds; absent when no policy has been stored."
+          }
+        }
+      },
+      "SecuritySettings": {
+        "type": "object",
+        "description": "Per-user connection security defaults and guide visibility.",
+        "properties": {
+          "dismissed_tips": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Stable tip IDs suppressed by this user. Future IDs survive a settings backup.",
+            "default": [],
+            "uniqueItems": true
+          },
+          "post_quantum_policy": {
+            "$ref": "#/components/schemas/PostQuantumPolicy",
+            "description": "Default connection policy. Require in the profile or settings takes precedence.",
+            "default": "warn"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SecurityTipUpdate": {
+        "type": "object",
+        "description": "Update the visibility of one security tip atomically.",
+        "required": [
+          "id",
+          "dismissed"
+        ],
+        "properties": {
+          "dismissed": {
+            "type": "boolean",
+            "description": "Hide the tip when true, or show it again when false."
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable ID of the tip shown in one section."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ServerBalancerGroupView": {
+        "type": "object",
+        "description": "Resolved configuration and active probes for a server balancer.",
+        "required": [
+          "tag",
+          "strategy",
+          "members"
+        ],
+        "properties": {
+          "fallback": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Configured backup outbound, when present."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerBalancerMemberView"
+            },
+            "description": "Member health in selection order."
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/RoutingStrategy",
+            "description": "Selection strategy."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Group tag."
+          }
+        }
+      },
+      "ServerBalancerMemberView": {
+        "type": "object",
+        "description": "Read-only health for one member of a server balancer group.",
+        "required": [
+          "tag",
+          "health"
+        ],
+        "properties": {
+          "age_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Age of the last probe report.",
+            "minimum": 0
+          },
+          "failures": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of failed attempts in the fresh rolling sample.",
+            "minimum": 0
+          },
+          "health": {
+            "$ref": "#/components/schemas/ServerProbeHealth",
+            "description": "Latest probe health."
+          },
+          "latency_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Latest successful latency when the report is fresh.",
+            "minimum": 0
+          },
+          "samples": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of attempts in the fresh rolling sample.",
+            "minimum": 0
+          },
+          "tag": {
+            "type": "string",
+            "description": "Concrete outbound tag."
+          }
+        }
+      },
+      "ServerBalancerStatusView": {
+        "type": "object",
+        "description": "Active server balancer state.",
+        "required": [
+          "generation",
+          "groups"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Live routing generation, zero before any update.",
+            "minimum": 0
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerBalancerGroupView"
+            },
+            "description": "Active balancer groups in tag order."
+          }
+        }
+      },
+      "ServerProbeHealth": {
+        "type": "string",
+        "description": "Health of a concrete outbound in the active routing generation.",
+        "enum": [
+          "unmonitored",
+          "pending",
+          "healthy",
+          "unreachable",
+          "stale"
+        ]
+      },
+      "StatusResponse": {
+        "type": "object",
+        "description": "Current daemon state.",
+        "required": [
+          "state",
+          "bytes_up",
+          "bytes_down",
+          "generation"
+        ],
+        "properties": {
+          "active_connections": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of currently open local-proxy connections.",
+            "minimum": 0
+          },
+          "bytes_down": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes downloaded in the current connection session (reset on each connect).",
+            "minimum": 0
+          },
+          "bytes_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes uploaded in the current connection session (reset on each connect).",
+            "minimum": 0
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Active runtime configuration generation.",
+            "minimum": 0
+          },
+          "last_exit_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last run ended, when it did."
+          },
+          "last_profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Most recently connected profile name, retained after disconnect and restart."
+          },
+          "lifetime_bytes_down": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative bytes downloaded across every connection session.",
+            "minimum": 0
+          },
+          "lifetime_bytes_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative bytes uploaded across every connection session.",
+            "minimum": 0
+          },
+          "post_quantum": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PostQuantumStatus",
+                "description": "Sanitized key establishment and authentication for the active managed path."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Active profile name, when any."
+          },
+          "resolver": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Local resolver identity, when bound."
+          },
+          "since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds when the current state began."
+          },
+          "startup_stage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Current startup operation, present only while the daemon is starting."
+          },
+          "state": {
+            "type": "string",
+            "description": "Lifecycle state: `idle`, `starting`, `active`, `stopping` or `error`."
+          },
+          "tls_negotiations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OutboundTlsStatus"
+            },
+            "description": "Last authenticated TLS negotiation for each observed outbound in the active session."
+          }
+        }
+      },
+      "TlsKeyExchangeStatus": {
+        "type": "string",
+        "description": "Key exchange observed for an outbound TLS handshake.",
+        "enum": [
+          "classical",
+          "hybrid"
+        ]
+      },
+      "UpdateClientRequest": {
+        "type": "object",
+        "description": "A request to replace a client's limits and enabled state.",
+        "required": [
+          "total_bytes",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the client may connect."
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Expiry time, Unix seconds; absent means never."
+          },
+          "ip_limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Maximum distinct source addresses active at once; absent means unlimited.",
+            "minimum": 0
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Traffic allowance in bytes; `0` means unlimited.",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearer_auth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "opaque"
+      }
+    }
+  }
+}

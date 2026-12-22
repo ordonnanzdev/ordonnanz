@@ -1,0 +1,31 @@
+{
+  "records": [
+    {
+      "seq": 1,
+      "at": "2026-12-14T09:00:00+00:00",
+      "kind": "category.enable",
+      "actor": "profile:default",
+      "detail": "ads: off -> on (list ads-2026-12-14)",
+      "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "hash": "46114ec0980a7fb1c6f3e53c326fa673c37533cff47ac3712b32cc62feb43aca"
+    },
+    {
+      "seq": 2,
+      "at": "2026-12-14T09:05:00+00:00",
+      "kind": "allow.add",
+      "actor": "user:demo",
+      "detail": "suffix good.example",
+      "prev_hash": "46114ec0980a7fb1c6f3e53c326fa673c37533cff47ac3712b32cc62feb43aca",
+      "hash": "99af7db685d4ef5fa8b7c59b48c6dd4ed75a969a66cc83dd65451f87ebb95590"
+    },
+    {
+      "seq": 3,
+      "at": "2026-12-14T10:00:00+00:00",
+      "kind": "category.disable",
+      "actor": "user:demo",
+      "detail": "telemetry: on -> off",
+      "prev_hash": "99af7db685d4ef5fa8b7c59b48c6dd4ed75a969a66cc83dd65451f87ebb95590",
+      "hash": "d6327a75bd320cb2375d450c26d2037dd4b78961df08773b1ccb8e71b910b4d7"
+    }
+  ]
+}

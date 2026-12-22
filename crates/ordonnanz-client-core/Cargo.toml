@@ -1,0 +1,39 @@
+[package]
+name = "ordonnanz-client-core"
+description = "The client engine: TUN flow path, profiles, probes and the platform trait."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+ordonnanz-testkit.workspace = true
+quinn.workspace = true
+
+[dependencies]
+ordonnanz-core.workspace = true
+ordonnanz-dns.workspace = true
+ordonnanz-route.workspace = true
+ordonnanz-transport.workspace = true
+ordonnanz-protocols.workspace = true
+base64 = "0.22"
+bytes.workspace = true
+getrandom.workspace = true
+h3 = "=0.0.8"
+h3-quinn = "=0.0.10"
+http.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smoltcp.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

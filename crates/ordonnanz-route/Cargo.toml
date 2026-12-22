@@ -1,0 +1,25 @@
+[package]
+name = "ordonnanz-route"
+description = "The routing engine shared by client and server: rule model, matcher, rule-sets and trace."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+ed25519-dalek.workspace = true
+fastrand.workspace = true
+flate2.workspace = true
+ipnet.workspace = true
+ordonnanz-core.workspace = true
+regex.workspace = true
+sha2.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

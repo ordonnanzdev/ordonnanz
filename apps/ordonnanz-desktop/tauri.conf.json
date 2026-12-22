@@ -1,0 +1,141 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ordonnanz",
+  "version": "0.1.0",
+  "identifier": "org.ordonnanz.desktop",
+  "build": {
+    "beforeDevCommand": {
+      "script": "npm --prefix ui/desktop run dev",
+      "cwd": "../.."
+    },
+    "devUrl": "http://localhost:4180",
+    "beforeBuildCommand": {
+      "script": "npm --prefix ui/desktop run build && cargo build --locked --release -p ordonnanz-cli -p ordonnanz-daemon -p ordonnanz-helper -p ordonnanz-mcp -p ordonnanz-server",
+      "cwd": "../.."
+    },
+    "frontendDist": "../../ui/desktop/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ordonnanz",
+        "width": 1120,
+        "height": 760,
+        "minWidth": 360,
+        "minHeight": 520,
+        "visible": false,
+        "decorations": true,
+        "resizable": true,
+        "maximizable": true,
+        "minimizable": true,
+        "closable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app",
+      "dmg",
+      "deb",
+      "rpm"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "category": "Utility",
+    "shortDescription": "Private VPN client for the ordonnanz core",
+    "copyright": "© 2026 ordonnanz authors",
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "files": {
+        "PlugIns/OrdonnanzWidgets.appex": "./macos/Widgets/.build/OrdonnanzWidgets.appex",
+        "Library/SystemExtensions/org.ordonnanz.desktop.packet-tunnel.systemextension": "./macos/NetworkExtension/.build/OrdonnanzPacketTunnel.systemextension",
+        "MacOS/ordonnanz": "../../target/release/ordonnanz",
+        "MacOS/ordonnanzd": "../../target/release/ordonnanzd",
+        "MacOS/ordonnanz-helper": "../../target/release/ordonnanz-helper",
+        "MacOS/ordonnanz-server": "../../target/release/ordonnanz-server",
+        "MacOS/ordonnanz-mcp": "../../target/release/ordonnanz-mcp"
+      },
+      "entitlements": "./macos/ordonnanz-desktop.entitlements"
+    },
+    "linux": {
+      "deb": {
+        "section": "net",
+        "priority": "optional",
+        "desktopTemplate": "linux/ordonnanz.desktop.hbs",
+        "depends": [
+          "libc6 (>= 2.34)",
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libsoup-3.0-0",
+          "iproute2",
+          "nftables",
+          "systemd",
+          "adduser",
+          "polkitd | policykit-1",
+          "pkexec | policykit-1",
+          "init-system-helpers"
+        ],
+        "recommends": [
+          "libayatana-appindicator3-1",
+          "ca-certificates",
+          "openresolv | resolvconf"
+        ],
+        "files": {
+          "usr/bin/ordonnanz": "../../target/release/ordonnanz",
+          "usr/bin/ordonnanzd": "../../target/release/ordonnanzd",
+          "usr/bin/ordonnanz-server": "../../target/release/ordonnanz-server",
+          "usr/bin/ordonnanz-mcp": "../../target/release/ordonnanz-mcp",
+          "usr/libexec/ordonnanz-helper": "../../target/release/ordonnanz-helper",
+          "usr/lib/systemd/system/ordonnanz-helper.service": "../../packaging/systemd/system/ordonnanz-helper.service",
+          "usr/lib/systemd/user/ordonnanzd.service": "../../packaging/systemd/user/ordonnanzd.service",
+          "usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy": "../../packaging/polkit/org.ordonnanz.Helper1.policy",
+          "usr/share/polkit-1/rules.d/50-ordonnanz-helper.rules": "../../packaging/polkit/50-ordonnanz-helper.rules"
+        },
+        "postInstallScript": "../../packaging/debian/postinst",
+        "preRemoveScript": "../../packaging/debian/prerm",
+        "postRemoveScript": "../../packaging/debian/postrm"
+      },
+      "rpm": {
+        "desktopTemplate": "linux/ordonnanz.desktop.hbs",
+        "depends": [
+          "webkit2gtk4.1",
+          "gtk3",
+          "libsoup3",
+          "systemd",
+          "shadow-utils",
+          "polkit",
+          "iproute",
+          "nftables"
+        ],
+        "recommends": [
+          "libappindicator-gtk3"
+        ],
+        "files": {
+          "usr/bin/ordonnanz": "../../target/release/ordonnanz",
+          "usr/bin/ordonnanzd": "../../target/release/ordonnanzd",
+          "usr/bin/ordonnanz-server": "../../target/release/ordonnanz-server",
+          "usr/bin/ordonnanz-mcp": "../../target/release/ordonnanz-mcp",
+          "usr/libexec/ordonnanz-helper": "../../target/release/ordonnanz-helper",
+          "usr/lib/systemd/system/ordonnanz-helper.service": "../../packaging/systemd/system/ordonnanz-helper.service",
+          "usr/lib/systemd/user/ordonnanzd.service": "../../packaging/systemd/user/ordonnanzd.service",
+          "usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy": "../../packaging/polkit/org.ordonnanz.Helper1.policy",
+          "usr/share/polkit-1/rules.d/50-ordonnanz-helper.rules": "../../packaging/polkit/50-ordonnanz-helper.rules"
+        },
+        "postInstallScript": "../../packaging/debian/postinst",
+        "preRemoveScript": "../../packaging/debian/prerm",
+        "postRemoveScript": "../../packaging/debian/postrm"
+      }
+    }
+  }
+}

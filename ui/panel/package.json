@@ -1,0 +1,29 @@
+{
+  "name": "ordonnanz-panel",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 4175 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4176 --strictPort",
+    "test": "vitest run",
+    "test:e2e": "node e2e/panel.e2e.mjs",
+    "api:types": "openapi-typescript ../../spec/openapi/openapi.json -o ../shared/api.d.ts"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "openapi-typescript": "^7.13.0",
+    "playwright-core": "^1.66.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}

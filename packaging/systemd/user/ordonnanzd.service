@@ -1,0 +1,17 @@
+[Unit]
+Description=ordonnanz user daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ordonnanzd serve
+Restart=on-failure
+RestartSec=2s
+RuntimeDirectory=ordonnanz
+RuntimeDirectoryMode=0700
+StateDirectory=ordonnanz
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,1068 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RootConfig",
+  "description": "Root of one ordonnanz configuration document.",
+  "type": "object",
+  "properties": {
+    "config_version": {
+      "description": "Version of this document's shape. Never written by hand unless migrating.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "dns": {
+      "description": "Resolver stack and split-DNS policy.",
+      "$ref": "#/$defs/DnsConfig",
+      "default": {
+        "rules": [],
+        "servers": []
+      }
+    },
+    "inbounds": {
+      "description": "Listeners owned by this process.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Inbound"
+      }
+    },
+    "log": {
+      "description": "Logging behaviour.",
+      "$ref": "#/$defs/LogConfig",
+      "default": {
+        "level": "info",
+        "timestamp": true
+      }
+    },
+    "outbounds": {
+      "description": "Named egress paths.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Outbound"
+      }
+    },
+    "route": {
+      "description": "Routing rules, evaluated in file order.",
+      "$ref": "#/$defs/RouteConfig",
+      "default": {
+        "rules": []
+      }
+    },
+    "security": {
+      "description": "Connection security policy. Omit this section to inherit the local policy.",
+      "$ref": "#/$defs/SecurityConfig"
+    }
+  },
+  "additionalProperties": true,
+  "required": [
+    "config_version"
+  ],
+  "$defs": {
+    "BalancerConfig": {
+      "description": "A named group that chooses an outbound for each new flow.",
+      "type": "object",
+      "properties": {
+        "fallback": {
+          "description": "Explicit outbound to use if the group cannot select an eligible member.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "members": {
+          "description": "Exact outbound tags, in preferred order. Choose members or selectors.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "selector": {
+          "description": "Case-sensitive outbound tag prefixes. Choose selectors or members.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "settings": {
+          "description": "Extra ranking controls for the least-load strategy.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeastLoadConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "strategy": {
+          "description": "Rule for choosing among group members.",
+          "$ref": "#/$defs/BalancerStrategy",
+          "default": "random"
+        },
+        "tag": {
+          "description": "Name used by routing rules and the final routing action.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tag"
+      ]
+    },
+    "BalancerStrategy": {
+      "description": "Strategy used to pick an outbound from a group.",
+      "oneOf": [
+        {
+          "description": "Distribute new flows randomly across eligible members.",
+          "type": "string",
+          "const": "random"
+        },
+        {
+          "description": "Take turns among eligible members in order.",
+          "type": "string",
+          "const": "round_robin"
+        },
+        {
+          "description": "Use the healthy member with the lowest observed round-trip time.",
+          "type": "string",
+          "const": "least_ping"
+        },
+        {
+          "description": "Distribute flows among members with the most stable measured connections.",
+          "type": "string",
+          "const": "least_load"
+        }
+      ]
+    },
+    "BurstProbe": {
+      "description": "Destination and sampling settings for burst observation.",
+      "type": "object",
+      "properties": {
+        "connectivity": {
+          "description": "Optional URL for diagnosing loss of local connectivity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "destination": {
+          "description": "URL reached through each outbound.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "http_method": {
+          "description": "HTTP method used for each probe.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "interval": {
+          "description": "Average spacing between samples from an outbound, for example \"1m\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sampling": {
+          "description": "Number of recent results to retain.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "timeout": {
+          "description": "Maximum time allowed per probe, for example \"5s\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "DnsConfig": {
+      "description": "Resolver stack and split-DNS policy.",
+      "type": "object",
+      "properties": {
+        "final": {
+          "description": "Resolver tag used when no rule matches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rules": {
+          "description": "Per-destination resolver selection, evaluated in file order.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/DnsRule"
+          }
+        },
+        "servers": {
+          "description": "Named resolvers this configuration may use.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/DnsServer"
+          }
+        }
+      }
+    },
+    "DnsRule": {
+      "description": "One split-DNS rule.",
+      "type": "object",
+      "properties": {
+        "domain_keyword": {
+          "description": "Substrings that must appear in the queried name.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "domain_suffix": {
+          "description": "Domains whose subtrees this rule covers, for example `.ir`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "server": {
+          "description": "Resolver tag that answers matching queries.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "server"
+      ]
+    },
+    "DnsServer": {
+      "description": "One named resolver.",
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "Address of the resolver, for example `https://1.1.1.1/dns-query`.",
+          "type": "string"
+        },
+        "detour": {
+          "description": "Outbound tag whose path the queries take; omitted means the routing decision.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "description": "Tag other sections reference.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tag",
+        "address"
+      ]
+    },
+    "Inbound": {
+      "description": "A listener owned by this process.",
+      "type": "object",
+      "properties": {
+        "listen": {
+          "description": "Address to bind; omitted means all interfaces.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "listen_port": {
+          "description": "TCP or UDP port to bind; `0` lets the kernel choose.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "tag": {
+          "description": "Tag other sections reference.",
+          "type": "string"
+        },
+        "type": {
+          "description": "Protocol this listener speaks.",
+          "$ref": "#/$defs/InboundKind"
+        },
+        "users": {
+          "description": "Identifiers resolved against the server's typed client table.\n\nCredentials never live in a configuration document; a client config carries its\nown secret inside the profile, and the server resolves these names in SQLite.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true,
+      "required": [
+        "type",
+        "tag"
+      ]
+    },
+    "InboundKind": {
+      "description": "Protocol a listener speaks.",
+      "oneOf": [
+        {
+          "description": "SOCKS5 and HTTP on one port.",
+          "type": "string",
+          "const": "mixed"
+        },
+        {
+          "description": "SOCKS5 only.",
+          "type": "string",
+          "const": "socks"
+        },
+        {
+          "description": "Layer-3 tunnel device.",
+          "type": "string",
+          "const": "tun"
+        },
+        {
+          "description": "VLESS, including REALITY and Vision.",
+          "type": "string",
+          "const": "vless"
+        },
+        {
+          "description": "Trojan.",
+          "type": "string",
+          "const": "trojan"
+        },
+        {
+          "description": "Shadowsocks 2022.",
+          "type": "string",
+          "const": "shadowsocks"
+        },
+        {
+          "description": "WireGuard.",
+          "type": "string",
+          "const": "wireguard"
+        }
+      ]
+    },
+    "LeastLoadConfig": {
+      "description": "Optional limits for deciding which observed outbounds are stable enough.",
+      "type": "object",
+      "properties": {
+        "baselines": {
+          "description": "Maximum RTT deviation thresholds, for example [\"50ms\", \"150ms\"].",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "costs": {
+          "description": "Outbound-specific ranking adjustments. The first matching entry applies.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/OutboundCost"
+          }
+        },
+        "expected": {
+          "description": "Preferred number of outbounds in the selection pool.",
+          "type": "integer",
+          "format": "uint",
+          "default": 0,
+          "minimum": 0
+        },
+        "max_rtt": {
+          "description": "Latest RTT limit, for example \"1s\". Zero disables the limit.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tolerance": {
+          "description": "Maximum fraction of failed probes, between zero and one. Zero disables the limit.",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "LogConfig": {
+      "description": "Logging behaviour.",
+      "type": "object",
+      "properties": {
+        "level": {
+          "description": "Minimum level that reaches the log.",
+          "$ref": "#/$defs/LogLevel",
+          "default": "info"
+        },
+        "timestamp": {
+          "description": "Whether records carry a wall-clock timestamp.",
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "LogLevel": {
+      "description": "Log verbosity.",
+      "oneOf": [
+        {
+          "description": "Every frame and decision; for a single-flow debug session only.",
+          "type": "string",
+          "const": "trace"
+        },
+        {
+          "description": "Diagnostics useful while developing a profile.",
+          "type": "string",
+          "const": "debug"
+        },
+        {
+          "description": "The default operator level.",
+          "type": "string",
+          "const": "info"
+        },
+        {
+          "description": "Only recoverable problems.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Only failures.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "Network": {
+      "description": "Transport protocol a flow uses.",
+      "oneOf": [
+        {
+          "description": "Stream traffic.",
+          "type": "string",
+          "const": "tcp"
+        },
+        {
+          "description": "Datagram traffic.",
+          "type": "string",
+          "const": "udp"
+        }
+      ]
+    },
+    "ObservatoryConfig": {
+      "description": "Active probe settings for measuring outbound health.",
+      "oneOf": [
+        {
+          "description": "Periodic health checks for the selected outbounds.",
+          "type": "object",
+          "properties": {
+            "enable_concurrency": {
+              "description": "Allow observations of multiple outbounds to run concurrently.",
+              "type": "boolean",
+              "default": false
+            },
+            "mode": {
+              "type": "string",
+              "const": "background"
+            },
+            "probe_interval": {
+              "description": "Pause between probe rounds, for example \"10s\".",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "probe_url": {
+              "description": "Probe destination URL.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subject_selector": {
+              "description": "Case-sensitive tag prefixes of the outbounds to probe.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "subject_selector"
+          ]
+        },
+        {
+          "description": "A bounded rolling sample of latency and failure rate per outbound.",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "burst"
+            },
+            "probe": {
+              "description": "Probe destination and sampling limits.",
+              "$ref": "#/$defs/BurstProbe",
+              "default": {}
+            },
+            "subject_selector": {
+              "description": "Case-sensitive tag prefixes of the outbounds to probe.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "subject_selector"
+          ]
+        }
+      ]
+    },
+    "Outbound": {
+      "description": "A named egress path.",
+      "type": "object",
+      "properties": {
+        "detour": {
+          "description": "Outbound tag this path is dialed through.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "encryption": {
+          "description": "VLESS inner encryption. Use `none` or paste the complete provider value\nbeginning with `mlkem768x25519plus.native.1rtt.` and including its public key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flow": {
+          "description": "VLESS flow, for example `xtls-rprx-vision`; omitted for a plain stream.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "description": "Shadowsocks cipher method, for example `2022-blake3-aes-128-gcm`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "obfs": {
+          "description": "Hysteria2 obfuscation mode, for example `salamander`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "obfs_password": {
+          "description": "Hysteria2 obfuscation password.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "password": {
+          "description": "Password credential for Trojan, Shadowsocks 2022 and Hysteria2.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server": {
+          "description": "Server name or address.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server_port": {
+          "description": "Server port.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "tag": {
+          "description": "Tag route rules reference.",
+          "type": "string"
+        },
+        "tls": {
+          "description": "TLS or REALITY parameters; omitted means no transport security.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transport": {
+          "description": "Stream transport; omitted means raw TCP.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransportSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "description": "Protocol this path speaks.",
+          "$ref": "#/$defs/OutboundKind"
+        },
+        "uuid": {
+          "description": "VLESS/VMess user UUID (also the authentication credential).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true,
+      "required": [
+        "type",
+        "tag"
+      ]
+    },
+    "OutboundCost": {
+      "description": "Adjust how least-load ranks outbounds whose tags match a pattern.",
+      "type": "object",
+      "properties": {
+        "match": {
+          "description": "Tag substring or regular expression to match.",
+          "type": "string"
+        },
+        "regexp": {
+          "description": "Interpret the match as a regular expression when enabled.",
+          "type": "boolean",
+          "default": false
+        },
+        "value": {
+          "description": "Cost weight. Higher values penalize the outbound. Zero derives the weight from the match.",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "match"
+      ]
+    },
+    "OutboundKind": {
+      "description": "Protocol an egress path speaks.",
+      "oneOf": [
+        {
+          "description": "WireGuard.",
+          "type": "string",
+          "const": "wireguard"
+        },
+        {
+          "description": "VLESS, including REALITY and Vision.",
+          "type": "string",
+          "const": "vless"
+        },
+        {
+          "description": "VMess with AEAD.",
+          "type": "string",
+          "const": "vmess"
+        },
+        {
+          "description": "Trojan.",
+          "type": "string",
+          "const": "trojan"
+        },
+        {
+          "description": "Shadowsocks 2022.",
+          "type": "string",
+          "const": "shadowsocks"
+        },
+        {
+          "description": "Hysteria 2.",
+          "type": "string",
+          "const": "hysteria2"
+        },
+        {
+          "description": "TUIC.",
+          "type": "string",
+          "const": "tuic"
+        },
+        {
+          "description": "AnyTLS.",
+          "type": "string",
+          "const": "anytls"
+        },
+        {
+          "description": "SOCKS5 upstream.",
+          "type": "string",
+          "const": "socks"
+        },
+        {
+          "description": "HTTP CONNECT upstream.",
+          "type": "string",
+          "const": "http"
+        }
+      ]
+    },
+    "PostQuantumPolicy": {
+      "description": "Policy for post-quantum key exchange on managed connections.",
+      "oneOf": [
+        {
+          "description": "Prefer hybrid key exchange and keep older peers usable.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Require verified hybrid key exchange. Builds without enforcement refuse the profile.",
+          "type": "string",
+          "const": "require"
+        }
+      ]
+    },
+    "RealitySettings": {
+      "description": "REALITY client parameters.",
+      "type": "object",
+      "properties": {
+        "pqv": {
+          "description": "Post-quantum verification value (`pqv`); carried, never ignored.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "public_key": {
+          "description": "Server public key (`pbk`), base64url X25519.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "short_id": {
+          "description": "Short id (`sid`), hex.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "spider_x": {
+          "description": "Spider X path (`spx`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "RouteConfig": {
+      "description": "Routing policy, evaluated in file order.",
+      "type": "object",
+      "properties": {
+        "balancers": {
+          "description": "Named groups that distribute new flows across several outbounds.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BalancerConfig"
+          }
+        },
+        "final": {
+          "description": "Outbound used when no rule matches.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "final_balancer": {
+          "description": "Balancer group used when no rule matches, in place of a single final outbound.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observatory": {
+          "description": "Optional probes that measure whether the group members can carry traffic.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObservatoryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rules": {
+          "description": "Rules, first match wins.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RouteRule"
+          }
+        }
+      }
+    },
+    "RouteRule": {
+      "description": "One routing rule. An empty matcher matches everything, which is only useful last.",
+      "type": "object",
+      "properties": {
+        "balancer": {
+          "description": "Balancer group selected by this rule, in place of a single outbound.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "domain": {
+          "description": "Exact hostnames.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "domain_keyword": {
+          "description": "Substrings that must appear in the hostname.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "domain_regex": {
+          "description": "Hostname regular expressions.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "domain_suffix": {
+          "description": "Hostname suffixes, for example `.ir`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "geoip": {
+          "description": "GeoIP codes, for example `ir`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "geosite": {
+          "description": "Geosite codes, for example `category-ads-all`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "inbound_tag": {
+          "description": "Match only traffic from these inbound tags.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ip_cidr": {
+          "description": "Destination CIDRs.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "network": {
+          "description": "Network this rule applies to; omitted means both.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Network"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outbound": {
+          "description": "Egress chosen when this rule matches; omitted means the rule only sets metadata.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "process_name": {
+          "description": "Process names this rule applies to.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "protocol": {
+          "description": "Sniffed application protocol, for example `tls` or `quic`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "SecurityConfig": {
+      "description": "Security policy carried by a portable profile.",
+      "type": "object",
+      "properties": {
+        "post_quantum_policy": {
+          "description": "What to do when a managed connection lacks verified hybrid key exchange.",
+          "$ref": "#/$defs/PostQuantumPolicy"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "post_quantum_policy"
+      ]
+    },
+    "TlsSettings": {
+      "description": "TLS parameters for an outbound.",
+      "type": "object",
+      "properties": {
+        "certificate_sha256": {
+          "description": "SHA-256 of the server's DER leaf certificate, encoded as 64 hex digits.\nObtain the fingerprint from a trusted source before using pinned TLS.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9A-Fa-f]{64}$"
+        },
+        "fingerprint": {
+          "description": "ClientHello fingerprint profile, for example `chrome`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reality": {
+          "description": "REALITY parameters when the connection uses REALITY instead of plain TLS.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RealitySettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "server_name": {
+          "description": "Server name for SNI and certificate validation. Never defaulted from the host.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "TransportKind": {
+      "description": "Stream transport kind.",
+      "oneOf": [
+        {
+          "description": "Raw TCP.",
+          "type": "string",
+          "const": "raw"
+        },
+        {
+          "description": "XHTTP.",
+          "type": "string",
+          "const": "xhttp"
+        },
+        {
+          "description": "WebSocket.",
+          "type": "string",
+          "const": "ws"
+        },
+        {
+          "description": "gRPC.",
+          "type": "string",
+          "const": "grpc"
+        },
+        {
+          "description": "HTTPUpgrade.",
+          "type": "string",
+          "const": "httpupgrade"
+        },
+        {
+          "description": "HTTP/2 or HTTP/1.1 request transport.",
+          "type": "string",
+          "const": "http"
+        },
+        {
+          "description": "QUIC.",
+          "type": "string",
+          "const": "quic"
+        }
+      ]
+    },
+    "TransportSettings": {
+      "description": "Stream transport parameters for an outbound.",
+      "type": "object",
+      "properties": {
+        "host": {
+          "description": "Host header or virtual host, when the transport uses one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "description": "XHTTP mode, for example `auto`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "HTTP path, for example `/`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "description": "Transport kind.",
+          "$ref": "#/$defs/TransportKind"
+        },
+        "x_padding_bytes": {
+          "description": "XHTTP padding range, for example `100-1000`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ]
+    }
+  }
+}

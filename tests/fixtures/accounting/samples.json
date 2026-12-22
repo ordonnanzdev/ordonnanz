@@ -1,0 +1,24 @@
+{
+  "description": "Accounting export fixture (O-03): raw, hourly and daily per-user series.",
+  "samples": [
+    { "email": "alice@example", "sampled_at": "2026-12-15T12:00:00Z", "up_bytes": 100, "down_bytes": 200 },
+    { "email": "alice@example", "sampled_at": "2026-12-15T12:05:00Z", "up_bytes": 50, "down_bytes": 75 },
+    { "email": "alice@example", "sampled_at": "2026-12-15T13:00:00Z", "up_bytes": 10, "down_bytes": 20 },
+    { "email": "bob@example", "sampled_at": "2026-12-15T12:00:00Z", "up_bytes": 1, "down_bytes": 2 }
+  ],
+  "expected_raw": [
+    { "email": "alice@example", "sampled_at": "2026-12-15T12:00:00Z", "up_bytes": 100, "down_bytes": 200 },
+    { "email": "alice@example", "sampled_at": "2026-12-15T12:05:00Z", "up_bytes": 50, "down_bytes": 75 },
+    { "email": "alice@example", "sampled_at": "2026-12-15T13:00:00Z", "up_bytes": 10, "down_bytes": 20 },
+    { "email": "bob@example", "sampled_at": "2026-12-15T12:00:00Z", "up_bytes": 1, "down_bytes": 2 }
+  ],
+  "expected_hour": [
+    { "email": "alice@example", "sampled_at": "2026-12-15T12", "up_bytes": 150, "down_bytes": 275 },
+    { "email": "alice@example", "sampled_at": "2026-12-15T13", "up_bytes": 10, "down_bytes": 20 },
+    { "email": "bob@example", "sampled_at": "2026-12-15T12", "up_bytes": 1, "down_bytes": 2 }
+  ],
+  "expected_day": [
+    { "email": "alice@example", "sampled_at": "2026-12-15", "up_bytes": 160, "down_bytes": 295 },
+    { "email": "bob@example", "sampled_at": "2026-12-15", "up_bytes": 1, "down_bytes": 2 }
+  ]
+}

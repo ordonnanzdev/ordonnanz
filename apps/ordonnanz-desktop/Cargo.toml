@@ -1,0 +1,48 @@
+[package]
+name = "ordonnanz-desktop"
+description = "The ordonnanz desktop client host: a least-privilege Tauri 2 shell."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "ordonnanz-desktop"
+path = "src/main.rs"
+
+[features]
+# Embed the built web UI instead of pointing the webview at the Vite dev server.
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "=2.6.3", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+reqwest = { version = "=0.13.4", default-features = false, features = ["rustls-no-provider"] }
+rustls.workspace = true
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tauri = { version = "=2.11.5", features = ["tray-icon", "image-png"] }
+tempfile = "3"
+tokio.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+ordonnanz-control.workspace = true
+ordonnanz-ipc.workspace = true
+ordonnanz-platform.workspace = true
+ordonnanz-observe.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications", "Networking_Connectivity"] }

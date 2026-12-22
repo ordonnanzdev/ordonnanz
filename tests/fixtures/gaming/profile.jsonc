@@ -1,0 +1,48 @@
+{
+  "schema": "ordennanz.config/1",
+  "gaming": {
+    "enabled": true,
+    "mode": "auto",                       // "auto" | "expert"
+    "games": [{
+      "id": "cs2",
+      "name": "Counter-Strike 2",
+      "match": {
+        "process": ["cs2"],                // platform-specific names, unioned
+        "steam_appid": 730,
+        "dst_port": [27015, 27050],
+        "rule_set": ["valve-relays"],
+        "asn": [32590]
+      },
+      "endpoint_sources": {
+        "client_observed": { "enabled": true, "ttl": "7d" },
+        "publisher_list":  { "enabled": true, "url": "https://api.steampowered.com/ISteamApps/GetSDRConfig/v1?appid=730", "refresh": "24h" },
+        "dns":             { "enabled": true, "use": "label_only" },
+        "asn_prefixes":    { "enabled": true, "source": "ripestat", "refresh": "7d" }
+      },
+      "paths": {
+        "candidates": ["direct", "exit:auto", "relay:auto"],
+        "allow_split": true,
+        "pin_during_session": true,
+        "hop_penalty_ms": 2
+      },
+      "measure": {
+        "window_s": 600,
+        "blocks": 4,
+        "probe": { "protocol": "icmp", "ttl_max": 16, "rate_pps": 1 },
+        "loaded": { "enabled": true, "saturate_pct": 80, "duration_s": 30 },
+        "jitter": "rfc3550",
+        "min_samples": 300
+      },
+      "qos": { "dscp": "ef", "mark_scope": "wan", "queue": "fq_codel" },
+      "mtu": { "mode": "pmtud", "probe_sizes": [1280, 1420, 1500], "cache": "1h" },
+      "pause": { "targets": ["os_update", "launcher"], "max_minutes": 120, "auto_restore": true, "security_exempt": true },
+      "schedule": [{ "days": ["mon","tue","wed","thu","fri"], "from": "19:00", "to": "24:00" }]
+    }],
+    "selection": {
+      "weights": { "median": 0.45, "p95": 0.30, "loss": 0.15, "jitter": 0.10 },
+      "hysteresis": { "min_gain_ms": 6, "min_gain_pct": 8, "windows": 3, "cooldown_min": 30, "max_switches_per_hour": 2 },
+      "disqualify": { "loss_pct": 2.0, "mtu_blackhole": true, "nat_type_regression": true }
+    },
+    "claims": { "require_control_window": true, "control_drift_ratio": 0.33 }
+  }
+}

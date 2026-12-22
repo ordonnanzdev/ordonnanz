@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# ordonnanz daemon (OpenRC / Alpine). Runs as the dedicated ordonnanz user with explicit
+# socket/state/profile paths rather than relying on systemd-style XDG user runtime variables;
+# tunnel activation is requested over the local control socket and helper IPC.
+
+description="ordonnanz VPN daemon"
+supervisor="supervise-daemon"
+command="/usr/bin/ordonnanzd"
+command_args="serve --socket /run/ordonnanz/daemon/control.sock --profiles-dir /etc/ordonnanz/profiles --state-dir /var/lib/ordonnanz --helper-socket /run/ordonnanz/helper.sock"
+pidfile="/run/ordonnanzd.pid"
+command_user="ordonnanz:ordonnanz"
+respawn_delay=2
+respawn_max=0
+output_log="/var/log/ordonnanz/daemon.log"
+error_log="/var/log/ordonnanz/daemon.log"
+
+depend() {
+    need net
+    after firewall
+    use dns logger
+}
+
+start_pre() {
+    checkpath --directory --owner ordonnanz-helper:ordonnanz-helper --mode 0755 /run/ordonnanz
+    checkpath --directory --owner ordonnanz:ordonnanz --mode 0700 /run/ordonnanz/daemon
+    checkpath --directory --owner root:ordonnanz --mode 0750 /var/log/ordonnanz
+    checkpath --directory --owner ordonnanz:ordonnanz --mode 0700 /var/lib/ordonnanz
+}

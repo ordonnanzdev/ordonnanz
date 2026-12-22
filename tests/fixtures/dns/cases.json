@@ -1,0 +1,148 @@
+{
+  "cases": [
+    {
+      "name": "hosts_win_before_rules",
+      "question": { "name": "api.local", "qtype": "A" },
+      "servers": [{ "tag": "remote", "address": "udp://198.51.100.54:53" }],
+      "rules": [{ "server": "remote", "domain_suffix": [".local"] }],
+      "final": "remote",
+      "hosts": { "api.local": ["10.0.0.5"] },
+      "upstream": { "remote": { "api.local": { "addresses": ["203.0.113.1"], "ttl": 60 } } },
+      "expect": { "answers": ["10.0.0.5"], "source": "hosts" }
+    },
+    {
+      "name": "fakeip_answers_before_rules",
+      "question": { "name": "Example.COM.", "qtype": "A" },
+      "servers": [{ "tag": "remote", "address": "udp://198.51.100.54:53" }],
+      "rules": [],
+      "final": "remote",
+      "fake_ip": { "base": "198.18.0.0", "size": 8 },
+      "upstream": { "remote": { "example.com": { "addresses": ["203.0.113.1"], "ttl": 60 } } },
+      "expect": { "answers": ["198.18.0.0"], "source": "fake_ip", "reverse": { "198.18.0.0": "example.com" } }
+    },
+    {
+      "name": "suffix_rule_selects_direct",
+      "question": { "name": "cdn.example.ir", "qtype": "A" },
+      "servers": [
+        { "tag": "direct", "address": "udp://198.51.100.53:53" },
+        { "tag": "remote", "address": "udp://198.51.100.54:53" }
+      ],
+      "rules": [{ "server": "direct", "domain_suffix": [".ir"] }],
+      "final": "remote",
+      "upstream": {
+        "direct": { "cdn.example.ir": { "addresses": ["203.0.113.10"], "ttl": 60 } },
+        "remote": { "cdn.example.ir": { "addresses": ["203.0.113.11"], "ttl": 60 } }
+      },
+      "expect": { "answers": ["203.0.113.10"], "source": "upstream", "server": "direct" }
+    },
+    {
+      "name": "keyword_rule_selects_direct",
+      "question": { "name": "mybank.example", "qtype": "A" },
+      "servers": [
+        { "tag": "direct", "address": "udp://198.51.100.53:53" },
+        { "tag": "remote", "address": "udp://198.51.100.54:53" }
+      ],
+      "rules": [{ "server": "direct", "domain_keyword": ["bank"] }],
+      "final": "remote",
+      "upstream": {
+        "direct": { "mybank.example": { "addresses": ["203.0.113.12"], "ttl": 60 } }
+      },
+      "expect": { "answers": ["203.0.113.12"], "source": "upstream", "server": "direct" }
+    },
+    {
+      "name": "final_server_answers_unmatched",
+      "question": { "name": "example.com", "qtype": "A" },
+      "servers": [
+        { "tag": "direct", "address": "udp://198.51.100.53:53" },
+        { "tag": "remote", "address": "udp://198.51.100.54:53" }
+      ],
+      "rules": [{ "server": "direct", "domain_suffix": [".ir"] }],
+      "final": "remote",
+      "upstream": {
+        "remote": { "example.com": { "addresses": ["203.0.113.9"], "ttl": 60 } }
+      },
+      "expect": { "answers": ["203.0.113.9"], "source": "upstream", "server": "remote" }
+    },
+    {
+      "name": "empty_answer_falls_through_to_next_server",
+      "question": { "name": "x.example.ir", "qtype": "A" },
+      "servers": [
+        { "tag": "direct", "address": "udp://198.51.100.53:53" },
+        { "tag": "remote", "address": "udp://198.51.100.54:53" }
+      ],
+      "rules": [{ "server": "direct", "domain_suffix": [".ir"] }],
+      "final": "remote",
+      "upstream": {
+        "direct": { "x.example.ir": { "addresses": [], "ttl": 60 } },
+        "remote": { "x.example.ir": { "addresses": ["203.0.113.20"], "ttl": 60 } }
+      },
+      "expect": { "answers": ["203.0.113.20"], "source": "upstream", "server": "remote" }
+    },
+    {
+      "name": "private_answers_are_filtered",
+      "question": { "name": "example.com", "qtype": "A" },
+      "servers": [{ "tag": "remote", "address": "udp://198.51.100.54:53" }],
+      "rules": [],
+      "final": "remote",
+      "reject_private": true,
+      "upstream": {
+        "remote": { "example.com": { "addresses": ["10.0.0.1", "203.0.113.30"], "ttl": 60 } }
+      },
+      "expect": { "answers": ["203.0.113.30"], "source": "upstream", "server": "remote" }
+    },
+    {
+      "name": "only_private_answers_fall_through",
+      "question": { "name": "example.com", "qtype": "A" },
+      "servers": [
+        { "tag": "direct", "address": "udp://198.51.100.53:53" },
+        { "tag": "remote", "address": "udp://198.51.100.54:53" }
+      ],
+      "rules": [{ "server": "direct" }],
+      "final": "remote",
+      "reject_private": true,
+      "upstream": {
+        "direct": { "example.com": { "addresses": ["192.168.1.1"], "ttl": 60 } },
+        "remote": { "example.com": { "addresses": ["203.0.113.31"], "ttl": 60 } }
+      },
+      "expect": { "answers": ["203.0.113.31"], "source": "upstream", "server": "remote" }
+    },
+    {
+      "name": "qtype_filters_aaaa",
+      "question": { "name": "example.com", "qtype": "AAAA" },
+      "servers": [{ "tag": "remote", "address": "udp://198.51.100.54:53" }],
+      "rules": [],
+      "final": "remote",
+      "upstream": {
+        "remote": { "example.com": { "addresses": ["203.0.113.1", "2001:db8::9"], "ttl": 60 } }
+      },
+      "expect": { "answers": ["2001:db8::9"], "source": "upstream", "server": "remote" }
+    },
+    {
+      "name": "no_answers_is_an_error_without_system_fallback",
+      "question": { "name": "missing.example", "qtype": "A" },
+      "servers": [{ "tag": "remote", "address": "udp://198.51.100.54:53" }],
+      "rules": [],
+      "final": "remote",
+      "upstream": { "remote": { "missing.example": { "addresses": [], "ttl": 60 } } },
+      "expect": { "error": "no_answers" }
+    },
+    {
+      "name": "upstream_failure_is_an_error",
+      "question": { "name": "down.example", "qtype": "A" },
+      "servers": [{ "tag": "remote", "address": "udp://198.51.100.54:53" }],
+      "rules": [],
+      "final": "remote",
+      "upstream": { "remote": { "down.example": { "error": "timeout" } } },
+      "expect": { "error": "no_answers" }
+    },
+    {
+      "name": "invalid_name_is_refused",
+      "question": { "name": "bad..name", "qtype": "A" },
+      "servers": [{ "tag": "remote", "address": "udp://198.51.100.54:53" }],
+      "rules": [],
+      "final": "remote",
+      "upstream": {},
+      "expect": { "error": "invalid_name" }
+    }
+  ]
+}

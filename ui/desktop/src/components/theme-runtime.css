@@ -1,0 +1,25 @@
+:root { --font-sans: "Inter", "Vazirmatn", system-ui, sans-serif; --font-serif: Georgia, "Noto Naskh Arabic", serif; }
+.theme-root[data-font-family="sans"] { --font-sans: "Inter", "Vazirmatn", system-ui, sans-serif; }
+.theme-root[data-font-family="serif"] { --font-serif: Georgia, "Noto Naskh Arabic", serif; }
+.theme-root[data-theme-pack="frost"][data-transparency="true"] .ui-panel,
+.theme-root[data-theme-pack="frost"][data-transparency="true"] .app-shell__sidebar {
+  background: var(--transparency-frost-surface);
+  backdrop-filter: blur(14px);
+}
+.theme-root[data-theme-pack="frost"][data-transparency="true"][data-theme="dark"] .ui-panel,
+.theme-root[data-theme-pack="frost"][data-transparency="true"][data-theme="dark"] .app-shell__sidebar {
+  background: var(--transparency-frost-surface-dark);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .theme-root[data-theme-pack="frost"][data-transparency="true"] .ui-panel,
+  .theme-root[data-theme-pack="frost"][data-transparency="true"] .app-shell__sidebar {
+    background: var(--surface);
+    backdrop-filter: none;
+  }
+}
+.theme-root[data-motion="reduced"] *, .theme-root[data-motion="reduced"] *::before, .theme-root[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+}
+.theme-root[data-theme-pack="high-contrast"] .ui-input { border-width: 2px; }
+.theme-root[data-theme-pack="high-contrast"] .ui-panel { border-width: 2px; }

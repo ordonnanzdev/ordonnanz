@@ -1,0 +1,11 @@
+{
+  "description": "Resolver discovery fixture (D-02): DHCPv4 option 6, DHCPv6 option 23/25 and resolv.conf.",
+  "dhcp4_options_hex": "3501013604c0000201060cc0000201c0000202c0000203ff",
+  "dhcpv6_option23_hex": "0017002020010db800000000000000000000000120010db8000000000000000000000002",
+  "dhcpv6_option25_hex": "001900180000000000000e1020010db8000000000000000000000053",
+  "resolv_conf": "# generated\ndomain example.test\nnameserver 192.0.2.53\nnameserver 2001:db8::53\nnameserver 192.0.2.53\n",
+  "expected_v4": ["192.0.2.1", "192.0.2.2", "192.0.2.3"],
+  "expected_v6_dhcp": ["2001:db8::1", "2001:db8::2"],
+  "expected_v6_rdnss": ["2001:db8::53"],
+  "expected_resolv": ["192.0.2.53", "2001:db8::53"]
+}

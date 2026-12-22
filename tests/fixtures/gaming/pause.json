@@ -1,0 +1,28 @@
+{
+  "windows_caps": 127,
+  "macos_caps": 61,
+  "linux_caps": 121,
+  "windows_expected": [
+    "PAUSE_OS_UPDATE",
+    "THROTTLE_UPDATER",
+    "PAUSE_LAUNCHER",
+    "REQUIRES_ADMIN",
+    "AUTO_RESTORE",
+    "VERIFY_STATE",
+    "SECURITY_EXEMPT"
+  ],
+  "macos_expected": [
+    "PAUSE_OS_UPDATE",
+    "PAUSE_LAUNCHER",
+    "REQUIRES_ADMIN",
+    "AUTO_RESTORE",
+    "VERIFY_STATE"
+  ],
+  "linux_expected": [
+    "PAUSE_OS_UPDATE",
+    "REQUIRES_ADMIN",
+    "AUTO_RESTORE",
+    "VERIFY_STATE",
+    "SECURITY_EXEMPT"
+  ]
+}
