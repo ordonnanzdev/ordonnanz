@@ -490,7 +490,7 @@ describe("connections and traffic monitoring", () => {
   it("keeps RTL direction, table captions, focusable controls and LTR endpoints accessible", () => {
     const html = renderToStaticMarkup(
       <ThemeProvider>
-        <I18nProvider initialLanguage="fa">
+        <I18nProvider initialLanguage="en" initialDirection="rtl">
           <ConnectionsScreen
             initialTraffic={richTraffic}
             initialConnections={richConnections}
@@ -500,8 +500,8 @@ describe("connections and traffic monitoring", () => {
       </ThemeProvider>,
     );
     expect(html).toContain("dir=\"rtl\"");
-    expect(html).toContain("lang=\"fa\"");
-    expect(html).toContain("اتصال‌های فعال");
+    expect(html).toContain("lang=\"en\"");
+    expect(html).toContain("Connections");
     expect(html).toContain("role=\"note\"");
     expect(html).toContain("<caption class=\"ui-visually-hidden\">Routing outcomes</caption>");
     expect(html).toContain("<caption class=\"ui-visually-hidden\">Live connections (active flows)</caption>");

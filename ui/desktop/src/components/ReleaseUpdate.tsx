@@ -1,6 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { checkForUpdate, installUpdate, saveUpdateInstaller, stageUpdate, type ReleaseCheck } from "../bridge/client";
-import { useI18n } from "../i18n";
 import { Button, InlineCode } from "./ui";
 
 const CHECK_INTERVAL_MS = 30 * 60 * 1000;
@@ -10,7 +9,6 @@ const UpdateCheckContext = createContext<{
 } | null>(null);
 
 export const ReleaseUpdateProvider = ({ children }: { children: ReactNode }) => {
-  const { language } = useI18n();
   const [result, setResult] = useState<ReleaseCheck | "error" | null>(null);
   const [pending, setPending] = useState(false);
   const [dismissedVersion, setDismissedVersion] = useState("");
@@ -100,19 +98,18 @@ export const ReleaseUpdateProvider = ({ children }: { children: ReactNode }) => 
     return () => window.clearInterval(timer);
   }, [check]);
 
-  const fa = language === "fa";
   const available = result && result !== "error" && result.status === "available" ? result : null;
   const downloadState = available && download?.offer === available.offer_id ? download.status : undefined;
   const installerSaved = available && saved?.offer === available.offer_id ? saved : undefined;
   const downloadLabel = downloadState === "working"
-    ? (fa ? "در حال دانلود و بررسی بسته…" : "Downloading and verifying…")
-    : (fa ? "دانلود بسته" : "Download update");
+    ? "Downloading and verifying…"
+    : "Download update";
   const message = result === "error"
-    ? (fa ? "بررسی نسخه انجام نشد. اتصال را بررسی کنید و دوباره تلاش کنید." : "Could not check for updates. Check your connection and try again.")
+    ? "Could not check for updates. Check your connection and try again."
     : result?.status === "unconfigured"
-      ? (fa ? "کانال دریافت نسخه در این ساخت تنظیم نشده است." : "This build has no update feed configured.")
+      ? "This build has no update verification key configured."
       : result?.status === "up_to_date"
-        ? (fa ? "آخرین نسخهٔ کانال انتخاب‌شده نصب است." : "You have the latest version for your update channel.")
+        ? "You have the latest version for your update channel."
         : "";
 
   return (
@@ -120,39 +117,33 @@ export const ReleaseUpdateProvider = ({ children }: { children: ReactNode }) => 
       {available && available.version !== dismissedVersion && (
         <div className="settings-notice">
           <div role="status">
-            {fa ? "نسخهٔ جدید موجود است" : "An update is available"}{" "}
+            An update is available{" "}
             <InlineCode>{available.version}</InlineCode>
           </div>
-          {available.notes && <details><summary>{fa ? "تغییرات نسخه" : "Release notes"}</summary><p>{available.notes}</p></details>}
+          {available.notes && <details><summary>Release notes</summary><p>{available.notes}</p></details>}
           {downloadState === "ready" ? (
             <>
-              <p role="status">{fa ? "بسته دانلود و تأیید شد. می‌توانید آن را در پوشهٔ دانلودها ذخیره کنید." : "Package downloaded and verified. You can save the installer to Downloads."}</p>
+              <p role="status">Package downloaded and verified. You can save the installer to Downloads.</p>
               <Button disabled={pending} onClick={() => void install(available.offer_id)}>
-                {fa ? "نصب و اجرای نسخهٔ جدید" : "Install and restart"}
+                Install and restart
               </Button>
               {installError === available.offer_id && (
-                <p role="alert">{fa
-                  ? "نصب یا راه‌اندازی دوباره انجام نشد. وضعیت VPN و مجوز نصب را بررسی کنید یا فایل نصب را ذخیره کنید."
-                  : "Could not install or restart. Check the VPN and installer permission, or save the installer."}</p>
+                <p role="alert">Could not install or restart. Check the VPN and installer permission, or save the installer.</p>
               )}
               <Button disabled={pending || Boolean(installerSaved?.filename)} onClick={() => void saveInstaller(available.offer_id)}>
-                {fa ? "ذخیرهٔ فایل نصب" : "Save installer"}
+                Save installer
               </Button>
               {installerSaved && (installerSaved.filename ? (
-                <p role="status"><InlineCode>{installerSaved.filename}</InlineCode>{" "}{fa
-                  ? "در پوشهٔ دانلودها ذخیره شد. پیش از بازکردن فایل نصب، اتصال VPN را قطع کنید."
-                  : "was saved to Downloads. Disconnect the VPN before opening the installer."}</p>
+                <p role="status"><InlineCode>{installerSaved.filename}</InlineCode>{" "}was saved to Downloads. Disconnect the VPN before opening the installer.</p>
               ) : (
-                <p role="alert">{fa ? "فایل نصب ذخیره نشد. پوشهٔ دانلودها و وجود فایل هم‌نام را بررسی کنید." : "The installer could not be saved. Check Downloads for an existing copy."}</p>
+                <p role="alert">The installer could not be saved. Check Downloads for an existing copy.</p>
               ))}
             </>
           ) : (
             <>
-              <p>{fa
-                ? "ممکن است سیستم برای نصب اجازه بخواهد. اگر برنامه نتواند اتصال را حفظ کند، نصب شروع نمی‌شود."
-                : "Your system may ask for permission. If the app cannot prepare a safe connection handoff, installation will wait."}</p>
+              <p>Your system may ask for permission. If the app cannot prepare a safe connection handoff, installation will wait.</p>
               <Button disabled={pending} onClick={() => void downloadUpdate(available.offer_id, true)}>
-                {fa ? "دانلود، نصب و اجرای نسخهٔ جدید" : "Download, install and restart"}
+                Download, install and restart
               </Button>
               <Button disabled={pending} onClick={() => void downloadUpdate(available.offer_id)}>
                 {downloadLabel}
@@ -160,10 +151,10 @@ export const ReleaseUpdateProvider = ({ children }: { children: ReactNode }) => 
             </>
           )}
           {downloadState === "failed" && (
-            <p role="alert">{fa ? "دانلود یا بررسی بسته کامل نشد. دوباره تلاش کنید یا نسخه را دوباره بررسی کنید." : "The package could not be downloaded or verified. Retry or check for updates again."}</p>
+            <p role="alert">The package could not be downloaded or verified. Retry or check for updates again.</p>
           )}
           <Button disabled={pending} onClick={() => setDismissedVersion(available.version)}>
-            {fa ? "بعداً" : "Later"}
+            Later
           </Button>
         </div>
       )}
@@ -175,11 +166,10 @@ export const ReleaseUpdateProvider = ({ children }: { children: ReactNode }) => 
 
 export const CheckForUpdatesButton = () => {
   const updates = useContext(UpdateCheckContext);
-  const { language } = useI18n();
   if (!updates) return null;
   return (
     <Button disabled={updates.pending} onClick={() => void updates.check(false)}>
-      {language === "fa" ? "بررسی به‌روزرسانی" : "Check for updates"}
+      Check for updates
     </Button>
   );
 };

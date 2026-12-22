@@ -1317,7 +1317,7 @@ mod tests {
         let dir = temp_dir("nekoray");
         let profiles = dir.join("profiles");
         fs::create_dir_all(&profiles).expect("profiles dir");
-        let vless = r#"{"id":1,"type":"vless","bean":{"_v":2,"name":"Persian Node","addr":"example.com","port":443,"pass":"b7c5eccb-9239-4b03-b0e0-9a2026087ab6","flow":"xtls-rprx-vision","stream":{"net":"tcp","sec":"reality","sni":"example.com","utls":"chrome","pbk":"public-key-value","sid":"0123","spx":"/","insecure":false}}}"#;
+        let vless = r#"{"id":1,"type":"vless","bean":{"_v":2,"name":"Sample Node","addr":"example.com","port":443,"pass":"b7c5eccb-9239-4b03-b0e0-9a2026087ab6","flow":"xtls-rprx-vision","stream":{"net":"tcp","sec":"reality","sni":"example.com","utls":"chrome","pbk":"public-key-value","sid":"0123","spx":"/","insecure":false}}}"#;
         let chain = r#"{"id":2,"type":"chain","bean":{"name":"Chain"}}"#;
         fs::write(profiles.join("1.json"), vless).expect("write vless");
         fs::write(profiles.join("2.json"), chain).expect("write chain");
@@ -1332,7 +1332,7 @@ mod tests {
         assert!(source.delete_source_supported);
         assert_eq!(source.profiles.len(), 2);
         assert!(source.profiles[0].importable);
-        assert_eq!(source.profiles[0].name, "Persian Node");
+        assert_eq!(source.profiles[0].name, "Sample Node");
         assert!(!source.profiles[1].importable);
 
         let out_dir = dir.join("ordn");
@@ -1357,7 +1357,7 @@ mod tests {
         assert_eq!(imported.profiles[0].status, "imported");
         assert_eq!(
             imported.profiles[0].profile_name.as_deref(),
-            Some("Persian_Node-2")
+            Some("Sample_Node-2")
         );
         assert!(!profiles.join("1.json").exists());
         assert_eq!(imported.deleted_files.len(), 1);

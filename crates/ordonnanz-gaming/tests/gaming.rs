@@ -35,7 +35,7 @@ fn parses_jsonc_profile_fixture_and_preserves_strings() {
     assert_eq!(profile.selection.hysteresis.windows, 3);
 
     let with_unicode = r#"{
-        // comment with non-ASCII: بازی
+        // comment with non-ASCII: café
         "enabled": false,
         "mode": "auto",
         "games": [{

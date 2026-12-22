@@ -12,8 +12,8 @@ describe("length-limited text with custom tooltip", () => {
   it("keeps short text and truncates long text at grapheme boundaries", () => {
     expect(truncateText("work", 10)).toBe("work");
     expect(truncateText("Reality_Config_Very_Long_Profile_Name", 12)).toBe("Reality_Conf…");
-    expect(truncateText("ایران 😀 test", 8)).toBe("ایران 😀 …");
-    expect(truncateText("ایران 😀 test", 9)).toBe("ایران 😀 t…");
+    expect(truncateText("Hello 😀 test", 8)).toBe("Hello 😀 …");
+    expect(truncateText("Hello 😀 test", 9)).toBe("Hello 😀 t…");
     expect(truncateText("line one\nline two", 9)).toBe("line one\n…");
     expect(truncateText("longer", 0)).toBe("longer");
     expect(Array.from(truncateText("x".repeat(DEFAULT_TRUNCATE_LIMIT + 5)))).toHaveLength(

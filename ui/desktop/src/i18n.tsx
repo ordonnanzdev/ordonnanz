@@ -1,10 +1,8 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 
-export type Locale = "en" | "fa";
+export type Locale = "en";
 export type Direction = "ltr" | "rtl";
 export type DirectionPreference = "auto" | Direction;
-
-const RTL_LOCALES: readonly Locale[] = ["fa"];
 
 const EN: Record<string, string> = {
   "app.desktopClient": "Desktop client",
@@ -149,156 +147,12 @@ const EN: Record<string, string> = {
   "permissions.linux.autostartHint": "Auto-start and service control stay with systemd/OpenRC; no separate GUI autostart entry is installed.",
 };
 
-const FA: Record<string, string> = {
-  "app.desktopClient": "کلاینت دسکتاپ",
-  "app.ordonnanz": "ordonnanz",
-  "nav.connection": "اتصال",
-  "nav.profiles": "پروفایل‌ها",
-  "nav.profileEditor": "ویرایشگر پروفایل",
-  "nav.subscriptions": "اشتراک‌ها",
-  "nav.logs": "گزارش‌ها و رویدادها",
-  "nav.gaming": "بازی‌ها",
-  "nav.connections": "اتصال‌های فعال",
-  "nav.testing": "آزمون‌های اتصال",
-  "nav.routing": "مسیریابی",
-  "nav.routeTester": "ردیابی مسیر",
-  "nav.dns": "DNS",
-  "routing.policyTab": "مسیریابی",
-  "nav.core": "هسته",
-  "nav.settings": "تنظیمات",
-  "nav.onboarding": "دسترسی‌ها",
-  "nav.diagnostics": "عیب‌یابی",
-  "common.refresh": "تازه‌سازی",
-  "common.connect": "اتصال",
-  "common.disconnect": "قطع اتصال",
-  "common.cancel": "لغو",
-  "common.save": "ذخیره",
-  "common.delete": "حذف",
-  "common.add": "افزودن",
-  "common.close": "بستن",
-  "common.import": "ورود",
-  "common.export": "خروجی",
-  "common.apply": "اعمال",
-  "common.reset": "بازنشانی",
-  "common.loading": "در حال بارگذاری",
-  "common.empty": "هنوز چیزی نیست",
-  "common.error": "خطایی رخ داد",
-  "common.retry": "تلاش دوباره",
-  "balancers.title": "سلامت گروه‌های خروجی",
-  "balancers.description": "سلامت و تأخیر با آزمونی که از همان خروجی عبور می‌کند اندازه‌گیری می‌شوند.",
-  "balancers.loading": "در حال خواندن وضعیت سلامت…",
-  "balancers.unavailable": "خواندن وضعیت سلامت از هسته ممکن نشد.",
-  "balancers.idle": "برای دیدن وضعیت سلامت، یک پروفایل دارای گروه خروجی را وصل کنید.",
-  "balancers.empty": "پروفایل فعال گروه خروجی ندارد.",
-  "balancers.backup": "خروجی پشتیبان",
-  "balancers.last_member": "آخرین خروجی انتخاب‌شده",
-  "balancers.last_fallback": "مسیر پشتیبان انتخاب شد",
-  "balancers.last_unavailable": "برای آخرین اتصال هیچ خروجی واجد شرایطی نبود.",
-  "balancers.no_selection": "این گروه هنوز اتصالی را مسیریابی نکرده است.",
-  "balancers.outbound": "خروجی",
-  "balancers.health": "سلامت",
-  "balancers.latency": "تأخیر",
-  "balancers.ms": "{value} میلی‌ثانیه",
-  "balancers.unmonitored": "پایش خاموش",
-  "balancers.pending": "منتظر نتیجهٔ آزمون",
-  "balancers.stale": "نتیجه منقضی شده",
-  "balancers.healthy": "سالم",
-  "balancers.unreachable": "خارج از دسترس",
-  "balancers.random": "تصادفی",
-  "balancers.round_robin": "چرخشی",
-  "balancers.least_ping": "کمترین تأخیر",
-  "balancers.least_load": "بیشترین پایداری",
-  "balancers.failover": "جایگزینی هنگام خرابی",
-  "connection.title": "اتصال",
-  "connection.idle": "آماده اتصال",
-  "connection.active": "متصل",
-  "connection.starting": "در حال اتصال…",
-  "connection.error": "اتصال ناموفق بود",
-  "connection.profile": "پروفایل فعال",
-  "connection.mode": "حالت اتصال",
-  "profiles.title": "پروفایل‌ها",
-  "profiles.groups": "گروه‌ها",
-  "profiles.import": "ورود پروفایل",
-  "profiles.export": "خروجی پروفایل",
-  "settings.title": "تنظیمات",
-  "pq.title": "امنیت پساکوانتومی",
-  "pq.policy": "تبادل کلید پساکوانتومی",
-  "pq.policyHint": "حالت هشدار اتصال به همتاهای فعلی را حفظ می‌کند. حالت الزامی تا تأیید تبادل کلید ترکیبی، اتصال‌های مدیریت‌شده را مسدود می‌کند. برای اعمال تغییر، دوباره متصل شوید.",
-  "pq.warn": "هشدار",
-  "pq.require": "الزامی",
-  "pq.inherit": "استفاده از سیاست تنظیمات",
-  "pq.profileHint": "این پروفایل می‌تواند تبادل کلید ترکیبی را الزامی کند. سیاست الزامی در تنظیمات برای این پروفایل هم اعمال می‌شود.",
-  "pq.keyExchange": "تبادل کلید",
-  "pq.authentication": "احراز هویت همتا",
-  "pq.hybrid": "ترکیبی تأیید شد",
-  "pq.postQuantum": "پساکوانتومی تأیید شد",
-  "pq.classical": "کلاسیک",
-  "pq.symmetric": "کلید مشترک",
-  "pq.none": "بدون حفاظت",
-  "pq.unknown": "تأییدنشده",
-  "pq.fallback": "همتا پس از پیشنهاد تبادل کلید ترکیبی، تبادل کلید کلاسیک را انتخاب کرد.",
-  "pq.connectionTip": "این اتصال از مسیر غیرترکیبی استفاده می‌کند. اگر به این حفاظت نیاز دارید، از ارائه‌دهنده پروفایلی با تبادل کلید ترکیبی بخواهید.",
-  "pq.profileTip": "یکی از خروجی‌های مدیریت‌شدهٔ این پروفایل تبادل کلید ترکیبی ندارد. حالت الزامی این مسیر را رد می‌کند.",
-  "pq.outboundTip": "این خروجی تبادل کلید ترکیبی ندارد. برای استفاده از حالت الزامی، خروجی سازگار با تبادل کلید ترکیبی انتخاب کنید.",
-  "pq.dismiss": "دیگر نشان نده",
-  "pq.restoreTip": "این راهنما را دوباره نشان بده",
-  "pq.saveError": "ذخیرهٔ ترجیح نمایش راهنمای امنیتی ممکن نشد.",
-  "pq.connectionSection": "اتصال",
-  "pq.profileSection": "ویرایشگر پروفایل",
-  "pq.outboundSection": "ویرایشگر خروجی",
-  "settings.appearance": "ظاهر",
-  "settings.language": "زبان",
-  "settings.windowTray": "پنجره و سینی",
-  "settings.windowCore": "پنجره، سینی و هسته",
-  "settings.connection": "اتصال",
-  "settings.subscriptions": "اشتراک‌ها",
-  "settings.logging": "گزارش‌گیری",
-  "settings.integrations": "یکپارچه‌سازی‌ها",
-  "settings.backup": "پشتیبان‌گیری و بازیابی",
-  "settings.themePack": "بسته پوسته",
-  "settings.appearanceMode": "حالت نمایش",
-  "settings.accent": "رنگ تأکید",
-  "settings.density": "چگالی",
-  "settings.motion": "حرکت",
-  "settings.transparency": "سطوح نیمه‌شفاف",
-  "settings.fontSize": "اندازه قلم",
-  "settings.fontFamily": "خانواده قلم",
-  "settings.direction": "جهت چیدمان",
-  "settings.ltr": "چپ به راست",
-  "settings.rtl": "راست به چپ",
-  "settings.auto": "خودکار",
-  "settings.linuxDesktop": "میزکار لینوکس",
-  "settings.linuxNetworkManagerCompat": "راه‌حل جایگزین نشانگر اتصال NetworkManager",
-  "settings.linuxNetworkManagerCompatHint": "راه‌حل اختیاری برای GNOME/KDE. با فعال‌کردن آن، ordonnanz بررسی اتصال NetworkManager روی رابط فیزیکی را هنگام فعال‌بودن اتصال TUN به‌طور موقت متوقف می‌کند و تنظیم قبلی را هنگام قطع اتصال برمی‌گرداند. لینوکس معمولاً بدون این گزینه درست کار می‌کند؛ فقط اگر دسکتاپ هنگام اتصال نشانگر علامت سؤال یا اتصال محدود نشان داد آن را فعال کنید. اعمال آن از اتصال بعدی شروع می‌شود.",
-  "settings.linuxNetworkManagerCompatNote": "هیچ ترافیک آزمایشی خارج از تونل مجاز نمی‌شود؛ فایروال و محافظت در برابر نشت DNS بدون تغییر می‌مانند.",
-  "status.idle": "آماده",
-  "status.active": "فعال",
-  "status.error": "خطا",
-  "status.cancelled": "لغوشده",
-  "status.unknown": "نامشخص",
-  "permissions.linux.title": "راه‌اندازی توزیع لینوکس",
-  "permissions.linux.description": "وضعیت زنده راهبر ممتاز، ابزارهای شبکه، DNS، مدیر سرویس و پراکسی دسکتاپ روی لینوکس.",
-  "permissions.linux.cap.tun": "TUN / تونل کل دستگاه",
-  "permissions.linux.cap.helper": "راهبر و احراز هویت",
-  "permissions.linux.cap.tools": "ابزارهای شبکه",
-  "permissions.linux.cap.init": "مدیر سرویس و سیستم آغاز",
-  "permissions.linux.cap.dns": "DNS از تونل",
-  "permissions.linux.cap.proxy": "پراکسی سیستم",
-  "permissions.linux.cap.profile": "پروفایل‌های برنامه",
-  "permissions.linux.helperHint": "راهبر دستگاه TUN، مسیرها، فایروال و توقیف DNS را می‌سازد. اتصال اول ممکن است یک پنجره رمز polkit را نشان دهد؛ راهبر این تأیید را برای کاربر شما در /var/lib/ordonnanz-helper/authorized-uids به خاطر می‌سپارد، بنابراین اتصال دوباره، بستن و باز کردن برنامه و قطع اتصال دیگر رمز نمی‌خواهد تا زمانی که مدیر آن فایل را پاک کند. DNS از توقیف راهبر استفاده می‌کند و رمز مدیریتی اضافه نمی‌خواهد. در سیستم‌های بدون polkit فقط راهبری که با همان کاربر یا صریحاً با root اجرا شده باشد پذیرفته می‌شود. اگر راهبر موجود نیست، بسته توزیع را نصب و سرویس را اجرا کنید و سپس دوباره تلاش کنید.",
-  "permissions.linux.systemdHint": "در توزیع‌های systemd (دبیان/اوبونتو، فدورا، openSUSE، آرچ) دیمن به‌صورت سرویس کاربر و راهبر به‌صورت سرویس سیستمی اختصاصی اجرا می‌شود. در آلپاین/OpenRC هر دو به‌صورت کاربران اختصاصی مدیریت می‌شوند و راهبر از توانمندی فایل استفاده می‌کند؛ آلپاین فقط CLI، دیمن، راهبر، سرور و MCP را دارد و رابط گرافیکی دسکتاپ ندارد.",
-  "permissions.linux.proxyHint": "حالت پراکسی سیستم فقط در نشست شناسایی‌شده GNOME (gsettings) یا KDE Plasma (kioslaverc) کار می‌کند. در XFCE، دسکتاپ‌های دیگر یا نشست بدون نمایشگر غیرفعال است: از «فقط پراکسی محلی» یا متغیرهای http_proxy/https_proxy/no_proxy به‌صورت دستی استفاده کنید.",
-  "permissions.linux.profileHint": "پروفایل‌های لینوکس توسط ordonnanz مدیریت می‌شوند و در منوی VPN برنامه NetworkManager در GNOME/KDE دیده نمی‌شوند؛ افزونه NetworkManager نصب نمی‌شود.",
-  "permissions.linux.autostartHint": "اجرای خودکار و کنترل سرویس در اختیار systemd/OpenRC است؛ هیچ ورودی اجرای خودکار گرافیکی جدا نصب نمی‌شود.",
-};
-
-export const MESSAGES: Record<Locale, Record<string, string>> = { en: EN, fa: FA };
+export const MESSAGES: Record<Locale, Record<string, string>> = { en: EN };
 
 export const resolveDirection = (
-  language: Locale,
+  _language: Locale,
   preference: DirectionPreference = "auto",
-): Direction =>
-  preference === "auto" ? (RTL_LOCALES.includes(language) ? "rtl" : "ltr") : preference;
+): Direction => preference === "auto" ? "ltr" : preference;
 
 export type Translate = (
   key: string,
@@ -317,10 +171,10 @@ export const createTranslator =
     return text;
   };
 
-export const formatNumber = (value: number, language: Locale): string =>
-  new Intl.NumberFormat(language === "fa" ? "fa-IR" : "en-US").format(value);
+export const formatNumber = (value: number, _language: Locale): string =>
+  new Intl.NumberFormat("en-US").format(value);
 
-export const formatBytes = (bytes: number, language: Locale): string => {
+export const formatBytes = (bytes: number, _language: Locale): string => {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let value = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
   let unit = 0;
@@ -328,18 +182,18 @@ export const formatBytes = (bytes: number, language: Locale): string => {
     value /= 1024;
     unit += 1;
   }
-  const formatted = new Intl.NumberFormat(language === "fa" ? "fa-IR" : "en-US", {
+  const formatted = new Intl.NumberFormat("en-US", {
     maximumFractionDigits: unit === 0 ? 0 : 1,
   }).format(value);
   return `${formatted} ${units[unit]}`;
 };
 
-export const formatDuration = (seconds: number, language: Locale): string => {
+export const formatDuration = (seconds: number, _language: Locale): string => {
   const safe = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
   const hours = Math.floor(safe / 3600);
   const minutes = Math.floor((safe % 3600) / 60);
   const secs = safe % 60;
-  const formatter = new Intl.NumberFormat(language === "fa" ? "fa-IR" : "en-US");
+  const formatter = new Intl.NumberFormat("en-US");
   if (hours > 0) {
     return `${formatter.format(hours)}h ${formatter.format(minutes)}m`;
   }

@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn positions_count_utf16_units() {
-        let source = "{\n  \"tag\": \"ایران 😀\",\n  \"x\": 1\n}";
+        let source = "{\n  \"tag\": \"Iran 😀\",\n  \"x\": 1\n}";
         let offset = source.find("\"x\"").expect("fixture contains the key");
         let position = position(source, offset as u32);
         assert_eq!(position.line, 2);

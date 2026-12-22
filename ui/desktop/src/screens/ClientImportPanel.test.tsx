@@ -27,7 +27,7 @@ const sources: ImportSourcesResponse = {
       delete_source_supported: true,
       delete_source_note: "Each NekoRay profile is one JSON file.",
       profiles: [
-        { id: "1", name: "Persian Node", kind: "vless", importable: true, detail: "maps to an ordonnanz profile" },
+        { id: "1", name: "Sample Node", kind: "vless", importable: true, detail: "maps to an ordonnanz profile" },
       ],
     },
   ],
@@ -46,7 +46,7 @@ describe("client import panel", () => {
     const response: ImportFromClientResponse = {
       source_id: "nekoray",
       profiles: [
-        { source_profile_id: "1", source_name: "Persian Node", status: "imported", profile_name: "Persian_Node", detail: "imported" },
+        { source_profile_id: "1", source_name: "Sample Node", status: "imported", profile_name: "Sample_Node", detail: "imported" },
         { source_profile_id: "2", source_name: "Chain", status: "skipped", detail: "not mapped" },
         { source_profile_id: "3", source_name: "Broken", status: "failed", detail: "invalid" },
       ],
@@ -99,7 +99,7 @@ describe("client import panel", () => {
         initialResult={{
           source_id: "nekoray",
           profiles: [
-            { source_profile_id: "1", source_name: "Persian Node", status: "imported", profile_name: "Persian_Node", detail: "imported" },
+            { source_profile_id: "1", source_name: "Sample Node", status: "imported", profile_name: "Sample_Node", detail: "imported" },
           ],
           deleted_files: ["/Users/fixture/Library/Application Support/nekoray/profiles/1.json"],
           notes: [],
@@ -107,7 +107,7 @@ describe("client import panel", () => {
       />,
     );
     expect(html).toContain("Imported 1 profile(s), skipped 0, failed 0; deleted 1 source file(s).");
-    expect(html).toContain("Persian Node → Persian_Node");
+    expect(html).toContain("Sample Node → Sample_Node");
     expect(html).toContain("Deleted source files:");
   });
 });

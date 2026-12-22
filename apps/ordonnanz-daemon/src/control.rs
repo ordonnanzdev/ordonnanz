@@ -4361,7 +4361,7 @@ fn validate_settings(settings: &SettingsDocument) -> Result<(), DaemonError> {
         &appearance.font_family,
         &["system", "sans", "serif", "mono"],
     )?;
-    settings_choice("locale.language", &settings.locale.language, &["en", "fa"])?;
+    settings_choice("locale.language", &settings.locale.language, &["en"])?;
     settings_choice(
         "locale.direction",
         &settings.locale.direction,
@@ -4868,7 +4868,7 @@ fn settings_capabilities(
         CapabilityView {
             key: "locale.rtl".to_string(),
             supported: true,
-            detail: "English and Persian with mirrored layout direction".to_string(),
+            detail: "English interface with mirrored layout direction".to_string(),
         },
         CapabilityView {
             key: "visibility.app_attribution".to_string(),

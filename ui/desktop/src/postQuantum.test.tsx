@@ -38,7 +38,7 @@ describe("post-quantum connection evidence and guidance", () => {
 
   it("renders only the visible section guides and keeps the controls accessible in RTL", () => {
     const render = (dismissed_tips: string[], post_quantum_policy: "warn" | "require" = "warn") => renderToStaticMarkup(
-      <I18nProvider initialLanguage="fa">
+      <I18nProvider initialLanguage="en" initialDirection="rtl">
         {SECURITY_TIPS.map((tip) => <SecurityTipNote key={tip.id} tip={tip}
           visible={isSecurityTipVisible({ dismissed_tips, post_quantum_policy }, tip.id)}
           onDismiss={() => {}} />)}
@@ -46,13 +46,13 @@ describe("post-quantum connection evidence and guidance", () => {
     );
     const one = render([SECURITY_TIPS[0].id, "future.tip"]);
     expect(one).toContain('dir="rtl"');
-    expect(one).not.toContain('role="note" aria-label="اتصال"');
-    expect(one).toContain('role="note" aria-label="ویرایشگر پروفایل"');
-    expect(one).toContain('role="note" aria-label="ویرایشگر خروجی"');
-    expect(one).toContain("دیگر نشان نده");
+    expect(one).not.toContain('role="note" aria-label="Connection"');
+    expect(one).toContain('role="note" aria-label="Profile editor"');
+    expect(one).toContain('role="note" aria-label="Outbound editor"');
+    expect(one).toContain("show this again");
     const restored = render([SECURITY_TIPS[1].id]);
-    expect(restored).toContain('role="note" aria-label="اتصال"');
-    expect(restored).not.toContain('role="note" aria-label="ویرایشگر پروفایل"');
+    expect(restored).toContain('role="note" aria-label="Connection"');
+    expect(restored).not.toContain('role="note" aria-label="Profile editor"');
     expect(render([], "require")).not.toContain('role="note"');
     expect(isSecurityTipVisible({ dismissed_tips: [SECURITY_TIPS[0].id], post_quantum_policy: "warn" }, "future.tip")).toBe(true);
   });

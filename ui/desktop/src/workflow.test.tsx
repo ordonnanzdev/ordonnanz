@@ -30,7 +30,7 @@ describe("desktop end-to-end workflow harness", () => {
     expect(resolved.every((element) => element !== null)).toBe(true);
   });
 
-  it("renders Persian RTL shell chrome for the same workflow", () => {
+  it("renders English shell chrome for the same workflow", () => {
     const html = renderWithProviders(
       <AppShell active="settings" onNavigate={() => undefined}>
         <ScreenContent screen="settings" onNavigate={() => undefined} />

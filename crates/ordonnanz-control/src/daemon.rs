@@ -920,7 +920,7 @@ impl Default for AppearanceSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocaleSettings {
-    /// Interface language: `en` or `fa`.
+    /// Interface language: `en`.
     pub language: String,
     /// Layout direction: `auto`, `ltr` or `rtl`.
     pub direction: String,

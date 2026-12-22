@@ -101,8 +101,8 @@ export const daemonRequest = async <T>(
   return response.data as T;
 };
 
-export const connectionNotifications = (enabled: boolean, persian: boolean): Promise<string[]> =>
-  invokeHost("connection_notifications", { enabled, persian });
+export const connectionNotifications = (enabled: boolean): Promise<string[]> =>
+  invokeHost("connection_notifications", { enabled });
 
 export const daemonStatus = (): Promise<StatusResponse> => invokeHost("daemon_status");
 

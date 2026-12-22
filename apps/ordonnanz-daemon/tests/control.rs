@@ -2271,7 +2271,7 @@ fn served_daemon_persists_validates_backs_up_and_restores_typed_settings() {
     desired.appearance.transparency = true;
     desired.appearance.font_size = 16;
     desired.appearance.font_family = "sans".to_string();
-    desired.locale.language = "fa".to_string();
+    desired.locale.language = "en".to_string();
     desired.locale.direction = "rtl".to_string();
     desired.window.close_to_tray = false;
     desired.window.start_minimized = true;

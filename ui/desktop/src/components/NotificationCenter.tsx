@@ -1,5 +1,4 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { useI18n } from "../i18n";
 import { connectionNotifications } from "../bridge/client";
 import { inbox, notify } from "../notifications";
 import { Button, Dialog, DialogActions, IconButton } from "./ui";
@@ -7,7 +6,7 @@ import "./notifications.css";
 
 const preference = "ordonnanz.desktop.systemAlerts";
 
-function useSystemAlerts(fa: boolean) {
+function useSystemAlerts() {
   const [enabled, setEnabled] = useState(() => {
     try { return window.localStorage.getItem(preference) !== "off"; }
     catch { return true; }
@@ -20,7 +19,7 @@ function useSystemAlerts(fa: boolean) {
       if (busy) return;
       busy = true;
       try {
-        const messages = await connectionNotifications(enabled, fa);
+        const messages = await connectionNotifications(enabled);
         // Draining is destructive. Keep messages even if the preference just changed.
         for (const message of messages) notify(message, "vpn");
         if (alive) setUnavailable(false);
@@ -31,7 +30,7 @@ function useSystemAlerts(fa: boolean) {
     void collect();
     const timer = window.setInterval(collect, 3000);
     return () => { alive = false; window.clearInterval(timer); };
-  }, [enabled, fa]);
+  }, [enabled]);
   return { enabled, unavailable, toggle(next: boolean) {
     setEnabled(next);
     try { window.localStorage.setItem(preference, next ? "on" : "off"); }
@@ -40,9 +39,8 @@ function useSystemAlerts(fa: boolean) {
 }
 
 export function NotificationCenter() {
-  const fa = useI18n().language === "fa";
-  const system = useSystemAlerts(fa);
-  const title = fa ? "اعلان‌ها" : "Notifications";
+  const system = useSystemAlerts();
+  const title = "Notifications";
   const items = useSyncExternalStore(inbox.subscribe, inbox.snapshot, inbox.snapshot);
   const unread = items.filter(item => !item.read).length;
   const [open, setOpen] = useState(false);
@@ -59,7 +57,7 @@ export function NotificationCenter() {
 
   return <>
     <button className="notice-bell" type="button" aria-haspopup="dialog" aria-expanded={open}
-      aria-label={title + (unread ? (fa ? `، ${unread} خوانده‌نشده` : `, ${unread} unread`) : "")}
+      aria-label={title + (unread ? `, ${unread} unread` : "")}
       title={title} onClick={() => { setPreview(undefined); setOpen(true); }}>
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
         strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -73,31 +71,29 @@ export function NotificationCenter() {
     </div>
     <Dialog open={open} title={title} onClose={() => setOpen(false)}
       footer={<DialogActions actions={<>
-        <Button size="sm" disabled={!unread} onClick={inbox.read}>{fa ? "همه خوانده شدند" : "Mark all as read"}</Button>
-        <Button size="sm" variant="ghost" disabled={!items.length} onClick={inbox.clear}>{fa ? "پاک کردن همه" : "Clear all"}</Button>
+        <Button size="sm" disabled={!unread} onClick={inbox.read}>Mark all as read</Button>
+        <Button size="sm" variant="ghost" disabled={!items.length} onClick={inbox.clear}>Clear all</Button>
       </>} />}>
       <label className="notice-option">
         <input type="checkbox" checked={system.enabled} onChange={event => system.toggle(event.target.checked)} />
-        {fa ? "اعلان‌های سیستم‌عامل" : "System notifications"}
+        System notifications
       </label>
-      <p className="ui-field__hint">{fa
-        ? "برای تغییر شبکه و اتصال مجدد VPN، نمایش اعلان را در سیستم‌عامل مجاز کنید. پیام‌ها در برنامه هم می‌مانند."
-        : "Allow notifications in system settings for network changes and VPN recovery. Messages stay here even when this is off."}</p>
-      {system.unavailable && <p role="alert">{fa ? "دسترسی به اعلان‌های اتصال ممکن نیست." : "Connection alerts are unavailable."}</p>}
-      {!items.length && <p className="notice-empty">{fa ? "هنوز اعلانی ندارید." : "No notifications yet."}</p>}
+      <p className="ui-field__hint">Allow notifications in system settings for network changes and VPN recovery. Messages stay here even when this is off.</p>
+      {system.unavailable && <p role="alert">Connection alerts are unavailable.</p>}
+      {!items.length && <p className="notice-empty">No notifications yet.</p>}
       <ol className="notice-list">
         {items.map(item => <li key={item.id} className={item.read ? "" : "is-unread"}>
           <div>
             <small>
-              {!item.read && <span className="ui-visually-hidden">{fa ? "خوانده‌نشده" : "Unread"}</span>}
+              {!item.read && <span className="ui-visually-hidden">Unread</span>}
               {item.source === "vpn" ? "VPN" : "Ordonnanz"} · {" "}
               <time dateTime={new Date(item.at).toISOString()}>
-                {new Date(item.at).toLocaleString(fa ? "fa-IR" : "en", { dateStyle: "short", timeStyle: "short" })}
+                {new Date(item.at).toLocaleString("en", { dateStyle: "short", timeStyle: "short" })}
               </time>
             </small>
             <p dir="auto">{item.message}</p>
           </div>
-          <IconButton label={fa ? "حذف اعلان" : "Dismiss notification"} icon="×" onClick={() => inbox.remove(item.id)} />
+          <IconButton label="Dismiss notification" icon="×" onClick={() => inbox.remove(item.id)} />
         </li>)}
       </ol>
     </Dialog>

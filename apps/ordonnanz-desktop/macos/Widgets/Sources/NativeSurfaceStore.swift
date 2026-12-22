@@ -606,66 +606,59 @@ enum NativeSurfaceFormat {
 }
 
 enum NativeSurfaceCopy {
-    private static var isPersian: Bool {
-        Locale.preferredLanguages.first?.lowercased().hasPrefix("fa") == true
-    }
-
-    static var widgetTitle: String { isPersian ? "اتصال ordonnanz" : "ordonnanz connection" }
+    static var widgetTitle: String { "ordonnanz connection" }
     static var widgetDescription: String {
-        isPersian ? "وضعیت اتصال، ترافیک، انتخاب پروفایل و اقدام‌های سریع" : "Connection status, traffic, profile picker and quick actions."
+        "Connection status, traffic, profile picker and quick actions."
     }
-    static var controlTitle: String { isPersian ? "ordonnanz" : "ordonnanz" }
+    static var controlTitle: String { "ordonnanz" }
     static var controlDescription: String {
-        isPersian ? "اتصال ordonnanz را روشن یا خاموش کن" : "Connect or disconnect ordonnanz."
+        "Connect or disconnect ordonnanz."
     }
-    static var connect: String { isPersian ? "اتصال" : "Connect" }
-    static var disconnect: String { isPersian ? "قطع" : "Disconnect" }
-    static var connected: String { isPersian ? "متصل" : "Connected" }
-    static var disconnected: String { isPersian ? "قطع" : "Disconnected" }
-    static var updated: String { isPersian ? "به‌روزرسانی" : "Updated" }
-    static var refresh: String { isPersian ? "تازه‌سازی" : "Refresh" }
-    static var nextCheck: String { isPersian ? "بررسی بعدی" : "Next check" }
-    static var sessionTraffic: String { isPersian ? "نشست" : "Session" }
-    static var totalTraffic: String { isPersian ? "کل" : "Total" }
-    static var upload: String { isPersian ? "ارسال" : "Upload" }
-    static var download: String { isPersian ? "دریافت" : "Download" }
-    static var profiles: String { isPersian ? "پروفایل‌ها" : "Profiles" }
-    static var group: String { isPersian ? "گروه" : "Group" }
-    static var close: String { isPersian ? "بستن" : "Close" }
-    static var previousPage: String { isPersian ? "صفحهٔ قبل" : "Previous page" }
-    static var nextPage: String { isPersian ? "صفحهٔ بعد" : "Next page" }
-    static var selectProfile: String { isPersian ? "انتخاب پروفایل" : "Select profile" }
-    static var moreProfilesHint: String { isPersian ? "پروفایل‌های بیشتر در برنامه" : "More profiles in app" }
-    static var switchProfile: String { isPersian ? "تغییر پروفایل" : "Switch profile" }
-    static var switchShort: String { isPersian ? "تغییر" : "Switch" }
-    static var openShort: String { isPersian ? "بازکردن" : "Open" }
+    static var connect: String { "Connect" }
+    static var disconnect: String { "Disconnect" }
+    static var connected: String { "Connected" }
+    static var disconnected: String { "Disconnected" }
+    static var updated: String { "Updated" }
+    static var refresh: String { "Refresh" }
+    static var nextCheck: String { "Next check" }
+    static var sessionTraffic: String { "Session" }
+    static var totalTraffic: String { "Total" }
+    static var upload: String { "Upload" }
+    static var download: String { "Download" }
+    static var profiles: String { "Profiles" }
+    static var group: String { "Group" }
+    static var close: String { "Close" }
+    static var previousPage: String { "Previous page" }
+    static var nextPage: String { "Next page" }
+    static var selectProfile: String { "Select profile" }
+    static var moreProfilesHint: String { "More profiles in app" }
+    static var switchProfile: String { "Switch profile" }
+    static var switchShort: String { "Switch" }
+    static var openShort: String { "Open" }
     static var actionUnavailable: String {
-        isPersian ? "وضعیت سطح هنوز آماده نیست؛ ordonnanz را باز کن" : "The surface is not ready yet. Open ordonnanz or retry shortly."
+        "The surface is not ready yet. Open ordonnanz or retry shortly."
     }
     static var staleHint: String {
-        isPersian ? "برای مشاهده وضعیت، ordonnanz را باز کن" : "Open ordonnanz to refresh"
+        "Open ordonnanz to refresh"
     }
-    static var openApp: String { isPersian ? "بازکردن ordonnanz" : "Open ordonnanz" }
+    static var openApp: String { "Open ordonnanz" }
     static var manageInApp: String {
-        isPersian ? "تغییر اتصال از برنامه ordonnanz" : "Manage connection in ordonnanz"
+        "Manage connection in ordonnanz"
     }
 
     static func activeConnections(_ count: UInt64) -> String {
-        if isPersian {
-            return "\(count) اتصال باز"
-        }
-        return count == 1 ? "1 open connection" : "\(count) open connections"
+        count == 1 ? "1 open connection" : "\(count) open connections"
     }
 
     static func statusLabel(_ state: SurfaceConnectionState) -> String {
         switch state {
-        case .idle: return isPersian ? "آماده اتصال" : "Ready"
-        case .starting: return isPersian ? "در حال اتصال" : "Connecting"
+        case .idle: return "Ready"
+        case .starting: return "Connecting"
         case .active: return connected
-        case .stopping: return isPersian ? "در حال قطع" : "Disconnecting"
-        case .error: return isPersian ? "خطا" : "Error"
-        case .unavailable: return isPersian ? "در دسترس نیست" : "Unavailable"
-        case .stale: return isPersian ? "وضعیت قدیمی" : "Status stale"
+        case .stopping: return "Disconnecting"
+        case .error: return "Error"
+        case .unavailable: return "Unavailable"
+        case .stale: return "Status stale"
         }
     }
 

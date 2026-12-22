@@ -277,22 +277,23 @@ describe("desktop settings screen", () => {
     expect(describeFailure(new Error("boom"))).toBe("boom");
   });
 
-  it("renders Persian labels in RTL when the provider language is Persian", () => {
+  it("renders English labels in RTL when layout direction is set to RTL", () => {
     const html = renderToStaticMarkup(
       <ThemeProvider>
-        <I18nProvider initialLanguage="fa">
+        <I18nProvider initialLanguage="en" initialDirection="rtl">
           <SettingsScreen
             initial={{
               ...response,
-              settings: { ...settings, locale: { language: "fa", direction: "auto" } },
+              settings: { ...settings, locale: { language: "en", direction: "rtl" } },
             }}
           />
         </I18nProvider>
       </ThemeProvider>,
     );
     expect(html).toContain('dir="rtl"');
-    expect(html).toContain("ظاهر");
-    expect(html).toContain("بازنشانی");
+    expect(html).toContain('lang="en"');
+    expect(html).toContain("Appearance");
+    expect(html).toContain("Reset");
   });
 
   it("hides macOS-only widget options and backup sections on Linux and Windows", () => {

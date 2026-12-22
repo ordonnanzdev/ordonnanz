@@ -183,7 +183,7 @@ export const App = () => {
       .then(({ settings }) => {
         if (!alive) return;
         setPreferences(preferencesFromAppearance(settings.appearance));
-        setLanguage(settings.locale.language === "fa" ? "fa" : "en");
+        setLanguage("en");
         const direction = settings.locale.direction;
         setDirectionPreference(direction === "rtl" || direction === "ltr" ? direction : "auto");
         if (settings.shortcuts) setShortcutsSettings(settings.shortcuts);

@@ -860,8 +860,8 @@ mod tests {
 
     #[test]
     fn incremental_change_replaces_utf16_range() {
-        let mut source = "{\n  \"tag\": \"ایران 😀\",\n  \"x\": 1\n}".to_string();
-        let target = "\"ایران 😀\"";
+        let mut source = "{\n  \"tag\": \"Iran 😀\",\n  \"x\": 1\n}".to_string();
+        let target = "\"Iran 😀\"";
         let start_byte = source.find(target).expect("fixture string") as u32;
         let end_byte = start_byte + target.len() as u32;
         let change = TextDocumentContentChangeEvent {
@@ -870,11 +870,11 @@ mod tests {
                 crate::position(&source, end_byte),
             )),
             range_length: None,
-            text: "\"فرانسه\"".to_string(),
+            text: "\"France\"".to_string(),
         };
         apply_change(&mut source, &change);
-        assert!(source.contains("\"فرانسه\""));
-        assert!(!source.contains("ایران"));
+        assert!(source.contains("\"France\""));
+        assert!(!source.contains("Iran"));
         let full = TextDocumentContentChangeEvent {
             range: None,
             range_length: None,
@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn semantic_tokens_cover_keys_values_and_comments() {
-        let source = "{\n  // note\n  \"config_version\": 1,\n  \"tag\": \"ایران 😀\"\n}";
+        let source = "{\n  // note\n  \"config_version\": 1,\n  \"tag\": \"Iran 😀\"\n}";
         let tokens = semantic_tokens(source).expect("tokens");
         assert!(!tokens.data.is_empty());
         assert_eq!(tokens.data.len() % 5, 0);
@@ -951,7 +951,7 @@ mod tests {
 
     #[test]
     fn offsets_round_trip_through_utf16_positions() {
-        let source = "{\n  \"tag\": \"ایران\",\n  \"x\": 1\n}";
+        let source = "{\n  \"tag\": \"Iran\",\n  \"x\": 1\n}";
         let offset = source.find("\"x\"").expect("fixture") as u32;
         let (line, column) = line_column(source, offset);
         let position = Position::new(line - 1, column - 1);

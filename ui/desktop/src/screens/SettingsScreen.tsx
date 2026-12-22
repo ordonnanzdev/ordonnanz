@@ -285,7 +285,7 @@ export const SettingsScreen = ({
 
   const applyRuntime = (settings: SettingsDocument) => {
     setPreferences(preferencesFromAppearance(settings.appearance));
-    setLanguage(settings.locale.language === "fa" ? "fa" : "en");
+    setLanguage("en");
     const direction = settings.locale.direction;
     setDirectionPreference(direction === "rtl" || direction === "ltr" ? direction : "auto");
     setShortcuts(settings.shortcuts ?? defaultShortcutSettings());
@@ -399,7 +399,10 @@ export const SettingsScreen = ({
         }
         await nativeInstallTunHelper();
       }
-      const response = await settingsApi.update(draft);
+      const response = await settingsApi.update({
+        ...draft,
+        locale: { ...draft.locale, language: "en" },
+      });
       setSaved(response.settings);
       setDraft(response.settings);
       applyRuntime(response.settings);
@@ -990,11 +993,10 @@ export const SettingsScreen = ({
             <SelectField
               label={t("settings.language")}
               shortcut="settings.language"
-              value={draft.locale.language}
-              onChange={(event) => update((next) => { next.locale.language = event.target.value; })}
+              value="en"
+              onChange={() => update((next) => { next.locale.language = "en"; })}
             >
               <option value="en">English</option>
-              <option value="fa">فارسی</option>
             </SelectField>
             <SelectField
               label={t("settings.direction")}

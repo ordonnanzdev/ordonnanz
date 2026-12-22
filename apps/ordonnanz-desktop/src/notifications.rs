@@ -19,29 +19,16 @@ enum Alert {
 }
 
 impl Alert {
-    fn body(self, fa: bool) -> &'static str {
-        let (en, persian) = match self {
-            Self::Changed => (
-                "Network changed. Check VPN status.",
-                "شبکه تغییر کرد. وضعیت VPN را بررسی کنید.",
-            ),
-            Self::Offline => ("Network connection lost.", "اتصال شبکه قطع شد."),
-            Self::Restored => (
-                "Network available again. Check VPN status.",
-                "شبکه دوباره در دسترس است. وضعیت VPN را بررسی کنید.",
-            ),
-            Self::Interrupted => ("VPN connection interrupted.", "اتصال VPN قطع شد."),
-            Self::Failed => (
-                "VPN reconnect failed. Check Diagnostics.",
-                "اتصال مجدد VPN ناموفق بود. عیب‌یابی را بررسی کنید.",
-            ),
-            Self::Reconnected => ("VPN reconnected.", "VPN دوباره وصل شد."),
-            Self::RecoveredNetwork => (
-                "VPN reconnected after a network change.",
-                "پس از تغییر شبکه، VPN دوباره وصل شد.",
-            ),
-        };
-        if fa { persian } else { en }
+    fn body(self) -> &'static str {
+        match self {
+            Self::Changed => "Network changed. Check VPN status.",
+            Self::Offline => "Network connection lost.",
+            Self::Restored => "Network available again. Check VPN status.",
+            Self::Interrupted => "VPN connection interrupted.",
+            Self::Failed => "VPN reconnect failed. Check Diagnostics.",
+            Self::Reconnected => "VPN reconnected.",
+            Self::RecoveredNetwork => "VPN reconnected after a network change.",
+        }
     }
 }
 
@@ -157,7 +144,7 @@ impl Monitor {
 
 #[derive(Default)]
 struct Delivery {
-    preferences: Option<(bool, bool)>,
+    preferences: Option<bool>,
     pending: Vec<Alert>,
     reopening: Option<bool>,
 }
@@ -201,7 +188,7 @@ impl Alerts {
 
     fn enqueue(&self, observed: Option<Alert>, state: Option<&str>) -> Option<&'static str> {
         let mut delivery = self.0.lock().ok()?;
-        let (enabled, fa) = delivery.preferences?;
+        let enabled = delivery.preferences?;
         // A successful up request can return while the tunnel is still starting.
         let reopened = match (delivery.reopening, state) {
             (Some(false), _) | (Some(true), Some("error")) => Some(Alert::Failed),
@@ -216,7 +203,7 @@ impl Alerts {
             delivery.pending.remove(0);
         }
         delivery.pending.push(alert);
-        enabled.then(|| alert.body(fa))
+        enabled.then(|| alert.body())
     }
 }
 
@@ -225,17 +212,12 @@ impl Alerts {
 pub(crate) fn connection_notifications(
     alerts: tauri::State<'_, Alerts>,
     enabled: bool,
-    persian: bool,
 ) -> Vec<&'static str> {
     let Ok(mut delivery) = alerts.inner().0.lock() else {
         return Vec::new();
     };
-    delivery.preferences = Some((enabled, persian));
-    delivery
-        .pending
-        .drain(..)
-        .map(|event| event.body(persian))
-        .collect()
+    delivery.preferences = Some(enabled);
+    delivery.pending.drain(..).map(Alert::body).collect()
 }
 
 #[cfg(test)]
@@ -297,7 +279,7 @@ mod tests {
     #[test]
     fn accepted_reopen_waits_for_confirmed_state() {
         let alerts = Alerts::default();
-        alerts.0.lock().unwrap().preferences = Some((true, false));
+        alerts.0.lock().unwrap().preferences = Some(true);
         alerts.reopening(true);
         assert_eq!(alerts.enqueue(None, Some("starting")), None);
         assert_eq!(alerts.enqueue(None, None), None);
@@ -309,7 +291,7 @@ mod tests {
         alerts.reopening(true);
         assert_eq!(
             alerts.enqueue(None, Some("error")),
-            Some(Alert::Failed.body(false))
+            Some(Alert::Failed.body())
         );
     }
     #[test]
@@ -317,13 +299,13 @@ mod tests {
         let alerts = Alerts::default();
         alerts.reopening(true);
         assert_eq!(alerts.enqueue(None, Some("active")), None);
-        alerts.0.lock().unwrap().preferences = Some((false, false));
+        alerts.0.lock().unwrap().preferences = Some(false);
         assert_eq!(alerts.enqueue(None, Some("active")), None);
         assert_eq!(alerts.0.lock().unwrap().pending, vec![Alert::Reconnected]);
-        alerts.0.lock().unwrap().preferences = Some((true, true));
+        alerts.0.lock().unwrap().preferences = Some(true);
         assert_eq!(
             alerts.enqueue(Some(Alert::Reconnected), Some("active")),
-            Some("VPN دوباره وصل شد.")
+            Some("VPN reconnected.")
         );
         for alert in [
             Alert::Changed,
@@ -334,9 +316,7 @@ mod tests {
             Alert::Reconnected,
             Alert::RecoveredNetwork,
         ] {
-            for fa in [false, true] {
-                assert!(std::ffi::CString::new(alert.body(fa)).is_ok());
-            }
+            assert!(std::ffi::CString::new(alert.body()).is_ok());
         }
     }
 }
