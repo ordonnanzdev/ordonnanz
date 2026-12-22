@@ -13,6 +13,12 @@ on:
           - windows-macos
           - linux
   push:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop-release.yml'
+      - 'packaging/windows/**'
+      - 'packaging/macos/**'
+      - 'apps/ordonnanz-desktop/tauri*.conf.json'
     tags: ['v*', '!v0.1.0']
 
 permissions:
@@ -65,7 +71,7 @@ jobs:
       - name: Select installer platforms
         id: matrix
         env:
-          PACKAGE_GROUP: ${{ inputs.package_group || 'all' }}
+          PACKAGE_GROUP: ${{ inputs.package_group || (github.event_name == 'push' && github.ref_type == 'branch' && 'windows-macos') || 'all' }}
         run: |
           matrix=$(python3 .github/scripts/desktop_release.py matrix "$PACKAGE_GROUP")
           printf 'value=%s\npackage_group=%s\n' "$matrix" "$PACKAGE_GROUP" >> "$GITHUB_OUTPUT"
@@ -155,6 +161,7 @@ jobs:
           PACKAGE_VERSION: ${{ needs.source.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:GITHUB_WORKSPACE
           & ./packaging/windows/test-live-swap.ps1
           & ./packaging/windows/test-setup-session.ps1
           Push-Location apps/ordonnanz-desktop
@@ -172,9 +179,16 @@ jobs:
             'X64' { 'x64' }
             default { throw 'Unsupported Windows runner' }
           }
-          $out = 'target/release/bundle/nsis'
+          $payload = (Resolve-Path -LiteralPath 'target/release').Path
+          $desktopExecutable = Join-Path $payload 'ordonnanz-desktop.exe'
+          if (!(Test-Path -LiteralPath $desktopExecutable -PathType Leaf)) {
+            throw 'Tauri did not produce the desktop executable'
+          }
+          $out = Join-Path $payload 'bundle/nsis'
           New-Item -ItemType Directory -Force $out | Out-Null
-          & $compiler /NOCD /V2 "/DVERSION=$env:PACKAGE_VERSION" "/DARCH=$arch" "/DOUTFILE=$out/ordonnanz-$env:PACKAGE_VERSION-$arch.exe" packaging/windows/installer.nsi
+          $installer = Join-Path $out "ordonnanz-$env:PACKAGE_VERSION-$arch.exe"
+          $installerScript = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/installer.nsi'
+          & $compiler /NOCD /V2 "/DVERSION=$env:PACKAGE_VERSION" "/DARCH=$arch" "/DSOURCE_DIR=$payload" "/DOUTFILE=$installer" $installerScript
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify the local Mac app and build the installer
         if: runner.os == 'macOS'

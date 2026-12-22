@@ -3,6 +3,9 @@ name: Check documentation
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '.github/workflows/desktop-release.yml'
+      - '.github/workflows/pages.yml'
   release:
     types: [published, edited, unpublished, deleted]
   pull_request:
