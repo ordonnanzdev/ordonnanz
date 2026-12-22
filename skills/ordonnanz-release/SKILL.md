@@ -114,9 +114,9 @@ placeholders. Execute one authorized stage at a time and inspect the result.
    `npm --prefix website run build`. Inspect the generated HTML, search index,
    source maps, downloadable files, copied AGENTS.md, agent skill and llms files.
    Check links, base URL, credentials, examples and intended audience.
-3. Inspect .github/workflows/pages.yml at the selected ref. Its manual dispatch
-   includes deployment. Never use it as a build test. Only with deployment approval
-   run `gh workflow run pages.yml --repo ordonnanzdev/ordonnanz --ref REVIEWED_REF`.
+3. Inspect `website/.github/workflows/pages.yml` at the pinned website revision.
+   Only with deployment approval run
+   `gh workflow run pages.yml --repo ordonnanzdev/ordonnanzdev.github.io --ref main -f workspace_sha=REVIEWED_SHA`.
    Match the run to the intended commit, event and environment. Verify the deployed
    revision, access, navigation and downloadable content before reporting success.
 

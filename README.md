@@ -77,7 +77,7 @@ Start at [`docs/README.md`](docs/README.md). Key entry points:
 - [`docs/book/src/SUMMARY.md`](docs/book/src/SUMMARY.md) — operator and developer book
 - [`website/README.md`](website/README.md) — Docusaurus documentation site with
   tutorials, blog, releases/downloads, `/agents` portal, generated `llms.txt` and the
-  GitHub Pages deployment (`https://ordonnanzdev.github.io/ordonnanz/`)
+  GitHub Pages deployment (`https://ordonnanzdev.github.io/`)
 
 ## Repository map
 
