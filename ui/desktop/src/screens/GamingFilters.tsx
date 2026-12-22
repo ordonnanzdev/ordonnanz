@@ -1,6 +1,5 @@
 import type { ActivityGroup, GameTitle } from "../daemonApi";
 import { Button, SelectField } from "../components/ui";
-import { useI18n } from "../i18n";
 
 export const categories: Record<ActivityGroup,string> = {
   gaming:"Gaming", communication:"Communication", social:"Social", ai:"AI & Agents",
@@ -30,11 +29,9 @@ export function filterLibrary(titles: GameTitle[], filters: Filters, active: Set
 export function GamingFilters({filters, change, titles, count}: {
   filters: Filters; change: (next: Filters) => void; titles: GameTitle[]; count: number;
 }) {
-  const {language} = useI18n();
-  const tr = (en:string, fa:string) => language === "fa" ? fa : en;
   const publishers = [...new Set(titles.flatMap(t => t.publisher ? [t.publisher] : []))].sort();
   const kinds = [
-    ["all",tr("All","همه")],["games",tr("Games","بازی‌ها")],["apps",tr("Applications","برنامه‌ها")],
+    ["all","All"],["games","Games"],["apps","Applications"],
   ] as const;
   const extra = Number(!!filters.publisher) + Number(filters.running) + Number(filters.saved);
   const groups = (Object.keys(categories) as ActivityGroup[]).filter(key => titles.some(t => t.group === key));
@@ -47,35 +44,34 @@ export function GamingFilters({filters, change, titles, count}: {
       </button>)}
     </div>}
     <div className="game-line">
-      <div className="games-running" role="group" aria-label={tr("Library type","نوع عنوان")}>
+      <div className="games-running" role="group" aria-label={"Library type"}>
         {kinds.map(([kind,label]) => <Button key={kind} size="sm" aria-pressed={kind === filters.kind}
           variant={kind === filters.kind ? "primary" : "secondary"}
           onClick={() => change({...filters,kind,group:kind === "games" ? "" : filters.group})}>{label}</Button>)}
       </div>
-      <small role="status">{tr("Library","فهرست")} <bdi>{count} / {titles.length}</bdi></small>
+      <small role="status">{"Library"} <bdi>{count} / {titles.length}</bdi></small>
     </div>
     <div className="game-line">
       <details className="game-more">
-        <summary>{tr("More filters","فیلترهای بیشتر")}{extra > 0 && <bdi> · {extra}</bdi>}</summary>
+        <summary>{"More filters"}{extra > 0 && <bdi> · {extra}</bdi>}</summary>
         <div className="game-filter-options">
-          {!!publishers.length && <SelectField label={tr("Publisher group","گروه ناشر")} value={filters.publisher}
+          {!!publishers.length && <SelectField label={"Publisher group"} value={filters.publisher}
             onChange={e => change({...filters,publisher:e.target.value})}>
-            <option value="">{tr("All publishers","همهٔ ناشران")}</option>
+            <option value="">{"All publishers"}</option>
             {publishers.map(p => <option key={p}>{p}</option>)}
           </SelectField>}
           <div className="games-running">
             {(["running","saved"] as const).map(key => <Button key={key} size="sm"
               variant={filters[key] ? "primary" : "secondary"} aria-pressed={filters[key]}
               onClick={() => change({...filters,[key]:!filters[key]})}>
-              {key === "running" ? tr("Running only","فقط در حال اجرا") : tr("Saved only","فقط ذخیره‌شده‌ها")}
+              {key === "running" ? "Running only" : "Saved only"}
             </Button>)}
           </div>
-          <small>{tr("Filters change the view only. Saved titles have preferences on this device.",
-            "فیلترها فقط نمایش را تغییر می‌دهند. عنوان‌های ذخیره‌شده روی این دستگاه تنظیمات دارند.")}</small>
+          <small>{"Filters change the view only. Saved titles have preferences on this device."}</small>
         </div>
       </details>
       {(extra > 0 || filters.kind !== "all" || !!filters.group) && <Button size="sm" variant="ghost"
-        onClick={() => change(defaultFilters)}>{tr("Clear filters","پاک کردن فیلترها")}</Button>}
+        onClick={() => change(defaultFilters)}>{"Clear filters"}</Button>}
     </div>
   </div>;
 }

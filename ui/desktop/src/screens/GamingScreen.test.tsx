@@ -10,7 +10,7 @@ import sources from "./gamingIconSources.json";
 import { GamingIcon } from "./GamingIcon";
 import { hasObservedHost } from "./GamingServices";
 import { gamingChoices } from "./GamingCombo";
-import { featuredTitle, gamingActivity, GamingScreen, timeService } from "./GamingScreen";
+import { featuredTitle, gamingActivity, gamingPanelKeys, GamingScreen, timeService } from "./GamingScreen";
 
 const initial: GamingStatus = {
   active: true, measured_groups: true, available: true, enabled: true, update_seconds: 0,
@@ -78,6 +78,7 @@ describe("Gaming", () => {
     </I18nProvider></ThemeProvider>);
     expect(html).toContain("App · 1  /  Web · 2");
     expect(html).toContain("<dt>Connections</dt><dd>3</dd>");
+    expect(html).toContain("<dt>TCP</dt><dd>1</dd>");
     expect(html).toContain("All sources");
     expect(html).toContain("Web matches a browser connection");
   });
@@ -87,6 +88,7 @@ describe("Gaming", () => {
       <GamingScreen initial={status} platform="linux"/>
     </I18nProvider></ThemeProvider>);
     expect(html).toContain("<dt>Connections</dt><dd>1</dd>");
+    expect(html).toContain("<dt>TCP</dt><dd>0</dd>");
     expect(html).toContain("<dt>UDP</dt><dd>1</dd>");
     expect(html.match(/<button\b.*?<\/button>/g)?.find(b => b.includes("Test latency"))).toContain("disabled");
   });
@@ -141,6 +143,11 @@ describe("Gaming", () => {
     expect(html).toContain("<dt>Connections</dt>");
     expect(html).toContain("Received");
     expect(html).toContain("Title settings");
+    const titleSettingsAt = html.indexOf("Title settings");
+    expect(html.slice(html.lastIndexOf("<h2", titleSettingsAt), titleSettingsAt))
+      .toContain("game-title-heading");
+    expect(html.lastIndexOf("game-icon game-icon--caption", titleSettingsAt))
+      .toBeGreaterThan(html.lastIndexOf("<h2", titleSettingsAt));
     const after = {...concurrent, titles: concurrent.titles.filter(t=>!t.game), flows: concurrent.flows.filter(f=>f.title!=="poe2")};
     expect(featuredTitle(after)?.id).toBe("discord");
     expect(gamingActivity(after)).toHaveLength(2);
@@ -290,6 +297,12 @@ describe("Gaming", () => {
     expect(ids({kind:"apps"})).toEqual(["ubisoft"]);
     expect(ids({kind:"apps",publisher:"2K"})).toEqual([]);
     expect(ids({})).toHaveLength(4);
+  });
+  it("keeps sibling Live connections and Service routes panels on distinct React keys", () => {
+    const keys = gamingPanelKeys("discord", "1-2-3");
+    expect(keys.connections).not.toBe(keys.services);
+    expect(keys.connections).toContain("discord:1-2-3");
+    expect(keys.services).toContain("discord:1-2-3");
   });
   it("places every matching connection in one table between service tests and routes", () => {
     const flows = Array.from({length: 8}, (_, id) => ({

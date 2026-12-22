@@ -2,7 +2,6 @@ import { useState } from "react";
 import { createPortal } from "react-dom";
 import { Badge, Button, Dialog, DialogActions, Panel } from "../components/ui";
 import type { DomainRoute, DownloadAction, DownloadRoute, GamingStatus } from "../daemonApi";
-import { useI18n } from "../i18n";
 
 const categories: Record<string, string[]> = {
   steam: ["store", "login", "api", "community", "downloads"],
@@ -25,50 +24,48 @@ export function GamingServices({data, selected, saving, failed, change}: {
   failed: boolean;
   change: (token: string, action: DownloadAction) => void;
 }) {
-  const {language} = useI18n();
-  const tr = (en: string, fa: string) => language === "fa" ? fa : en;
   const labels: Record<string,string> = {
-    store: tr("Store", "فروشگاه"), login: tr("Sign-in", "ورود"),
-    api: tr("Online API", "سرویس آنلاین API"), community: tr("Community", "انجمن"),
-    invites: tr("Invites", "دعوت‌ها"), gateway: tr("Gateway", "درگاه پیام‌ها"),
-    voice: tr("Voice signaling", "برقراری تماس صوتی"),
-    attachments: tr("Attachments", "پیوست‌ها"), media: selected === "discord" ? tr("Media proxy", "واسط رسانه") : tr("Media assets", "فایل‌های رسانه‌ای"),
-    updates: tr("Updates", "به‌روزرسانی‌ها"), status: tr("Service status", "وضعیت سرویس"),
-    support: tr("Support", "پشتیبانی"), website: tr("Website", "وب‌سایت"),
-    service: tr("Service website", "وب‌سایت سرویس"),
-    downloads: tr("Downloads", "دانلودها"), friends: tr("Friends", "دوستان"),
+    store: "Store", login: "Sign-in",
+    api: "Online API", community: "Community",
+    invites: "Invites", gateway: "Gateway",
+    voice: "Voice signaling",
+    attachments: "Attachments", media: selected === "discord" ? "Media proxy" : "Media assets",
+    updates: "Updates", status: "Service status",
+    support: "Support", website: "Website",
+    service: "Service website",
+    downloads: "Downloads", friends: "Friends",
   };
   const reasons: Record<string,string> = {
-    connect: tr("Connection failed","اتصال ناموفق"),
-    timeout: tr("Timed out","پایان مهلت"),
-    tls: tr("TLS failed","خطای TLS"),
-    interface: tr("No direct interface","رابط مستقیم در دسترس نیست"),
-    http: tr("Invalid response","پاسخ نامعتبر"),
-    fallback: tr("Direct failed, retried VPN","اتصال مستقیم ناموفق بود، تلاش مجدد با VPN"),
+    connect: "Connection failed",
+    timeout: "Timed out",
+    tls: "TLS failed",
+    interface: "No direct interface",
+    http: "Invalid response",
+    fallback: "Direct failed, retried VPN",
   };
   const policies = {
-    blocked: tr("Blocked by your routing rules","مسدود طبق قوانین مسیریابی شما"),
-    direct: tr("Already routed directly","مسیر مستقیم از قبل فعال است"),
-    rule: tr("Managed by a routing rule","تابع قانون مسیریابی"),
-    unavailable: tr("No test connector","مسیر تست در دسترس نیست"),
+    blocked: "Blocked by your routing rules",
+    direct: "Already routed directly",
+    rule: "Managed by a routing rule",
+    unavailable: "No test connector",
   };
   const outcome = (status: string | null | undefined, ms: number | null) => {
     if (status && reasons[status]) return reasons[status];
     const code = status ? "HTTP " + status : "";
-    return [code, ms == null ? "" : ms + " ms"].filter(Boolean).join(" · ") || tr("No result","بدون نتیجه");
+    return [code, ms == null ? "" : ms + " ms"].filter(Boolean).join(" · ") || "No result";
   };
   const advice = (route: DownloadRoute) => {
     if (route.policy) return policies[route.policy];
-    if (route.checking) return tr("Comparing…","در حال مقایسه…");
+    if (route.checking) return "Comparing…";
     if (!route.fresh) return "DNS match unavailable";
-    if (route.recommended) return tr("Direct responded faster","پاسخ مستقیم سریع‌تر بود");
-    if (!route.tested) return tr("Untested","تست نشده");
-    if (route.direct_status === "451") return tr("Direct request restricted (451)","درخواست مستقیم محدود شده (۴۵۱)");
-    if (route.direct_status === "403") return tr("Direct request denied (403)","درخواست مستقیم رد شده (۴۰۳)");
-    if (route.direct_status?.startsWith("2")) return tr("Direct responded successfully","پاسخ مستقیم موفق بود");
+    if (route.recommended) return "Direct responded faster";
+    if (!route.tested) return "Untested";
+    if (route.direct_status === "451") return "Direct request restricted (451)";
+    if (route.direct_status === "403") return "Direct request denied (403)";
+    if (route.direct_status?.startsWith("2")) return "Direct responded successfully";
     if (route.direct_status === "tls") return "Direct TLS handshake failed";
     if (route.direct_ms == null && route.vpn_status?.startsWith("2")) return "Only VPN returned HTTP headers";
-    return tr("Review both results","هر دو نتیجه را بررسی کنید");
+    return "Review both results";
   };
   const [comparison, setComparison] = useState<{token:string; container:Element}>();
   const openComparison = (token:string, trigger:HTMLElement) => {
@@ -110,29 +107,24 @@ export function GamingServices({data, selected, saving, failed, change}: {
     if (view === "direct") return domains.some(d => d.category === key && d.enabled);
     return view === "all" || choicesFor(key).length > 0 || !routes.some(r => (r.category ?? "downloads") === key);
   });
-  return <Panel title={tr("Service routes", "مسیر سرویس‌ها")}>
+  return <Panel title={"Service routes"}>
     <strong dir="auto">{title.name}</strong>
-    <small>{data.active ? tr("Starting a direct test exposes your public IP to the host. A failed test alone cannot prove filtering. An address rule applies to the observed host and IP for this session.",
-      "مقایسه IP عمومی شما را به میزبان نشان می‌دهد. خطای تست به‌تنهایی فیلترینگ را ثابت نمی‌کند. مسیر مستقیمِ نشانی مشاهده‌شده فقط برای همین میزبان و نشانی در این نشست است.") :
-      tr("Queue domains for the next TUN session. Restarting the daemon clears pending choices.",
-        "دامنه‌ها را برای نشست بعدی تونل انتخاب کنید. با راه‌اندازی دوبارهٔ سرویس، انتخاب‌های در انتظار پاک می‌شوند.")}</small>
-    <small>{tr("Direct routes expose your public IP and affect new TCP 443 connections from any app with a unique DNS match.",
-      "مسیر مستقیم IP عمومی شما را نشان می‌دهد و بر اتصال‌های جدید TCP 443 همهٔ برنامه‌ها با تطبیق یکتای DNS اثر دارد.")}</small>
+    <small>{data.active ? "Starting a direct test exposes your public IP to the host. A failed test alone cannot prove filtering. An address rule applies to the observed host and IP for this session." :
+      "Queue domains for the next TUN session. Restarting the daemon clears pending choices."}</small>
+    <small>{"Direct routes expose your public IP and affect new TCP 443 connections from any app with a unique DNS match."}</small>
     {selected === "discord" && domains.some(d => d.category === "voice") &&
-      <small>{tr("Discord can change regional voice hosts. This rule covers TCP 443 signaling only. UDP voice traffic and other ports keep their existing routes.",
-        "میزبان منطقه‌ای تماس ممکن است تغییر کند. این قانون فقط ارتباط کنترلی روی TCP 443 را پوشش می‌دهد. صدای UDP و پورت‌های دیگر مسیر قبلی را حفظ می‌کنند.")}</small>}
-    {sharedSite && <small>{tr("Titles using this shared website share its address comparisons and direct rules. Live game connections are separate.",
-      "نتیجهٔ مقایسهٔ نشانی و قوانین مستقیم این وب‌سایت بین عنوان‌هایی که از آن استفاده می‌کنند مشترک است. اتصال‌های زندهٔ هر بازی جدا هستند.")}</small>}
-    {failed && <p role="alert">{tr("Route unavailable. Check the latest results and retry.","مسیر در دسترس نیست. نتایج جدید را بررسی و دوباره تلاش کنید.")}</p>}
+      <small>{"Discord can change regional voice hosts. This rule covers TCP 443 signaling only. UDP voice traffic and other ports keep their existing routes."}</small>}
+    {sharedSite && <small>{"Titles using this shared website share its address comparisons and direct rules. Live game connections are separate."}</small>}
+    {failed && <p role="alert">{"Route unavailable. Check the latest results and retry."}</p>}
     {(routes.length > 1 || domains.length > 1 || view !== "all") &&
-      <div className="games-running" role="group" aria-label={tr("Filter service routes","فیلتر مسیر سرویس‌ها")}>
-        {([["all",tr("All routes","همهٔ مسیرها")],["tested",tr("Tested","تست‌شده")],
-          ["pending",tr("Untested","تست‌نشده")],["direct",tr("Direct rules","قوانین مستقیم")]] as const).map(([id,label]) =>
+      <div className="games-running" role="group" aria-label={"Filter service routes"}>
+        {([["all","All routes"],["tested","Tested"],
+          ["pending","Untested"],["direct","Direct rules"]] as const).map(([id,label]) =>
           <Button size="sm" key={id} variant={view === id ? "primary" : "secondary"}
             aria-pressed={view === id} onClick={() => { show(undefined); setView(id); }}>{label}</Button>)}
       </div>}
     {!visibleRoutes.length && !visibleKeys.length && view !== "all" &&
-      <small role="status">{tr("No routes match this filter.","مسیری مطابق این فیلتر نیست.")}</small>}
+      <small role="status">{"No routes match this filter."}</small>}
     {comparison && createPortal(
       <Dialog open title="VPN vs direct" onClose={closeComparison} className="game-compare"
         footer={<DialogActions dismiss={<Button onClick={closeComparison}>Close</Button>} actions={null}/>}>
@@ -186,7 +178,7 @@ export function GamingServices({data, selected, saving, failed, change}: {
       </div>}
       <div className="game-line">
         <div className="games-running">
-          {!route.policy && <Badge tone={(route.outbound || route.domain_direct) && route.fresh ? "success" : "neutral"}><bdi>{route.outbound ?? (route.domain_direct ? tr("Direct by domain","مستقیم با دامنه") : "VPN")}</bdi></Badge>}
+          {!route.policy && <Badge tone={(route.outbound || route.domain_direct) && route.fresh ? "success" : "neutral"}><bdi>{route.outbound ?? (route.domain_direct ? "Direct by domain" : "VPN")}</bdi></Badge>}
           <span role="status">{advice(route)}</span>
         </div>
         <div className="games-running">
@@ -194,10 +186,10 @@ export function GamingServices({data, selected, saving, failed, change}: {
             {route.policy ? "Route details" : route.checking ? "Comparing…" : route.tested
               ? (route.fresh ? "View results" : "Previous results") : route.fresh ? "Test address" : "DNS details"}
           </Button>
-          {!route.policy && (route.outbound ? <Button size="sm" disabled={saving} onClick={() => change(route.token,"remove")}>{tr("Remove direct route","حذف مسیر مستقیم")}</Button> :
+          {!route.policy && (route.outbound ? <Button size="sm" disabled={saving} onClick={() => change(route.token,"remove")}>{"Remove direct route"}</Button> :
             !route.domain_direct && route.fresh && !route.checking && (route.category || route.recommended) &&
             <Button size="sm" variant={route.recommended ? "primary" : undefined} disabled={saving}
-              onClick={() => change(route.token,"direct")}>{tr("Use direct","استفاده از مسیر مستقیم")}</Button>)}
+              onClick={() => change(route.token,"direct")}>{"Use direct"}</Button>)}
         </div>
       </div>
     </div>)}
@@ -208,7 +200,7 @@ export function GamingServices({data, selected, saving, failed, change}: {
       return <div className="game-flow" key={key}>
         <div className="game-line">
           <strong>{labels[key] ?? key}</strong>
-          {missing && <small>{tr("No eligible address observed","هنوز نشانی مناسب دیده نشده")}</small>}
+          {missing && <small>{"No eligible address observed"}</small>}
         </div>
         {choices.map(rule => <div key={rule.token}>
           <div className="game-line">
@@ -219,23 +211,21 @@ export function GamingServices({data, selected, saving, failed, change}: {
                 Compare with direct
               </Button>
               {rule.enabled ? <>
-              <Badge tone="success">{data.active ? tr("Direct by domain","مستقیم با دامنه") : tr("Queued","در انتظار")}</Badge>
+              <Badge tone="success">{data.active ? "Direct by domain" : "Queued"}</Badge>
               <Button size="sm" disabled={saving} onClick={() => change(rule.token,"domain_remove")}>
-                {tr("Remove domain rule","حذف قانون دامنه")}</Button></> :
+                {"Remove domain rule"}</Button></> :
               <Button size="sm" disabled={saving} onClick={() => show(preview === rule.token ? undefined : rule.token)}>
-                {preview === rule.token ? tr("Cancel","لغو") : tr("Add by domain","افزودن با دامنه")}</Button>}
+                {preview === rule.token ? "Cancel" : "Add by domain"}</Button>}
             </div>
           </div>
           {preview === rule.token && !rule.enabled && <div className="game-flow">
             <code dir="ltr">{rule.host}{rule.subdomains && " + *." + rule.host} · TCP 443 → Direct</code>
-            <small>{rule.subdomains ? tr("Includes all subdomains.","شامل همهٔ زیردامنه‌ها.") : tr("Exact host only.","فقط همین میزبان.")}
-              {" "}{tr("No fixed IP, GeoIP or GeoSite list. Explicit routing rules take precedence.",
-                "هیچ IP ثابت یا فهرست GeoIP یا GeoSite اضافه نمی‌شود. قوانین صریح مسیریابی مقدم‌اند.")}</small>
-            <small>{tr("Any app can expose your public IP to this destination. Existing connections stay open.",
-              "اتصال هر برنامه به این مقصد می‌تواند IP عمومی شما را نشان دهد. اتصال‌های فعلی باز می‌مانند.")}</small>
+            <small>{rule.subdomains ? "Includes all subdomains." : "Exact host only."}
+              {" "}{"No fixed IP, GeoIP or GeoSite list. Explicit routing rules take precedence."}</small>
+            <small>{"Any app can expose your public IP to this destination. Existing connections stay open."}</small>
             <Button size="sm" variant="primary" disabled={saving} onClick={() => { show(undefined); change(rule.token,"domain_direct"); }}>
-              {data.active ? tr("Confirm direct for this session","تأیید مسیر مستقیم برای این نشست") :
-                tr("Confirm for next TUN session","تأیید برای نشست بعدی تونل")}</Button>
+              {data.active ? "Confirm direct for this session" :
+                "Confirm for next TUN session"}</Button>
           </div>}
         </div>)}
       </div>;
@@ -243,12 +233,11 @@ export function GamingServices({data, selected, saving, failed, change}: {
     {games.map(game => {
       const flows = data.flows.filter(f => f.title === game.id);
       return <div key={game.id} className="game-line">
-        <strong><bdi>{game.name}</bdi> · {tr("Game connections","اتصال‌های بازی")}</strong>
+        <strong><bdi>{game.name}</bdi> · {"Game connections"}</strong>
         <small>{flows.length ? <>{flows.length} · <bdi>{Array.from(new Set(flows.map(f=>f.outbound))).join(", ")}</bdi></> :
-          tr("No identified connections","اتصالی شناسایی نشده")}</small>
+          "No identified connections"}</small>
       </div>;
     })}
-    {!!games.length && <small>{tr("Game sockets are shown separately. HTTPS tests cannot measure match availability or UDP ping.",
-      "سوکت‌های بازی جدا نمایش داده می‌شوند. تست HTTPS دسترسی به مسابقه یا پینگ UDP را اندازه نمی‌گیرد.")}</small>}
+    {!!games.length && <small>{"Game sockets are shown separately. HTTPS tests cannot measure match availability or UDP ping."}</small>}
   </Panel>;
 }

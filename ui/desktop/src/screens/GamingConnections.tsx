@@ -15,8 +15,7 @@ export function visibleFlows(flows: GameFlow[], protocol:string, query:string, o
 }
 
 export function GamingConnections({flows}: {flows:GameFlow[]}) {
-  const {language,formatBytes} = useI18n();
-  const tr = (en:string,fa:string) => language === "fa" ? fa : en;
+  const {formatBytes} = useI18n();
   const ms = (n:number | null) => n == null ? "—" : n + " ms";
   const [query, search] = useState("");
   const [source, setSource] = useState("");
@@ -49,22 +48,21 @@ export function GamingConnections({flows}: {flows:GameFlow[]}) {
   useLayoutEffect(() => {
     viewport.current?.scrollTo(0, 0);
   }, [query, protocol, order, source]);
-  return <Panel className="game-live" title={tr("Live connections","اتصال‌های زنده")} actions={<Badge>
+  return <Panel className="game-live" title={"Live connections"} actions={<Badge>
     {shown.length === flows.length ? flows.length : <bdi>{shown.length} / {flows.length}</bdi>}
   </Badge>}>
-    {!flows.length && <span>{tr("No verified connection for this title. Socket ownership can be unavailable.",
-      "اتصال تأییدشده‌ای برای این عنوان نداریم. ممکن است مالک اتصال مشخص نباشد.")}</span>}
+    {!flows.length && <span>{"No verified connection for this title. Socket ownership can be unavailable."}</span>}
     {(flows.length > 0 || filtered) && <>
       <div className="game-line">
         <small dir="ltr">↑ {formatBytes(shown.reduce((n,f)=>n+f.bytes_up,0))} · ↓ {formatBytes(shown.reduce((n,f)=>n+f.bytes_down,0))}</small>
         {scrollable && <small>Scroll to view all {shown.length} connections</small>}
         {filtered && <Button size="sm" variant="ghost" onClick={()=>{ search(""); setProtocol(""); setSource(""); sort(""); }}>
-          {tr("Reset view","بازنشانی نمایش")}</Button>}
+          {"Reset view"}</Button>}
       </div>
       <details className="game-more">
-        <summary>{tr("Advanced connection view","نمایش پیشرفتهٔ اتصال‌ها")}</summary>
+        <summary>{"Advanced connection view"}</summary>
         <div className="game-filter-options">
-          <TextField type="search" label={tr("Destination, exit or region","مقصد، خروجی یا منطقه")} value={query}
+          <TextField type="search" label={"Destination, exit or region"} value={query}
             onChange={e=>{search(e.target.value);}}/>
           {(source || flows.some(f => f.source)) && <SelectField label="Source" value={source}
             onChange={e => setSource(e.target.value)}>
@@ -72,23 +70,22 @@ export function GamingConnections({flows}: {flows:GameFlow[]}) {
             <option value="app">App</option>
             <option value="web">Web</option>
           </SelectField>}
-          <SelectField label={tr("Protocol","پروتکل")} value={protocol}
+          <SelectField label={"Protocol"} value={protocol}
             onChange={e=>{setProtocol(e.target.value);}}>
-            <option value="">{tr("All protocols","همهٔ پروتکل‌ها")}</option>
+            <option value="">{"All protocols"}</option>
             <option value="udp">UDP</option><option value="tcp">TCP</option>
           </SelectField>
-          <SelectField label={tr("Sort by","مرتب‌سازی بر اساس")} value={order} onChange={e=>sort(e.target.value)}>
-            <option value="">{tr("Default order","ترتیب پیش‌فرض")}</option>
-            <option value="reply">{tr("Fastest first reply","سریع‌ترین پاسخ اولیه")}</option>
-            <option value="priority">{tr("Priority first","اولویت‌دارها در ابتدا")}</option>
-            <option value="down">{tr("Most downloaded","بیشترین دانلود")}</option>
-            <option value="up">{tr("Most uploaded","بیشترین آپلود")}</option>
+          <SelectField label={"Sort by"} value={order} onChange={e=>sort(e.target.value)}>
+            <option value="">{"Default order"}</option>
+            <option value="reply">{"Fastest first reply"}</option>
+            <option value="priority">{"Priority first"}</option>
+            <option value="down">{"Most downloaded"}</option>
+            <option value="up">{"Most uploaded"}</option>
           </SelectField>
-          <small>{tr("Totals include all matching live connections. Sorting does not change traffic priority.",
-            "مجموع حجم برای همهٔ اتصال‌های زندهٔ مطابق فیلتر است. مرتب‌سازی اولویت ترافیک را تغییر نمی‌دهد.")}</small>
+          <small>{"Totals include all matching live connections. Sorting does not change traffic priority."}</small>
         </div>
       </details>
-      {!shown.length && <small role="status">{tr("No matching connections.","اتصال مطابق فیلتر پیدا نشد.")}</small>}
+      {!shown.length && <small role="status">{"No matching connections."}</small>}
     </>}
     {!!shown.length && <div ref={viewport} className="game-flow-scroll" role="region"
       aria-label="Connection list" tabIndex={0}>
@@ -135,7 +132,6 @@ export function GamingConnections({flows}: {flows:GameFlow[]}) {
       </table>
     </div>}
     {flows.some(f => f.source === "web") && <small>Web matches a browser connection to a service. GeoIP estimates can include unrelated sites on shared addresses. It may be a background request. Only identified apps use reserved slots.</small>}
-    {!!shown.length && <small>{tr("First reply includes application delay. A DNS region can refer to an edge server.",
-      "اولین پاسخ شامل تأخیر برنامه است. منطقهٔ DNS ممکن است مربوط به سرور واسطه باشد.")}</small>}
+    {!!shown.length && <small>{"First reply includes application delay. A DNS region can refer to an edge server."}</small>}
   </Panel>;
 }

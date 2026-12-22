@@ -62,12 +62,16 @@ export async function timeService(host: string, cancelled: () => boolean, keepAl
   return job;
 }
 
+export const gamingPanelKeys = (titleId: string, session?: string) => {
+  const suffix = titleId + ":" + (session ?? "");
+  return { connections: "connections:" + suffix, services: "services:" + suffix };
+};
+
 export function GamingScreen({initial, platform = currentPlatform()}: {
   initial?: GamingStatus; platform?: DesktopPlatform;
 }) {
-  const {language, formatBytes} = useI18n();
+  const {formatBytes} = useI18n();
   const [filters,setFilters] = useState(defaultFilters);
-  const tr = (en: string, fa: string) => language === "fa" ? fa : en;
   const [data, setData] = useState(initial);
   const [selected, select] = useState("");
   const [notice, setNotice] = useState<{id:string; ok:boolean} | null>(null);
@@ -138,8 +142,8 @@ export function GamingScreen({initial, platform = currentPlatform()}: {
     catch { setPresetError(true); }
     finally { version.current++; save(false); }
   };
-  const problem = tr("Optimizer status unavailable. Check the local daemon. Retrying…", "وضعیت بازی‌ها در دسترس نیست. سرویس محلی را بررسی کنید. تلاش دوباره…");
-  if (!data) return <p role="status">{error ? problem : tr("Looking for apps and games…", "در حال بررسی بازی‌ها…")}</p>;
+  const problem = "Optimizer status unavailable. Check the local daemon. Retrying…";
+  if (!data) return <p role="status">{error ? problem : "Looking for apps and games…"}</p>;
   const preferences = data.preferences ?? {};
   const customIds = new Set([...Object.keys(preferences), ...Object.keys(notes), selected].filter(id => id.startsWith("custom:")));
   const titles = [...data.titles, ...Array.from(customIds, customTitle)];
@@ -205,16 +209,18 @@ export function GamingScreen({initial, platform = currentPlatform()}: {
       if (alive.current && epoch.current === ticket) setDownloadError(title?.id);
     } finally { version.current++; save(false); }
   };
-  const reused = job?.result?.reused_connection ? tr("Reused", "اتصال قبلی") : undefined;
+  const reused = job?.result?.reused_connection ? "Reused" : undefined;
   const ms = (value?: number | null) => value == null ? "—" : value + " ms";
   const active = data.active && !error;
   const showStats = !error && (data.active || flows.length > 0);
   const up = flows.reduce((n,f) => n + f.bytes_up, 0);
   const down = flows.reduce((n,f) => n + f.bytes_down, 0);
   const udp = flows.filter(f => f.transport.toLowerCase() === "udp").length;
+  const tcp = flows.filter(f => f.transport.toLowerCase() === "tcp").length;
+  const panelKeys = gamingPanelKeys(title?.id ?? "", data.session);
   return <div className="gaming-screen">
     {error && <p role="alert">{problem}</p>}
-    <Panel className="game-dashboard" title="App & game library" actions={<Button shortcut="gaming.auto" size="sm" onClick={() => choose("")}>{tr("Auto select", "انتخاب خودکار")}</Button>}>
+    <Panel className="game-dashboard" title="App & game library" actions={<Button shortcut="gaming.auto" size="sm" onClick={() => choose("")}>{"Auto select"}</Button>}>
       {data.profile && presets[data.profile] && <div className="optimizer-preset">
         <SelectField label="Traffic preset" value={data.profile} disabled={saving || error}
           onChange={event => void preset(event.target.value as OptimizerProfile)}>
@@ -227,23 +233,24 @@ export function GamingScreen({initial, platform = currentPlatform()}: {
       <div className="game-overview">
         <div className="game-picker">
           {title && <GamingIcon title={title}/>}
-          <GamingCombo label={tr("Game or app", "بازی یا برنامه")} shortcut="gaming.search"
+          <GamingCombo label={"Game or app"} shortcut="gaming.search"
             value={title?.name ?? ""} options={library} allowCustom={unfiltered} onSelect={item => choose(item.id)} disabled={saving}/>
           {!title && <div className="game-line">
-            <small role="status">{tr("No matching titles.","عنوانی با این فیلترها پیدا نشد.")}</small>
-            <Button size="sm" onClick={()=>setFilters(defaultFilters)}>{tr("Show all titles","نمایش همهٔ عنوان‌ها")}</Button>
+            <small role="status">{"No matching titles."}</small>
+            <Button size="sm" onClick={()=>setFilters(defaultFilters)}>{"Show all titles"}</Button>
           </div>}
         </div>
         {title && <dl className="game-stats">
           <div><dt>Connections</dt><dd>{showStats ? flows.length : "—"}</dd></div>
+          <div><dt>TCP</dt><dd>{showStats ? tcp : "—"}</dd></div>
           <div><dt>UDP</dt><dd>{showStats ? udp : "—"}</dd></div>
           <div><dt>Sent</dt><dd dir="ltr">{showStats ? formatBytes(up) : "—"}</dd></div>
           <div><dt>Received</dt><dd dir="ltr">{showStats ? formatBytes(down) : "—"}</dd></div>
         </dl>}
       </div>
     </Panel>
-    <Panel title={tr("Running now", "در حال اجرا")} actions={<Badge tone={active ? "success" : "neutral"}>
-      {active ? tr("TUN connected", "تونل متصل است") : tr("TUN unavailable", "تونل در دسترس نیست")}
+    <Panel title={"Running now"} actions={<Badge tone={active ? "success" : "neutral"}>
+      {active ? "TUN connected" : "TUN unavailable"}
     </Badge>}>
       <div className="game-roster">
         {running.map(({title:t, flows:connections, priority, interactive, app, web}) =>
@@ -251,45 +258,42 @@ export function GamingScreen({initial, platform = currentPlatform()}: {
             onClick={() => choose(t.id)}>
             <GamingIcon title={t}/>
             <strong dir="auto">{t.name}</strong>
-            <span>{priority ? tr("Game priority", "اولویت بازی") : interactive ? tr("Interactive UDP", "UDP تعاملی") :
+            <span>{priority ? "Game priority" : interactive ? "Interactive UDP" :
               connections.some(f => f.focus === "responsive") ? "Short replies" :
               connections.some(f => f.focus === "media") ? "Media startup" :
-              connections.length ? tr("Standard", "عادی") : tr("No identified flows", "بدون اتصال شناسایی‌شده")}</span>
+              connections.length ? "Standard" : "No identified flows"}</span>
             <small>{app + web === connections.length && connections.length > 0
               ? [app && `App · ${app}`, web && `Web · ${web}`].filter(Boolean).join("  /  ")
               : `Connections · ${connections.length}`}
-              {testing[t.id] ? tr(" · Testing…", " · در حال تست…") :
-                !error && results[t.id]?.result?.latency_ms != null && <bdi> · HTTPS {ms(results[t.id]?.result?.latency_ms)}{results[t.id]?.result?.reused_connection && tr(" (reused)", " (اتصال قبلی)")}</bdi>}
+              {testing[t.id] ? " · Testing…" :
+                !error && results[t.id]?.result?.latency_ms != null && <bdi> · HTTPS {ms(results[t.id]?.result?.latency_ms)}{results[t.id]?.result?.reused_connection && " (reused)"}</bdi>}
             </small>
           </button>)}
 
-        {!running.length && !unfiltered && <small>{tr("No running titles match these filters.","هیچ عنوان در حال اجرایی با فیلترها مطابقت ندارد.")}</small>}
+        {!running.length && !unfiltered && <small>{"No running titles match these filters."}</small>}
         {!running.length && unfiltered && data.available && <span>Start a supported app or game, or choose one above.</span>}
-        {!data.available && <span>{tr("Process list unavailable. Only identified sockets are shown.", "فهرست برنامه‌ها در دسترس نیست. فقط اتصال‌های شناسایی‌شده نمایش داده می‌شوند.")}</span>}
+        {!data.available && <span>{"Process list unavailable. Only identified sockets are shown."}</span>}
       </div>
       <Switch label={data.profile ? "Enable traffic priority" : "Prioritize game traffic"} checked={data.enabled} disabled={saving || error}
         hint="Games go first in every preset. Calls and short replies share the next turn. Ordinary traffic keeps a turn, even under load."
         onChange={enabled => void configure(enabled)} />
-      <small>{active && !data.measured_groups ? tr("No measured group on this tunnel. Game priority keeps the configured route.",
-        "این تونل گروه خروجی با سنجش پیاپی ندارد. اولویت بازی روی مسیر تنظیم‌شده اعمال می‌شود.") : tr("New VPN connections can use a steadier exit in the same monitored group. Game priority gives more weight to jitter. Open connections keep their route.",
-        "اتصال‌های جدید VPN می‌توانند از خروجی پایدارتر همان گروه استفاده کنند. با اولویت بازی، نوسان تأخیر وزن بیشتری دارد. مسیر اتصال باز ثابت می‌ماند.")}</small>
-      {platform === "windows" && <Switch label={tr("Pause Windows Update downloads", "توقف دانلودهای Windows Update") +
+      <small>{active && !data.measured_groups ? "No measured group on this tunnel. Game priority keeps the configured route." : "New VPN connections can use a steadier exit in the same monitored group. Game priority gives more weight to jitter. Open connections keep their route."}</small>
+      {platform === "windows" && <Switch label={"Pause Windows Update downloads" +
         (data.update_seconds ? " · " + Math.ceil(data.update_seconds / 60) + " min" : "")}
-        hint={tr("Up to 30 minutes during game traffic. Filters new TUN flows to known download hosts only.", "تا ۳۰ دقیقه هنگام فعالیت بازی، فقط اتصال جدید تونل به میزبان‌های شناخته‌شدهٔ دانلود مسدود می‌شود.")}
+        hint={"Up to 30 minutes during game traffic. Filters new TUN flows to known download hosts only."}
         checked={data.update_seconds > 0} disabled={saving || !active || !data.enabled} onChange={v => void configure(data.enabled, v)} />}
     </Panel>
     {title && <div className="gaming-columns">
-      <Panel title="Title settings" actions={<GamingIcon title={title} caption/>}>
+      <Panel title={<span className="game-title-heading"><GamingIcon title={title} caption/><span>Title settings</span></span>}>
         <div className="games-running">
           <strong dir="auto">{title.name}</strong>
           {"group" in title && title.group && <Badge>{categories[title.group]}</Badge>}
           {"native" in title && title.native === false && title.id !== "lan" && <Badge>Web only</Badge>}
           {title.publisher && <Badge>{title.publisher}</Badge>}
-          {saved && <Badge tone="success">{tr("Saved","ذخیره‌شده")}</Badge>}
-          {!!flows.length && <Badge>{flows.length} {tr("live","فعال")}</Badge>}
+          {saved && <Badge tone="success">{"Saved"}</Badge>}
+          {!!flows.length && <Badge>{flows.length} {"live"}</Badge>}
         </div>
-        {title.id.startsWith("custom:") && <small>{tr("Custom titles store notes only. Automatic detection and tests require a supported title.",
-          "عنوان دلخواه فقط برای یادداشت است. تشخیص خودکار و تست به عنوان پشتیبانی‌شده نیاز دارند.")}</small>}
+        {title.id.startsWith("custom:") && <small>{"Custom titles store notes only. Automatic detection and tests require a supported title."}</small>}
         {!!title.geo_tags?.length && <details className="game-more" key={"geo:" + title.id}>
           <summary>Browser detection lists</summary>
           <small>GeoSite matches extra domains. GeoIP gives an estimate only when the domain is missing. Estimates keep standard priority.</small>
@@ -307,50 +311,47 @@ export function GamingScreen({initial, platform = currentPlatform()}: {
           <Switch label="Include in Custom preset" checked={note.priority} disabled={saving}
             hint="Save this app, then choose Custom to favor short replies or media startup. Large downloads still share capacity."
             onChange={priority => change({priority})}/>}
-        {title.game && <Switch label={tr("Priority for this game", "اولویت این بازی")} checked={note.priority}
-          hint={tr("Requires traffic priority. Save to apply.", "کلید اصلی اولویت بازی باید روشن باشد. برای اعمال، ذخیره کنید.")}
+        {title.game && <Switch label={"Priority for this game"} checked={note.priority}
+          hint={"Requires traffic priority. Save to apply."}
           disabled={saving} onChange={priority => change({priority})}/>}
-        <GamingCombo key={title.id} label={tr("Region", "منطقه")} value={note.region} options={regionOptions}
+        <GamingCombo key={title.id} label={"Region"} value={note.region} options={regionOptions}
           onEdit={region => change({region})} onSelect={item => change({region:item.name})} disabled={saving}/>
         {title.region && <small dir="auto">{title.region}</small>}
-        <TextField type="number" min={0} max={60000} step={1} label={tr("Reported ping (ms)", "پینگ گزارش‌شده (میلی‌ثانیه)")}
+        <TextField type="number" min={0} max={60000} step={1} label={"Reported ping (ms)"}
           disabled={saving} value={note.ping} onChange={e => change({ping:e.target.value})}
-          error={valid ? undefined : tr("Enter a whole number from 0 to 60000.", "عدد صحیح بین ۰ تا ۶۰۰۰۰ وارد کنید.")}
-          hint={tr("Region and ping are local notes. Suggestions do not change the match server.",
-            "منطقه و پینگ یادداشت محلی‌اند. انتخاب گزینهٔ پیشنهادی سرور مسابقه را تغییر نمی‌دهد.")}/>
+          error={valid ? undefined : "Enter a whole number from 0 to 60000."}
+          hint={"Region and ping are local notes. Suggestions do not change the match server."}/>
         <div className="game-line">
-          <small role="status">{notice?.id === title.id ? (notice.ok ? tr("Saved", "ذخیره شد") :
-            tr("Save failed. Your edits are still here.", "ذخیره نشد. تغییرات همچنان در فرم هستند.")) :
-            notes[title.id] ? tr("Unsaved changes", "ذخیره نشده") : ""}</small>
+          <small role="status">{notice?.id === title.id ? (notice.ok ? "Saved" :
+            "Save failed. Your edits are still here.") :
+            notes[title.id] ? "Unsaved changes" : ""}</small>
           <Button variant="primary" loading={saving} disabled={!valid || error}
-            onClick={() => void persist()}>{tr("Save for this title", "ذخیره برای این عنوان")}</Button>
+            onClick={() => void persist()}>{"Save for this title"}</Button>
         </div>
       </Panel>
-      {title.service && <Panel title={tr("Service test", "تست سرویس")} actions={<Button shortcut="gaming.test" variant="primary" loading={!!testing[title.id]}
-        disabled={!active || !!testing[title.id]} onClick={() => void run()}>{tr("Test latency", "سنجش تأخیر")}</Button>}>
+      {title.service && <Panel title={"Service test"} actions={<Button shortcut="gaming.test" variant="primary" loading={!!testing[title.id]}
+        disabled={!active || !!testing[title.id]} onClick={() => void run()}>{"Test latency"}</Button>}>
         <div className="game-line"><b dir="auto">{title.name}</b><span dir="ltr">{title.service}</span></div>
         {job?.result?.reused_connection != null && <Badge tone={job.result.reused_connection ? "success" : "neutral"}>
-          {job.result.reused_connection ? tr("Reused HTTPS connection", "استفادهٔ مجدد از اتصال HTTPS") : tr("New HTTPS connection","اتصال جدید HTTPS")}
+          {job.result.reused_connection ? "Reused HTTPS connection" : "New HTTPS connection"}
         </Badge>}
         <div role="status" className="game-timing game-results">
-          <span>{tr("VPN setup", "اتصال از مسیر VPN")} <b dir="auto">{reused ?? ms(job?.result?.connect_ms)}</b></span>
+          <span>{"VPN setup"} <b dir="auto">{reused ?? ms(job?.result?.connect_ms)}</b></span>
           <span>TLS <b dir="auto">{reused ?? ms(job?.result?.tls_ms)}</b></span>
-          <span>{tr("Response", "پاسخ")} <b dir="ltr">{ms(job?.result?.response_ms)}</b></span>
-          <span>{tr("HTTPS total", "کل HTTPS")} <b dir="ltr">{ms(job?.result?.latency_ms)}</b></span>
-          {job !== undefined && job?.status !== "pass" && <Badge tone="warning">{tr("Test incomplete", "تست ناقص")}</Badge>}
+          <span>{"Response"} <b dir="ltr">{ms(job?.result?.response_ms)}</b></span>
+          <span>{"HTTPS total"} <b dir="ltr">{ms(job?.result?.latency_ms)}</b></span>
+          {job !== undefined && job?.status !== "pass" && <Badge tone="warning">{"Test incomplete"}</Badge>}
         </div>
         <details className="game-more">
-          <summary>{tr("How to read the test","راهنمای نتیجهٔ تست")}</summary>
-          <small>{data.service_keepalive ? tr("TLS stays active during reuse. After 20 seconds idle or 30 seconds total, the next test opens a new connection and verifies the server again. Each test requests fresh headers. Match ping can differ.",
-          "روی اتصال قبلی هم TLS فعال است. پس از ۲۰ ثانیه بیکاری یا ۳۰ ثانیه از شروع اتصال، تست بعدی اتصال تازه می‌سازد و هویت سرور را دوباره بررسی می‌کند. هر تست هدرهای تازه می‌گیرد. پینگ مسابقه ممکن است متفاوت باشد.") :
-          tr("HTTPS total includes connector setup, TLS and the wait for response headers. A match may use a different server.",
-          "زمان کل شامل اتصال، TLS و انتظار برای هدر پاسخ سرویس است. سرور مسابقه ممکن است متفاوت باشد.")}</small>
+          <summary>{"How to read the test"}</summary>
+          <small>{data.service_keepalive ? "TLS stays active during reuse. After 20 seconds idle or 30 seconds total, the next test opens a new connection and verifies the server again. Each test requests fresh headers. Match ping can differ." :
+          "HTTPS total includes connector setup, TLS and the wait for response headers. A match may use a different server."}</small>
         </details>
       </Panel>}
     </div>}
-    {title && <GamingConnections key={title.id + ":" + data.session} flows={flows}/>}
+    {title && <GamingConnections key={panelKeys.connections} flows={flows}/>}
     {!error && title && (data.domain_routes || (active && data.downloads)) &&
-      <GamingServices key={title.id + ":" + data.session} data={data} selected={title.id} saving={saving}
+      <GamingServices key={panelKeys.services} data={data} selected={title.id} saving={saving}
         failed={downloadError === title.id} change={download}/>}
   </div>;
 }

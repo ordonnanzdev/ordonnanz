@@ -95,6 +95,15 @@
   margin-inline-start: 2.2rem;
   margin-block-end: .45rem;
 }
+.game-title-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+.game-title-heading .game-icon--caption {
+  margin-inline-start: 0;
+  margin-block-end: 0;
+}
 .game-icon--caption .game-icon-source { padding: .06rem .35rem; inset-block-end: -.5rem; }
 .game-picker > .game-icon {
   inline-size: 3.25rem;
@@ -105,10 +114,11 @@
 .game-combo li { display: flex; gap: var(--space-2); align-items: center; }
 .game-stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0,1fr));
+  grid-template-columns: minmax(max-content, 1.35fr) repeat(4, minmax(0, 1fr));
   margin: 0;
   gap: var(--space-2);
 }
+.game-stats dt { white-space: nowrap; }
 .game-stats > div { border-inline-start: 1px solid var(--border-strong); padding-inline-start: var(--space-3); }
 .game-stats dt, .game-results > span { font-size: .9em; color: var(--text-muted); }
 .game-stats dd, .game-results b {
