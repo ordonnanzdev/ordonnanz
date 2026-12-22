@@ -6,8 +6,8 @@
 node_modules/
 /editors/vscode/out/
 /docs/book/book/
-# pinned upstream source: readable reference only, never part of the product tree
-examples/specs/full-core-spec/repos/
+# Local research and reference files
+/examples/
 
 # local state, keys, databases and captures never belong in the tree
 .local/

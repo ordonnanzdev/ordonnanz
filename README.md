@@ -12,8 +12,8 @@ Network Extension bridge, mobile bindings/apps and MCP layer. `cargo xtask check
 is the local gate; signed macOS release artifacts, store builds and reference-oracle
 interop runs remain environment/credential gated and are tracked in `docs/book`.
 
-The build plan is `examples/specs/full-core-spec/85-implementation-blueprint.md`; the
-phase order is `84-roadmap.md` and the atomic tasks are `87-task-catalog.md`.
+See [Implementation](docs/IMPLEMENTATION.md) for the workspace status and
+[architecture decisions](spec/adr/) for design rationale.
 
 ## Desktop setup
 
@@ -115,7 +115,6 @@ Start at [`docs/README.md`](docs/README.md). Key entry points:
 | `skills/` | Project agent procedure skill (`skills/ordonnanz-agent`) |
 | `tests/` | Fixtures, network-namespace/Linux container scripts, conformance oracles (CI only) |
 | `fuzz/` | cargo-fuzz targets for JSONC and protocol frames |
-| `examples/specs/` | The research dossier this project is built from (read-only reference) |
 
 Dependency arrows point inward: codecs and transports know nothing about routing, the
 client and server cores never depend on each other, and only apps choose a platform

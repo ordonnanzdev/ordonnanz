@@ -43,9 +43,9 @@ five GitHub repositories and obtain explicit authorization before adding one.
 
 ordonnanz is a from-scratch VPN client and server core in Rust: native protocol codecs, one
 routing and DNS engine for both sides, a SQLite-backed control plane, a config checker with
-an LSP, and an MCP layer for configuration. The build plan is
-`examples/specs/full-core-spec/85-implementation-blueprint.md`; phases are in `84-roadmap.md`
-and atomic tasks with acceptance tests are in `87-task-catalog.md`.
+an LSP, and an MCP layer for configuration. See `docs/IMPLEMENTATION.md` and
+`spec/adr/` for the published architecture and implementation status. Use the local
+build plan, roadmap and task catalog in `examples/` when available.
 
 The workspace implements the roadmap's client and server core, control plane, panel, desktop
 host, mobile bindings/apps, editor clients, language server and MCP layer. The local gate is
@@ -92,7 +92,8 @@ Dependency rules, enforced by `cargo xtask check`:
 | Mobile | `bindings/` | UniFFI 0.33, Kotlin/Compose, SwiftUI |
 | Docs site | `website/` | Docusaurus 3.10, React, local search, GitHub Pages; generated `llms.txt` |
 
-Exact dependency versions and licences: `examples/specs/full-core-spec/14-dependency-selection.md`.
+Dependency versions are recorded in `Cargo.lock` and the component lockfiles.
+See `deny.toml` for the Rust dependency licence policy.
 
 ## Directory map
 
@@ -103,7 +104,8 @@ cargo-fuzz targets · `skills/` project agent skills · `tools/xtask/` codegen a
 `spec/` generated contracts and ADRs · `docs/book` operator guide · `website/` Docusaurus
 docs site source (GitHub Pages; canonical docs still live in `docs/` and are synced by
 `website/scripts/sync-docs.mjs`) · `tests/` fixtures, e2e scripts and CI-only conformance
-oracles · `examples/specs` research dossier.
+oracles. Optional research and upstream references live in the ignored local
+`examples/` directory.
 
 ## Development commands
 
