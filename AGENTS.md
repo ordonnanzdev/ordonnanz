@@ -12,6 +12,9 @@ five GitHub repositories and obtain explicit authorization before adding one.
   live connection or probe endpoints, deployed configurations, credentials, raw logs
   or packet captures in documentation or site output. Apply this rule to every agent
   contribution and check both the source and generated output before publication.
+  When removing a confirmed exposure, clean the current files and the affected Git
+  history across all in-scope repositories. Verify the resulting refs and generated
+  outputs. Report any copies still accessible through hosting caches or forks.
 - For desktop installers, including local builds, follow the
   [custom installer procedure](skills/ordonnanz-release/SKILL.md#custom-desktop-installers).
   Deliver the current Windows NSIS setup or macOS distribution PKG with the
