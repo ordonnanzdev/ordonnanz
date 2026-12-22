@@ -6,13 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Desktop release candidates also build a portable Linux AppImage alongside DEB and RPM
+  packages, cross-compile Intel macOS on the Apple Silicon runner and reuse prepared
+  build caches and one shared desktop frontend build.
+
+- Automatic updates read signed manifests from the download page path
+  `https://ordonnanzdev.github.io/download/stable/<target>.json` by default for desktop
+  and Android builds, with platform-specific Linux format targets and the existing
+  signed-package verification and installer handoff.
+
 - Build and retain native Linux package candidates for Debian, Ubuntu, Fedora, Rocky Linux,
   openSUSE Leap and Tumbleweed, Arch Linux, and Alpine in GitHub Actions.
 
 - Simplified macOS setup on the Download page and added a downloadable preparation script
   for the unsigned PKG. The page also explains how to choose a Linux package.
 
-- Desktop Stable updates can discover signed installers in the latest public GitHub release.
+- Desktop and Android update readers follow validated GitHub release-asset redirects and
+  select format-specific Linux manifests.
 
 - The documentation website is available at [ordonnanzdev.github.io](https://ordonnanzdev.github.io/).
 
@@ -81,8 +91,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Desktop, macOS widgets and native connection notifications use English-only
+  copy. The Persian dictionary, language option and Persian notification text
+  were removed; explicit layout direction choices remain.
+
 - Optimizer keeps Live connections in one scrollable table with three
-  compact rows and fixed headings, even with long VPN exit names.
+  compact rows and fixed headings, even with long VPN exit names, and keeps
+  the connections and service-route panels distinct while live traffic refreshes.
+  The title overview also shows the TCP connection count beside Connections,
+  TCP and UDP totals. The selected title's artwork appears on the left of the
+  Title settings heading.
 
 - Gaming checks complete game names behind recognized Wine processes on
   macOS, skips unnecessary parent lookups on Linux and requires an exact
