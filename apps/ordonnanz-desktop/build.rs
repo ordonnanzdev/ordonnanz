@@ -37,10 +37,13 @@ fn build_network_extension_bridge() {
         println!("cargo:rerun-if-changed={source}");
     }
     let library = out_dir.join("libordonnanz_ne.a");
+    let target = format!("{}-apple-macos12.0", host_arch());
+    let sdk = sdk_path();
     let status = match Command::new("swiftc")
         .current_dir(&manifest_dir)
         .arg("-emit-library")
         .arg("-static")
+        .args(["-target", &target, "-sdk", &sdk])
         .args(sources)
         .arg("-o")
         .arg(&library)

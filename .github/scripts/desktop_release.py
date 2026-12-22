@@ -3,23 +3,35 @@
 import datetime
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tomllib
 
-FORMATS = {"linux": ("deb", "rpm"), "macos": ("pkg",), "windows": ("exe",)}
+FORMATS = {"linux": ("deb", "rpm", "AppImage"), "macos": ("pkg",), "windows": ("exe",)}
 ARCHES = ("x86_64", "aarch64")
 PACKAGE_GROUPS = {"all": tuple(FORMATS), "windows-macos": ("windows", "macos"), "linux": ("linux",)}
 RUNNERS = {
     "linux": ("ubuntu-24.04", "ubuntu-24.04-arm"),
-    "macos": ("macos-15-intel", "macos-26"),
+    "macos": ("macos-15", "macos-15"),
     "windows": ("windows-2025", "windows-11-arm"),
 }
-TAURI_BUNDLES = {"linux": "deb,rpm", "macos": "app", "windows": "nsis"}
+RUST_TARGETS = {
+    ("linux", "x86_64"): "x86_64-unknown-linux-gnu",
+    ("linux", "aarch64"): "aarch64-unknown-linux-gnu",
+    ("macos", "x86_64"): "x86_64-apple-darwin",
+    ("macos", "aarch64"): "aarch64-apple-darwin",
+    ("windows", "x86_64"): "x86_64-pc-windows-msvc",
+    ("windows", "aarch64"): "aarch64-pc-windows-msvc",
+}
+CROSS_TARGETS = {("macos", "x86_64"): "x86_64-apple-darwin"}
+TAURI_BUNDLES = {"linux": "deb,rpm,appimage", "macos": "app", "windows": "nsis"}
+FOLDERS = {"exe": "nsis", "pkg": "", "AppImage": "appimage"}
 BINARIES = ("ordonnanz", "ordonnanzd", "ordonnanz-helper", "ordonnanz-server",
             "ordonnanz-mcp", "ordonnanz-desktop")
 
@@ -83,11 +95,22 @@ def filenames(system, arch, v):
 
 def build_matrix(group):
     require(group in PACKAGE_GROUPS, "Unknown desktop package group")
-    return {"include": [
-        {"runner": runner, "system": system, "arch": arch, "bundles": TAURI_BUNDLES[system]}
-        for system in PACKAGE_GROUPS[group]
-        for arch, runner in zip(ARCHES, RUNNERS[system], strict=True)
-    ]}
+    include = []
+    for system in PACKAGE_GROUPS[group]:
+        for arch, runner in zip(ARCHES, RUNNERS[system], strict=True):
+            cross_target = CROSS_TARGETS.get((system, arch), "")
+            bundle = (f"target/{cross_target}/release/bundle" if cross_target
+                      else "target/release/bundle")
+            include.append({
+                "runner": runner,
+                "system": system,
+                "arch": arch,
+                "bundles": TAURI_BUNDLES[system],
+                "rust_target": RUST_TARGETS[(system, arch)],
+                "target": cross_target,
+                "bundle": bundle,
+            })
+    return {"include": include}
 
 
 def digest(path):
@@ -96,29 +119,104 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def stage(system, arch):
+def squashfs_offset(path):
+    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        offset = image.find(b"hsqs")
+        while offset != -1 and offset + 96 <= len(image):
+            (_, inodes, _, block, _, compression, block_log, _, _, major, minor,
+             _, used) = struct.unpack_from("<5I6H2Q", image, offset)
+            if (
+                (major, minor) == (4, 0)
+                and inodes > 0
+                and 1 <= compression <= 6
+                and 12 <= block_log <= 20
+                and (1 << block_log) == block
+                and 96 <= used <= len(image) - offset
+            ):
+                return offset
+            offset = image.find(b"hsqs", offset + 1)
+    raise ValueError(f"{path.name}: SquashFS header not found")
+
+
+def appimage_entries(path):
+    offset = squashfs_offset(path)
+    listing = subprocess.check_output(
+        ["unsquashfs", "-offset", str(offset), "-ll", str(path.resolve())], text=True
+    )
+    entries = {}
+    for line in listing.splitlines():
+        marker = " squashfs-root"
+        index = line.find(marker)
+        if index == -1:
+            continue
+        mode = line.split(None, 1)[0]
+        name = line[index + len(marker):].split(" -> ", 1)[0].strip() or "/"
+        entries[name] = mode
+    return entries
+
+
+def validate_appimage(path):
+    entries = appimage_entries(path)
+    required = {
+        "/usr/bin/ordonnanz-desktop": "executable",
+        "/usr/bin/ordonnanz": "executable",
+        "/usr/bin/ordonnanzd": "executable",
+        "/usr/bin/ordonnanz-server": "executable",
+        "/usr/bin/ordonnanz-mcp": "executable",
+        "/usr/libexec/ordonnanz-helper": "executable",
+        "/usr/share/applications/ordonnanz.desktop": "file",
+        "/usr/share/metainfo/org.ordonnanz.desktop.metainfo.xml": "file",
+        "/usr/lib/systemd/system/ordonnanz-helper.service": "file",
+        "/usr/lib/systemd/user/ordonnanzd.service": "file",
+        "/usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy": "file",
+        "/usr/share/polkit-1/rules.d/50-ordonnanz-helper.rules": "file",
+    }
+    for name, kind in required.items():
+        mode = entries.get(name)
+        require(mode is not None, f"AppImage missing {name}")
+        if kind == "executable":
+            require(mode.startswith("-") and len(mode) > 3 and mode[3] == "x",
+                    f"AppImage {name} is not executable")
+        else:
+            require(mode.startswith("-"), f"AppImage {name} must be a regular file")
+
+
+def stage(system, arch, bundle=Path("target/release/bundle")):
     v = version()
     host = subprocess.check_output(["rustc", "-vV"], text=True)
     triple = arch + {"linux": "-unknown-linux-gnu", "macos": "-apple-darwin",
                      "windows": "-pc-windows-msvc"}[system]
-    require(f"host: {triple}" in host.splitlines(), "Runner architecture mismatch")
-    bundle = Path("target/release/bundle")
+    allowed = {triple}
+    if system == "macos" and arch == "x86_64":
+        allowed.add("aarch64-apple-darwin")
+    require(any(f"host: {candidate}" in host.splitlines() for candidate in allowed),
+            "Runner architecture mismatch")
+    bundle = Path(bundle)
     output = Path("candidate")
     output.mkdir()
+    if system == "macos":
+        binary = bundle / "macos" / "ordonnanz.app" / "Contents" / "MacOS" / "ordonnanz-desktop"
+        require(binary.is_file(), "Missing macOS desktop executable")
+        archs = subprocess.check_output(["lipo", "-archs", str(binary)], text=True).split()
+        expected = "arm64" if arch == "aarch64" else "x86_64"
+        require(archs == [expected], f"macOS executable architecture must be {expected}")
     for ext, name in zip(FORMATS[system], filenames(system, arch, v), strict=True):
-        folder = {"exe": "nsis", "pkg": ""}.get(ext, ext)
+        folder = FOLDERS.get(ext, ext)
         files = list((bundle / folder).glob(f"*.{ext}"))
         require(len(files) == 1 and v in files[0].name, f"Missing or ambiguous {ext} output")
         src = files[0]
         if system == "linux":
-            cmd = ["dpkg-deb", "--contents"] if ext == "deb" else ["rpm", "-qplv"]
-            listing = subprocess.check_output([*cmd, src], text=True)
-            for binary in BINARIES:
-                prefix = "libexec" if binary == "ordonnanz-helper" else "bin"
-                require(any(line.startswith("-rwx") and line.endswith(f"/usr/{prefix}/{binary}")
-                            for line in listing.splitlines()), f"Missing executable {binary}")
-            require("ordonnanz-helper.service" in listing and "Helper1.policy" in listing,
-                    "Missing Linux helper integration")
+            if ext == "AppImage":
+                validate_appimage(src)
+            else:
+                cmd = ["dpkg-deb", "--contents"] if ext == "deb" else ["rpm", "-qplv"]
+                listing = subprocess.check_output([*cmd, src], text=True)
+                for binary in BINARIES:
+                    prefix = "libexec" if binary == "ordonnanz-helper" else "bin"
+                    require(any(line.startswith("-rwx") and line.endswith(f"/usr/{prefix}/{binary}")
+                                for line in listing.splitlines()), f"Missing executable {binary}")
+                require("ordonnanz-helper.service" in listing and "Helper1.policy" in listing,
+                        "Missing Linux helper integration")
         if system == "windows":
             listing = subprocess.check_output(["7z", "l", "-slt", src], text=True)
             require("Path = $PLUGINSDIR/live-swap.ps1" in listing.replace("\\", "/").splitlines(),
@@ -167,8 +265,10 @@ if __name__ == "__main__":
         validate_components()
     elif command == "matrix":
         print(json.dumps(build_matrix(sys.argv[2]), separators=(",", ":")))
-    elif command == "stage":
-        stage(*sys.argv[2:])
+    elif command == "stage" and 2 <= len(sys.argv[2:]) <= 3:
+        arguments = sys.argv[2:]
+        bundle = arguments[2] if len(arguments) == 3 else "target/release/bundle"
+        stage(arguments[0], arguments[1], Path(bundle))
     elif command == "assemble":
         group = sys.argv[2] if len(sys.argv) > 2 else "all"
         assemble(Path("candidate"), version(), os.environ["GITHUB_SHA"], group)

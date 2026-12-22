@@ -83,6 +83,10 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - run: python3 .github/scripts/desktop_release.py components
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.0"
       - run: rustc --version
       - name: Install pinned Cargo check tools
         uses: taiki-e/install-action@v2
@@ -124,6 +128,14 @@ jobs:
           cargo xtask package --check
           cargo xtask conformance
           git diff --exit-code -- Cargo.lock
+      - name: Share the desktop frontend with the build jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-web
+          path: ui/desktop/dist
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   build:
     needs: [source, verify]
@@ -147,12 +159,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.98.0"
+          targets: ${{ matrix.rust_target }}
       - run: rustc --version
-      - name: Restore Cargo download cache
+      - name: Restore Rust build cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: deps-${{ matrix.runner }}
-          cache-targets: false
+          shared-key: desktop-${{ matrix.rust_target }}
           cache-bin: false
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -162,11 +174,6 @@ jobs:
         with:
           path: ~/.cargo/bin/cargo-tauri*
           key: cargo-tauri-${{ runner.os }}-${{ runner.arch }}-${{ env.TAURI_CLI_VERSION }}
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: ui/desktop/package-lock.json
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -174,7 +181,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm squashfs-tools
       - name: Prepare Windows tunnel runtime
         if: runner.os == 'Windows'
         uses: ./.github/actions/wintun
@@ -191,11 +198,27 @@ jobs:
         with:
           path: ~/.cargo/bin/cargo-tauri*
           key: cargo-tauri-${{ runner.os }}-${{ runner.arch }}-${{ env.TAURI_CLI_VERSION }}
-      - run: npm --prefix ui/desktop ci
-      - name: Build desktop frontend, core programs and bundles
+      - name: Download the prebuilt desktop frontend
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: desktop-web
+          path: ui/desktop/dist
+      - name: Generate CI Tauri config
+        env:
+          TAURI_TARGET: ${{ matrix.target }}
+        run: python .github/scripts/tauri_ci_config.py --output apps/ordonnanz-desktop/tauri.ci.json
+      - name: Build desktop core programs and bundles
         if: runner.os != 'Windows'
         working-directory: apps/ordonnanz-desktop
-        run: cargo tauri build --ci --bundles ${{ matrix.bundles }} -- --locked
+        shell: bash
+        env:
+          BUNDLES: ${{ matrix.bundles }}
+          CROSS_TARGET: ${{ matrix.target }}
+        run: |
+          args=(--ci --bundles "$BUNDLES" --config tauri.ci.json)
+          if [ -n "$CROSS_TARGET" ]; then args+=(--target "$CROSS_TARGET"); fi
+          cargo tauri build "${args[@]}" -- --locked
+          rm -f tauri.ci.json
       - name: Test Windows installer transactions
         if: runner.os == 'Windows'
         shell: pwsh
@@ -214,9 +237,12 @@ jobs:
           Set-Location -LiteralPath $env:GITHUB_WORKSPACE
           Push-Location apps/ordonnanz-desktop
           try {
-            cargo tauri build --ci --no-bundle -- --locked
+            cargo tauri build --ci --no-bundle --config tauri.ci.json -- --locked
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          } finally { Pop-Location }
+          } finally {
+            Pop-Location
+            Remove-Item -LiteralPath 'apps/ordonnanz-desktop/tauri.ci.json' -ErrorAction SilentlyContinue
+          }
       - name: Install pinned NSIS
         if: runner.os == 'Windows'
         shell: pwsh
@@ -254,17 +280,38 @@ jobs:
           $installerScript = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/installer.nsi'
           & $env:NSIS_COMPILER /NOCD /V2 "/DVERSION=$env:PACKAGE_VERSION" "/DARCH=$arch" "/DSOURCE_DIR=$payload" "/DOUTFILE=$installer" $installerScript
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Smoke-test Linux AppImage
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          BUNDLE_DIR: ${{ matrix.bundle }}
+        run: |
+          image=$(find "$BUNDLE_DIR/appimage" -maxdepth 1 -type f -name '*.AppImage' | head -1)
+          test -n "$image"
+          chmod +x "$image"
+          APPIMAGE_EXTRACT_AND_RUN=1 "$image" --smoke
       - name: Sign and smoke-test the local macOS app
         if: runner.os == 'macOS'
+        env:
+          BUNDLE_DIR: ${{ matrix.bundle }}
         run: |
-          app=target/release/bundle/macos/ordonnanz.app
+          app="$BUNDLE_DIR/macos/ordonnanz.app"
+          case "${{ matrix.arch }}" in
+            aarch64) expected=arm64 ;;
+            x86_64) expected=x86_64 ;;
+            *) exit 1 ;;
+          esac
+          test "$(lipo -archs "$app/Contents/MacOS/ordonnanz-desktop" | tr -d ' ')" = "$expected"
           make -f packaging/macos/Makefile sign-local APP="$app"
           "$app/Contents/MacOS/ordonnanz-desktop" --smoke
       - name: Package the macOS installer
         if: runner.os == 'macOS'
-        run: make -f packaging/macos/Makefile
+        env:
+          BUNDLE_DIR: ${{ matrix.bundle }}
+        run: |
+          make -f packaging/macos/Makefile OUT="$BUNDLE_DIR" APP="$BUNDLE_DIR/macos/ordonnanz.app"
       - name: Inspect native package contents and record checksums
-        run: python .github/scripts/desktop_release.py stage ${{ matrix.system }} ${{ matrix.arch }}
+        run: python .github/scripts/desktop_release.py stage ${{ matrix.system }} ${{ matrix.arch }} ${{ matrix.bundle }}
       - name: Require clean lockfile and release checks on the populated tree
         run: git diff --exit-code -- Cargo.lock
       - name: Scan release outputs
@@ -279,7 +326,7 @@ jobs:
           overwrite: true
 
   assemble:
-    needs: [source, build]
+    needs: [source, verify, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

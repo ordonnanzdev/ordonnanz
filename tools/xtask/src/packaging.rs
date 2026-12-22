@@ -398,7 +398,33 @@ pub fn check_packaging(root: &Path) -> Result<Vec<String>> {
         if !deb_files.values().any(|value| value == &path) {
             bail!("missing desktop Linux binary {}", binary.name);
         }
+        if !linux["appimage"]["files"]
+            .as_object()
+            .context("desktop AppImage files must be a map")?
+            .values()
+            .any(|value| value == &path)
+        {
+            bail!("missing desktop AppImage binary {}", binary.name);
+        }
     }
+    let desktop_targets: Vec<&str> = desktop["bundle"]["targets"]
+        .as_array()
+        .context("desktop Tauri config must declare bundle.targets")?
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    if !desktop_targets.contains(&"appimage") {
+        bail!("desktop Tauri config must include the AppImage bundle target");
+    }
+    required_text(
+        root,
+        "apps/ordonnanz-desktop/linux/org.ordonnanz.desktop.metainfo.xml",
+        &[
+            "<id>org.ordonnanz.desktop</id>",
+            "type=\"desktop-id\">ordonnanz.desktop",
+            "AGPL-3.0-or-later",
+        ],
+    )?;
     required_text(
         root,
         "packaging/macos/scripts/postinstall",

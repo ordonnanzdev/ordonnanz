@@ -46,16 +46,51 @@ fn tauri_config_declares_linux_desktop_packages_and_existing_macos_targets() {
         .iter()
         .filter_map(|value| value.as_str())
         .collect();
-    for expected in ["app", "dmg", "deb", "rpm"] {
+    for expected in ["app", "dmg", "deb", "rpm", "appimage"] {
         assert!(
             targets.contains(&expected),
             "missing bundle target {expected}"
         );
     }
-    assert!(
-        !targets.contains(&"appimage"),
-        "AppImage is out of scope per ADR-0023"
-    );
+    let appimage_files = config["bundle"]["linux"]["appimage"]["files"]
+        .as_object()
+        .expect("AppImage files map");
+    for (installed, source) in [
+        ("usr/bin/ordonnanz", "../../target/release/ordonnanz"),
+        ("usr/bin/ordonnanzd", "../../target/release/ordonnanzd"),
+        (
+            "usr/bin/ordonnanz-server",
+            "../../target/release/ordonnanz-server",
+        ),
+        (
+            "usr/bin/ordonnanz-mcp",
+            "../../target/release/ordonnanz-mcp",
+        ),
+        (
+            "usr/libexec/ordonnanz-helper",
+            "../../target/release/ordonnanz-helper",
+        ),
+        (
+            "usr/lib/systemd/system/ordonnanz-helper.service",
+            "../../packaging/systemd/system/ordonnanz-helper.service",
+        ),
+        (
+            "usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy",
+            "../../packaging/polkit/org.ordonnanz.Helper1.policy",
+        ),
+        (
+            "usr/share/metainfo/org.ordonnanz.desktop.metainfo.xml",
+            "linux/org.ordonnanz.desktop.metainfo.xml",
+        ),
+    ] {
+        assert_eq!(
+            appimage_files
+                .get(installed)
+                .and_then(|value| value.as_str()),
+            Some(source),
+            "AppImage must bundle {installed}"
+        );
+    }
     for shell in ["deb", "rpm"] {
         let section = &config["bundle"]["linux"][shell];
         assert!(
@@ -242,6 +277,33 @@ fn linux_bundles_include_core_runtime_and_deb_maintainer_scripts() {
             "desktop deb must depend on core runtime {expected}"
         );
     }
+}
+
+#[test]
+fn linux_appimage_metadata_declares_product_identity_and_license() {
+    let metadata =
+        std::fs::read_to_string(manifest_dir().join("linux/org.ordonnanz.desktop.metainfo.xml"))
+            .expect("AppStream metadata");
+    for needle in [
+        "type=\"desktop-application\"",
+        "<id>org.ordonnanz.desktop</id>",
+        "<metadata_license>AGPL-3.0-or-later</metadata_license>",
+        "<project_license>AGPL-3.0-or-later</project_license>",
+        "<launchable type=\"desktop-id\">ordonnanz.desktop</launchable>",
+        "<content_rating type=\"oars-1.1\"/>",
+    ] {
+        assert!(
+            metadata.contains(needle),
+            "AppStream metadata lacks {needle}"
+        );
+    }
+    assert!(
+        !metadata.to_ascii_lowercase().contains("password")
+            && !metadata.to_ascii_lowercase().contains("secret"),
+        "AppStream metadata must carry no credentials"
+    );
+    assert!(metadata.trim_start().starts_with("<?xml"));
+    assert!(metadata.trim_end().ends_with("</component>"));
 }
 
 #[test]

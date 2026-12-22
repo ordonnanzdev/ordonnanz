@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.ordonnanz.desktop</id>
+  <metadata_license>AGPL-3.0-or-later</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <name>ordonnanz</name>
+  <summary>Private VPN client for the ordonnanz core</summary>
+  <description>
+    <p>Manage ordonnanz profiles, routing rules and connections from the desktop shell.</p>
+  </description>
+  <launchable type="desktop-id">ordonnanz.desktop</launchable>
+  <url type="homepage">https://ordonnanzdev.github.io/</url>
+  <developer id="org.ordonnanz">
+    <name>Ordonnanz contributors</name>
+  </developer>
+  <categories>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>

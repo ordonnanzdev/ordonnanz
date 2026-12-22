@@ -4,6 +4,7 @@ from contextlib import chdir
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -67,8 +68,8 @@ class ReleaseTests(unittest.TestCase):
         release.assemble(root, "1.2.3", "abc")
         data = json.loads((root / "manifest.json").read_text())
         self.assertEqual(data["commit"], "abc")
-        self.assertEqual(len(data["packages"]), 8)
-        self.assertEqual(len(list(root.iterdir())), 10)
+        self.assertEqual(len(data["packages"]), 10)
+        self.assertEqual(len(list(root.iterdir())), 12)
         for record in data["packages"]:
             name = record["name"]
             self.assertEqual(record["size"], len(name))
@@ -120,6 +121,72 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(subprocess, "check_output", side_effect=[host, listing]):
             release.stage("windows", "aarch64")
         self.assertEqual(len(list(Path("candidate").glob("*.exe"))), 1)
+
+    def test_matrix_shares_apple_silicon_macos_runner_and_cross_compiles_intel(self):
+        requested = release.build_matrix("all")["include"]
+        macos = {item["arch"]: item for item in requested if item["system"] == "macos"}
+        self.assertEqual({item["runner"] for item in macos.values()}, {"macos-15"})
+        self.assertEqual(macos["x86_64"]["target"], "x86_64-apple-darwin")
+        self.assertEqual(macos["x86_64"]["bundle"], "target/x86_64-apple-darwin/release/bundle")
+        self.assertEqual(macos["aarch64"]["target"], "")
+        self.assertEqual(macos["aarch64"]["bundle"], "target/release/bundle")
+        linux = [item for item in requested if item["system"] == "linux"]
+        self.assertTrue(all(item["bundles"] == "deb,rpm,appimage" for item in linux))
+        self.assertTrue(all(item["rust_target"] for item in requested))
+
+    def test_macos_intel_stages_on_apple_silicon_and_checks_architecture(self):
+        bundle = Path("target/release/bundle")
+        (bundle / "macos/ordonnanz.app/Contents/MacOS").mkdir(parents=True)
+        (bundle / "macos/ordonnanz.app/Contents/MacOS/ordonnanz-desktop").write_bytes(b"fixture")
+        (bundle / "ordonnanz-1.2.3.pkg").write_bytes(b"package")
+        host = "host: aarch64-apple-darwin"
+        with patch.object(subprocess, "check_output", side_effect=[host, "x86_64\n"]):
+            release.stage("macos", "x86_64")
+        self.assertEqual(
+            sorted(path.name for path in Path("candidate").iterdir()),
+            ["ordonnanz-1.2.3-macos-x86_64.pkg", "ordonnanz-1.2.3-macos-x86_64.pkg.sha256"],
+        )
+
+    def appimage_header(self):
+        return struct.pack(
+            "<5I6H2Q", 0x73717368, 1, 0, 4096, 0, 1, 12, 0, 0, 4, 0, 0, 96
+        ) + b"\0" * 48
+
+    def appimage_listing(self):
+        executable = "-rwxr-xr-x"
+        file = "-rw-r--r--"
+        entries = {
+            "/usr/bin/ordonnanz-desktop": executable,
+            "/usr/bin/ordonnanz": executable,
+            "/usr/bin/ordonnanzd": executable,
+            "/usr/bin/ordonnanz-server": executable,
+            "/usr/bin/ordonnanz-mcp": executable,
+            "/usr/libexec/ordonnanz-helper": executable,
+            "/usr/share/applications/ordonnanz.desktop": file,
+            "/usr/share/metainfo/org.ordonnanz.desktop.metainfo.xml": file,
+            "/usr/lib/systemd/system/ordonnanz-helper.service": file,
+            "/usr/lib/systemd/user/ordonnanzd.service": file,
+            "/usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy": file,
+            "/usr/share/polkit-1/rules.d/50-ordonnanz-helper.rules": file,
+        }
+        lines = ["drwxr-xr-x root/root 0 2026-01-01 00:00 squashfs-root/"]
+        lines += [
+            f"{mode} root/root 0 2026-01-01 00:00 squashfs-root{name}"
+            for name, mode in entries.items()
+        ]
+        return "\n".join(lines) + "\n"
+
+    def test_appimage_requires_core_payload_and_metadata(self):
+        image = Path("ordonnanz_1.2.3_amd64.AppImage")
+        image.write_bytes(self.appimage_header())
+        with patch.object(subprocess, "check_output", return_value=self.appimage_listing()):
+            release.validate_appimage(image)
+        missing = self.appimage_listing().replace(
+            "squashfs-root/usr/bin/ordonnanzd\n", "squashfs-root/usr/bin/other\n"
+        )
+        with patch.object(subprocess, "check_output", return_value=missing):
+            with self.assertRaisesRegex(ValueError, "ordonnanzd"):
+                release.validate_appimage(image)
 
     def test_wrong_architecture(self):
         with patch.object(subprocess, "check_output", return_value="host: x86_64-apple-darwin"):
