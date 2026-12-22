@@ -16,6 +16,8 @@ use crate::updater::{UpdateDecision, UpdateManifest, https_url, validate_update_
 
 const FEED: Option<&str> = option_env!("ORDONNANZ_UPDATE_FEED");
 const PUBLIC_KEY: Option<&str> = option_env!("ORDONNANZ_UPDATE_PUBLIC_KEY");
+const GITHUB_LATEST: &str = "https://github.com/ordonnanzdev/ordonnanz/releases/latest/download";
+const GITHUB_DOWNLOAD_PATH: &str = "/ordonnanzdev/ordonnanz/releases/download/";
 const MAX_MANIFEST_BYTES: usize = 32 * 1024;
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -45,6 +47,97 @@ pub enum ReleaseCheck {
         /// Identity of this exact signed offer for the consent request.
         offer_id: String,
     },
+}
+
+#[derive(Clone, Copy)]
+enum ReleaseSource<'a> {
+    Snapshot(&'a str),
+    GitHubStable,
+}
+
+fn configured_release_source() -> Option<(ReleaseSource<'static>, &'static str)> {
+    let key = PUBLIC_KEY.filter(|key| !key.is_empty())?;
+    let source = FEED
+        .filter(|feed| !feed.is_empty())
+        .map_or(ReleaseSource::GitHubStable, ReleaseSource::Snapshot);
+    Some((source, key))
+}
+
+impl ReleaseSource<'_> {
+    fn manifest_url(self, channel: &str, target: &str) -> Result<reqwest::Url, &'static str> {
+        match self {
+            Self::Snapshot(base) => feed_url(base, channel, target).ok_or(INVALID_RELEASE),
+            Self::GitHubStable if channel == "stable" => {
+                https_url(&format!("{GITHUB_LATEST}/ordonnanz-update-{target}.json"))
+                    .ok_or(INVALID_RELEASE)
+            }
+            Self::GitHubStable => Err("Beta updates require a configured update feed."),
+        }
+    }
+
+    fn accepts_package(self, manifest: &UpdateManifest) -> bool {
+        match self {
+            Self::Snapshot(_) => true,
+            Self::GitHubStable => https_url(&manifest.url)
+                .and_then(|url| {
+                    github_download(&url).map(|(version, _)| version == manifest.version)
+                })
+                .unwrap_or(false),
+        }
+    }
+}
+
+fn github_download(url: &reqwest::Url) -> Option<(&str, &str)> {
+    if url.host_str() != Some("github.com") || url.query().is_some() || !secure_redirect(url) {
+        return None;
+    }
+    let (version, file) = url
+        .path()
+        .strip_prefix(GITHUB_DOWNLOAD_PATH)?
+        .split_once('/')?;
+    let version = version.strip_prefix('v')?;
+    semver::Version::parse(version).ok()?;
+    (!file.is_empty()
+        && file
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')))
+    .then_some((version, file))
+}
+
+fn secure_redirect(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+fn allow_github_redirect(url: &reqwest::Url, previous: &[reqwest::Url]) -> bool {
+    if !matches!(previous.len(), 1 | 2)
+        || !previous
+            .last()
+            .is_some_and(|origin| origin.host_str() == Some("github.com"))
+        || !secure_redirect(url)
+    {
+        return false;
+    }
+    match url.host_str() {
+        Some("github.com") => {
+            let Some((_, file)) = github_download(url) else {
+                return false;
+            };
+            previous.len() == 1
+                && previous[0]
+                    .as_str()
+                    .strip_prefix(GITHUB_LATEST)
+                    .and_then(|suffix| suffix.strip_prefix('/'))
+                    == Some(file)
+        }
+        Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => {
+            url.path().starts_with("/github-production-release-asset")
+        }
+        _ => false,
+    }
 }
 
 fn feed_url(base: &str, channel: &str, target: &str) -> Option<reqwest::Url> {
@@ -82,17 +175,28 @@ fn local_proxy(bind: &str) -> Option<reqwest::Proxy> {
 fn release_client(
     proxy: Option<reqwest::Proxy>,
     timeout: Duration,
+    source: ReleaseSource<'_>,
 ) -> Result<reqwest::Client, &'static str> {
     // Match the existing daemon HTTPS clients' provider.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let redirects = match source {
+        ReleaseSource::Snapshot(_) => reqwest::redirect::Policy::none(),
+        ReleaseSource::GitHubStable => reqwest::redirect::Policy::custom(|attempt| {
+            if allow_github_redirect(attempt.url(), attempt.previous()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }),
+    };
     let mut client = reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(READ_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(redirects)
         .user_agent(concat!("ordonnanz-desktop/", env!("CARGO_PKG_VERSION")));
     if let Some(proxy) = proxy {
         client = client.proxy(proxy);
@@ -160,16 +264,19 @@ async fn release_route(
 
 async fn verified_manifest(
     client: &reqwest::Client,
-    feed: &str,
+    source: ReleaseSource<'_>,
     key: &str,
     channel: &str,
 ) -> Result<(UpdateManifest, UpdateDecision), &'static str> {
     let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    let url = feed_url(feed, channel, &target).ok_or(INVALID_RELEASE)?;
+    let url = source.manifest_url(channel, &target)?;
     let manifest = fetch_manifest(client, url).await?;
     let decision =
         validate_update_manifest(&manifest, env!("CARGO_PKG_VERSION"), channel, &target, key)
             .map_err(|_| INVALID_RELEASE)?;
+    if !source.accepts_package(&manifest) {
+        return Err(INVALID_RELEASE);
+    }
     Ok((manifest, decision))
 }
 
@@ -182,14 +289,14 @@ pub async fn check_for_update(
     bridge: tauri::State<'_, DesktopBridge>,
     automatic: bool,
 ) -> Result<ReleaseCheck, &'static str> {
-    let (Some(feed), Some(key)) = (FEED, PUBLIC_KEY) else {
+    let Some((source, key)) = configured_release_source() else {
         return Ok(ReleaseCheck::Unconfigured);
     };
     let Some((channel, proxy)) = release_route(bridge.inner().clone(), automatic).await? else {
         return Ok(ReleaseCheck::Disabled);
     };
-    let client = release_client(proxy, Duration::from_secs(12))?;
-    let (manifest, decision) = verified_manifest(&client, feed, key, &channel).await?;
+    let client = release_client(proxy, Duration::from_secs(12), source)?;
+    let (manifest, decision) = verified_manifest(&client, source, key, &channel).await?;
     match decision {
         UpdateDecision::UpToDate => Ok(ReleaseCheck::UpToDate),
         UpdateDecision::Available => Ok(ReleaseCheck::Available {
@@ -215,7 +322,7 @@ pub async fn stage_update(
         return Err(OFFER_CHANGED);
     }
     let offer_id = offer_id.to_ascii_lowercase();
-    let (Some(feed), Some(key)) = (FEED, PUBLIC_KEY) else {
+    let Some((source, key)) = configured_release_source() else {
         return Err(OFFER_CHANGED);
     };
     let mut staged = staging
@@ -225,8 +332,8 @@ pub async fn stage_update(
     let Some((channel, proxy)) = release_route(bridge.inner().clone(), false).await? else {
         return Err(OFFER_CHANGED);
     };
-    let client = release_client(proxy, PACKAGE_TIMEOUT)?;
-    let (manifest, decision) = verified_manifest(&client, feed, key, &channel).await?;
+    let client = release_client(proxy, PACKAGE_TIMEOUT, source)?;
+    let (manifest, decision) = verified_manifest(&client, source, key, &channel).await?;
     if decision != UpdateDecision::Available || !manifest.signature.eq_ignore_ascii_case(&offer_id)
     {
         return Err(OFFER_CHANGED);
@@ -390,6 +497,69 @@ mod tests {
         assert!(feed_url("https://updates.example", "../../private", "linux-x86_64").is_none());
         assert!(feed_url("http://updates.example", "stable", "linux-x86_64").is_none());
         assert!(feed_url("https://user@updates.example", "stable", "linux-x86_64").is_none());
+    }
+
+    #[test]
+    fn public_stable_updates_use_the_latest_platform_manifest() {
+        let source = ReleaseSource::GitHubStable;
+        assert_eq!(
+            source
+                .manifest_url("stable", "macos-aarch64")
+                .unwrap()
+                .as_str(),
+            "https://github.com/ordonnanzdev/ordonnanz/releases/latest/download/ordonnanz-update-macos-aarch64.json"
+        );
+        assert!(source.manifest_url("beta", "macos-aarch64").is_err());
+    }
+
+    #[test]
+    fn github_redirects_allow_only_the_same_asset_and_a_release_cdn() {
+        let latest = ReleaseSource::GitHubStable
+            .manifest_url("stable", "macos-aarch64")
+            .unwrap();
+        let same = https_url("https://github.com/ordonnanzdev/ordonnanz/releases/download/v1.2.3/ordonnanz-update-macos-aarch64.json").unwrap();
+        let cdn = https_url("https://release-assets.githubusercontent.com/github-production-release-asset/example?token=synthetic").unwrap();
+        assert!(allow_github_redirect(&same, std::slice::from_ref(&latest)));
+        assert!(allow_github_redirect(&cdn, &[latest.clone(), same.clone()]));
+        assert!(!allow_github_redirect(
+            &cdn,
+            &[latest.clone(), same.clone(), cdn.clone()]
+        ));
+
+        for wrong in [
+            "https://github.com/another/ordonnanz/releases/download/v1.2.3/ordonnanz-update-macos-aarch64.json",
+            "https://github.com/ordonnanzdev/ordonnanz/releases/download/v1.2.3/wrong.json",
+            "https://release-assets.githubusercontent.com.example/github-production-release-asset/example",
+            "https://release-assets.githubusercontent.com:8443/github-production-release-asset/example",
+            "https://release-assets.githubusercontent.com/unrelated",
+            "http://release-assets.githubusercontent.com/github-production-release-asset/example",
+        ] {
+            let url = reqwest::Url::parse(wrong).unwrap();
+            assert!(!allow_github_redirect(&url, std::slice::from_ref(&latest)));
+        }
+        assert!(!allow_github_redirect(&same, &[latest, cdn]));
+    }
+
+    #[test]
+    fn github_packages_are_bound_to_the_manifest_version_and_repository() {
+        let source = ReleaseSource::GitHubStable;
+        let mut manifest = UpdateManifest {
+            schema_version: crate::updater::UPDATE_SCHEMA,
+            version: "1.2.3".into(),
+            channel: "stable".into(),
+            target: "macos-aarch64".into(),
+            notes: String::new(),
+            url: "https://github.com/ordonnanzdev/ordonnanz/releases/download/v1.2.3/ordonnanz.pkg"
+                .into(),
+            sha256: String::new(),
+            signature: String::new(),
+        };
+        assert!(source.accepts_package(&manifest));
+        manifest.version = "1.2.4".into();
+        assert!(!source.accepts_package(&manifest));
+        manifest.url = "https://example.net/pkg".into();
+        assert!(!source.accepts_package(&manifest));
+        assert!(ReleaseSource::Snapshot("https://updates.example").accepts_package(&manifest));
     }
 
     #[test]

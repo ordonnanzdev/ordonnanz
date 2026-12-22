@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Desktop Stable updates can discover signed installers in the latest public GitHub release.
+
 - The documentation website is available at [ordonnanzdev.github.io](https://ordonnanzdev.github.io/).
 
 - The Rust workspace and apps share one repository. Documentation, the website and
