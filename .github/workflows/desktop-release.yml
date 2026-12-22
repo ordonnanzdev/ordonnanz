@@ -5,12 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       package_group:
-        description: Installer platforms to build
+        description: Installer platforms to build (macOS temporarily disabled)
         type: choice
         default: all
         options:
           - all
-          - windows-macos
+          - windows
           - linux
   push:
     tags: ['v*', '!v0.1.0']

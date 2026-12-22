@@ -15,7 +15,9 @@ import tomllib
 
 FORMATS = {"linux": ("deb", "rpm", "AppImage"), "macos": ("pkg",), "windows": ("exe",)}
 ARCHES = ("x86_64", "aarch64")
-PACKAGE_GROUPS = {"all": tuple(FORMATS), "windows-macos": ("windows", "macos"), "linux": ("linux",)}
+# macOS runner jobs are temporarily disabled while macOS candidates are built
+# locally. Keep the staging logic below so the macOS group can be re-enabled.
+PACKAGE_GROUPS = {"all": ("linux", "windows"), "windows": ("windows",), "linux": ("linux",)}
 RUNNERS = {
     "linux": ("ubuntu-24.04", "ubuntu-24.04-arm"),
     "macos": ("macos-15", "macos-15"),

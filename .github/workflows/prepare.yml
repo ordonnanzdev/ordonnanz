@@ -53,8 +53,6 @@ jobs:
             cache_target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             cache_target: aarch64-unknown-linux-gnu
-          - runner: macos-15
-            cache_target: aarch64-apple-darwin
           - runner: windows-2025
             cache_target: x86_64-pc-windows-msvc
           - runner: windows-11-arm
