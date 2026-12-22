@@ -9,7 +9,8 @@ All notable changes to this project are documented here. The format follows
 - Build and retain native Linux package candidates for Debian, Ubuntu, Fedora, Rocky Linux,
   openSUSE Leap and Tumbleweed, Arch Linux, and Alpine in GitHub Actions.
 
-- Clarified how to verify and install the macOS PKG and choose a package for each Linux distribution.
+- Simplified macOS setup on the Download page and added a downloadable preparation script
+  for the unsigned PKG. The page also explains how to choose a Linux package.
 
 - Desktop Stable updates can discover signed installers in the latest public GitHub release.
 

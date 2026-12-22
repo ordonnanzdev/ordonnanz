@@ -52,3 +52,33 @@ jobs:
           SITE_URL: https://ordonnanzdev.github.io
           SITE_BASE_URL: /
         run: npm --prefix website run build
+
+  deploy:
+    name: request GitHub Pages deployment
+    needs: build
+    if: github.repository == 'ordonnanzdev/ordonnanz' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that the built revision is still on main
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKSPACE_SHA: ${{ github.sha }}
+        run: |
+          main_sha=$(gh api repos/ordonnanzdev/ordonnanz/git/ref/heads/main --jq .object.sha)
+          if [[ "$main_sha" == "$WORKSPACE_SHA" ]]; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger the website deployment workflow
+        if: steps.revision.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PAGES_DEPLOY_TOKEN }}
+          WORKSPACE_SHA: ${{ github.sha }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Set PAGES_DEPLOY_TOKEN in the workspace repository with Actions write access to the website repository."
+            exit 1
+          fi
+          gh api --method POST repos/ordonnanzdev/ordonnanzdev.github.io/actions/workflows/pages.yml/dispatches \
+            --raw-field ref=main --raw-field "inputs[workspace_sha]=$WORKSPACE_SHA"

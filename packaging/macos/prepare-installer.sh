@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prepare a trusted local Ordonnanz installer after verifying its checksum.
+# Prepare the unsigned Ordonnanz installer on macOS.
 set -euo pipefail
 
 if [[ $(/usr/bin/uname -s) != Darwin ]]; then
