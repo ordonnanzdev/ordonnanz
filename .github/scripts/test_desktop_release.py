@@ -50,10 +50,10 @@ class ReleaseTests(unittest.TestCase):
                 patch.object(subprocess, "run"), self.assertRaises(ValueError):
             release.validate_ref(self.tag, "abc")
 
-    def packages(self):
+    def packages(self, systems=("windows", "linux", "macos")):
         root = Path("candidate")
         root.mkdir()
-        for system in ("windows", "linux", "macos"):
+        for system in systems:
             for arch in ("aarch64", "x86_64"):
                 for name in release.filenames(system, arch, "1.2.3"):
                     data = name.encode()
@@ -73,6 +73,20 @@ class ReleaseTests(unittest.TestCase):
             name = record["name"]
             self.assertEqual(record["size"], len(name))
             self.assertIn(f"{record['sha256']}  {name}\n", (root / "SHA256SUMS").read_text())
+
+    def test_windows_and_macos_group_requires_both_architectures(self):
+        requested = release.build_matrix("windows-macos")["include"]
+        self.assertEqual({(item["system"], item["arch"]) for item in requested}, {
+            ("windows", "aarch64"), ("windows", "x86_64"),
+            ("macos", "aarch64"), ("macos", "x86_64"),
+        })
+        root = self.packages(("windows", "macos"))
+        with self.assertRaises(ValueError):
+            release.assemble(root, "1.2.3", "abc")
+        release.assemble(root, "1.2.3", "abc", "windows-macos")
+        data = json.loads((root / "manifest.json").read_text())
+        self.assertEqual(data["group"], "windows-macos")
+        self.assertEqual(len(data["packages"]), 4)
 
     def test_rejects_incomplete_unexpected_or_tampered_output(self):
         root = self.packages()

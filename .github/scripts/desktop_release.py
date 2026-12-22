@@ -13,6 +13,13 @@ import tomllib
 
 FORMATS = {"linux": ("deb", "rpm"), "macos": ("pkg",), "windows": ("exe",)}
 ARCHES = ("x86_64", "aarch64")
+PACKAGE_GROUPS = {"all": tuple(FORMATS), "windows-macos": ("windows", "macos"), "linux": ("linux",)}
+RUNNERS = {
+    "linux": ("ubuntu-24.04", "ubuntu-24.04-arm"),
+    "macos": ("macos-15-intel", "macos-26"),
+    "windows": ("windows-2025", "windows-11-arm"),
+}
+TAURI_BUNDLES = {"linux": "deb,rpm", "macos": "app", "windows": "nsis"}
 BINARIES = ("ordonnanz", "ordonnanzd", "ordonnanz-helper", "ordonnanz-server",
             "ordonnanz-mcp", "ordonnanz-desktop")
 
@@ -74,6 +81,15 @@ def filenames(system, arch, v):
     return [f"ordonnanz-{v}-{system}-{arch}.{ext}" for ext in FORMATS[system]]
 
 
+def build_matrix(group):
+    require(group in PACKAGE_GROUPS, "Unknown desktop package group")
+    return {"include": [
+        {"runner": runner, "system": system, "arch": arch, "bundles": TAURI_BUNDLES[system]}
+        for system in PACKAGE_GROUPS[group]
+        for arch, runner in zip(ARCHES, RUNNERS[system], strict=True)
+    ]}
+
+
 def digest(path):
     require(path.is_file() and not path.is_symlink() and path.stat().st_size, "Invalid package")
     with path.open("rb") as stream:
@@ -117,8 +133,9 @@ def stage(system, arch):
         (output / (name + ".sha256")).write_bytes(f"{checksum}  {name}\n".encode())
 
 
-def assemble(folder, v, sha):
-    expected = sorted(name for system in FORMATS for arch in ARCHES
+def assemble(folder, v, sha, group="all"):
+    require(group in PACKAGE_GROUPS, "Unknown desktop package group")
+    expected = sorted(name for system in PACKAGE_GROUPS[group] for arch in ARCHES
                       for name in filenames(system, arch, v))
     require({p.name for p in folder.iterdir()} == set(expected + [n + ".sha256" for n in expected]),
             "Unexpected or incomplete matrix outputs")
@@ -135,7 +152,7 @@ def assemble(folder, v, sha):
     for name in expected:
         (folder / (name + ".sha256")).unlink()
     (folder / "SHA256SUMS").write_bytes("".join(checksums).encode())
-    manifest = dict(version=v, commit=sha, status="unsigned-candidate", packages=records)
+    manifest = dict(version=v, commit=sha, status="unsigned-candidate", group=group, packages=records)
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
@@ -148,9 +165,12 @@ if __name__ == "__main__":
             print("epoch=" + git("show", "-s", "--format=%ct", "HEAD"), file=output)
     elif command == "components":
         validate_components()
+    elif command == "matrix":
+        print(json.dumps(build_matrix(sys.argv[2]), separators=(",", ":")))
     elif command == "stage":
         stage(*sys.argv[2:])
     elif command == "assemble":
-        assemble(Path("candidate"), version(), os.environ["GITHUB_SHA"])
+        group = sys.argv[2] if len(sys.argv) > 2 else "all"
+        assemble(Path("candidate"), version(), os.environ["GITHUB_SHA"], group)
     else:
         raise SystemExit("Unknown release command")

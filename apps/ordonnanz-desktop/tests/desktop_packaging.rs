@@ -166,10 +166,14 @@ fn macos_app_bundle_embeds_core_daemon_and_helper() {
 }
 
 #[test]
-fn linux_deb_bundles_core_runtime_and_maintainer_scripts() {
+fn linux_bundles_include_core_runtime_and_deb_maintainer_scripts() {
     let config = config();
     let deb = &config["bundle"]["linux"]["deb"];
     let files = deb["files"].as_object().expect("deb files map");
+    let rpm_files = config["bundle"]["linux"]["rpm"]["files"]
+        .as_object()
+        .expect("rpm files map");
+    assert!(rpm_files.keys().all(|path| path.starts_with('/')));
     for (installed, source) in [
         ("usr/bin/ordonnanz", "../../target/release/ordonnanz"),
         ("usr/bin/ordonnanzd", "../../target/release/ordonnanzd"),
@@ -206,6 +210,13 @@ fn linux_deb_bundles_core_runtime_and_maintainer_scripts() {
             files.get(installed).and_then(|value| value.as_str()),
             Some(source),
             "desktop deb must bundle core path {installed}"
+        );
+        assert_eq!(
+            rpm_files
+                .get(&format!("/{installed}"))
+                .and_then(|value| value.as_str()),
+            Some(source),
+            "desktop rpm must bundle core path /{installed}"
         );
     }
     for (key, expected) in [

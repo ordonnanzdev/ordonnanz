@@ -122,15 +122,15 @@
           "libappindicator-gtk3"
         ],
         "files": {
-          "usr/bin/ordonnanz": "../../target/release/ordonnanz",
-          "usr/bin/ordonnanzd": "../../target/release/ordonnanzd",
-          "usr/bin/ordonnanz-server": "../../target/release/ordonnanz-server",
-          "usr/bin/ordonnanz-mcp": "../../target/release/ordonnanz-mcp",
-          "usr/libexec/ordonnanz-helper": "../../target/release/ordonnanz-helper",
-          "usr/lib/systemd/system/ordonnanz-helper.service": "../../packaging/systemd/system/ordonnanz-helper.service",
-          "usr/lib/systemd/user/ordonnanzd.service": "../../packaging/systemd/user/ordonnanzd.service",
-          "usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy": "../../packaging/polkit/org.ordonnanz.Helper1.policy",
-          "usr/share/polkit-1/rules.d/50-ordonnanz-helper.rules": "../../packaging/polkit/50-ordonnanz-helper.rules"
+          "/usr/bin/ordonnanz": "../../target/release/ordonnanz",
+          "/usr/bin/ordonnanzd": "../../target/release/ordonnanzd",
+          "/usr/bin/ordonnanz-server": "../../target/release/ordonnanz-server",
+          "/usr/bin/ordonnanz-mcp": "../../target/release/ordonnanz-mcp",
+          "/usr/libexec/ordonnanz-helper": "../../target/release/ordonnanz-helper",
+          "/usr/lib/systemd/system/ordonnanz-helper.service": "../../packaging/systemd/system/ordonnanz-helper.service",
+          "/usr/lib/systemd/user/ordonnanzd.service": "../../packaging/systemd/user/ordonnanzd.service",
+          "/usr/share/polkit-1/actions/org.ordonnanz.Helper1.policy": "../../packaging/polkit/org.ordonnanz.Helper1.policy",
+          "/usr/share/polkit-1/rules.d/50-ordonnanz-helper.rules": "../../packaging/polkit/50-ordonnanz-helper.rules"
         },
         "postInstallScript": "../../packaging/debian/postinst",
         "preRemoveScript": "../../packaging/debian/prerm",

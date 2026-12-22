@@ -3,6 +3,15 @@ run-name: Desktop candidates · ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
+    inputs:
+      package_group:
+        description: Installer platforms to build
+        type: choice
+        default: all
+        options:
+          - all
+          - windows-macos
+          - linux
   push:
     tags: ['v*', '!v0.1.0']
 
@@ -32,6 +41,8 @@ jobs:
     outputs:
       version: ${{ steps.ref.outputs.version }}
       epoch: ${{ steps.ref.outputs.epoch }}
+      matrix: ${{ steps.matrix.outputs.value }}
+      package_group: ${{ steps.matrix.outputs.package_group }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -51,6 +62,13 @@ jobs:
           fi
       - name: Test release checks
         run: python3 -m unittest discover -s .github/scripts
+      - name: Select installer platforms
+        id: matrix
+        env:
+          PACKAGE_GROUP: ${{ inputs.package_group || 'all' }}
+        run: |
+          matrix=$(python3 .github/scripts/desktop_release.py matrix "$PACKAGE_GROUP")
+          printf 'value=%s\npackage_group=%s\n' "$matrix" "$PACKAGE_GROUP" >> "$GITHUB_OUTPUT"
 
   verify:
     needs: source
@@ -96,14 +114,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - {runner: ubuntu-24.04, system: linux, arch: x86_64, bundles: 'deb,rpm'}
-          - {runner: ubuntu-24.04-arm, system: linux, arch: aarch64, bundles: 'deb,rpm'}
-          - {runner: macos-15-intel, system: macos, arch: x86_64, bundles: app}
-          - {runner: macos-26, system: macos, arch: aarch64, bundles: app}
-          - {runner: windows-2025, system: windows, arch: x86_64, bundles: nsis}
-          - {runner: windows-11-arm, system: windows, arch: aarch64, bundles: nsis}
+      matrix: ${{ fromJSON(needs.source.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     env:
       SOURCE_DATE_EPOCH: ${{ needs.source.outputs.epoch }}
@@ -202,14 +213,16 @@ jobs:
           pattern: desktop-${{ github.run_id }}-*
           path: candidate
           merge-multiple: true
-      - name: Verify all eight packages before assembling the candidate
+      - name: Verify every package in the requested group
+        env:
+          PACKAGE_GROUP: ${{ needs.source.outputs.package_group }}
         run: |
-          python3 .github/scripts/desktop_release.py assemble
+          python3 .github/scripts/desktop_release.py assemble "$PACKAGE_GROUP"
           cd candidate
           sha256sum --strict --check SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ordonnanz-v${{ needs.source.outputs.version }}-${{ github.sha }}-unsigned
+          name: ordonnanz-v${{ needs.source.outputs.version }}-${{ github.sha }}${{ needs.source.outputs.package_group != 'all' && format('-{0}', needs.source.outputs.package_group) || '' }}-unsigned
           path: candidate/
           if-no-files-found: error
           retention-days: 7
