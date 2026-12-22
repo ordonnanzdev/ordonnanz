@@ -7,8 +7,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update >/dev/null
 apt-get install -y --no-install-recommends \
     ca-certificates curl build-essential pkg-config dpkg iproute2 nftables >/dev/null
-curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.0 --profile minimal >/dev/null
-export PATH=/root/.cargo/bin:$PATH
+. /work/tests/e2e/distro/toolchain.sh
 
 rm -rf /tmp/src /tmp/packages
 mkdir -p /tmp/src
@@ -29,6 +28,7 @@ for binary in "$NAME" "$NAME"d "$NAME"-server "$NAME"-mcp; do
     test -x "/usr/bin/$binary"
 done
 test -x "/usr/libexec/$NAME-helper"
+"/usr/bin/$NAME" --version | grep -F "$VERSION"
 getent passwd "$NAME" >/dev/null
 getent passwd "$NAME-helper" >/dev/null
 test "$(stat -c %a "/etc/$NAME/profiles")" = "750"
@@ -40,4 +40,7 @@ test ! -e "/etc/init.d/$NAME-helper"
 dpkg -r "$NAME" >/dev/null
 test ! -e "/usr/bin/$NAME"d
 test ! -e "/usr/libexec/$NAME-helper"
+if [ -d /out ]; then
+    cp "$deb" /out/
+fi
 echo "ok: $NAME deb installed and removed on $(. /etc/os-release && echo "$ID")"

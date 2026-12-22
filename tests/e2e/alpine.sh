@@ -20,17 +20,28 @@ if [ -z "$version" ] || [ -z "$name" ]; then
     exit 1
 fi
 
+output_mount=()
+if [ -n "${ORDONNANZ_DISTRIBUTION_OUTPUT:-}" ]; then
+    mkdir -p "$ORDONNANZ_DISTRIBUTION_OUTPUT"
+    output=$(cd "$ORDONNANZ_DISTRIBUTION_OUTPUT" && pwd)
+    output_mount=(-v "$output:/out")
+fi
+
 docker run --rm -i \
     --privileged \
     --device /dev/net/tun \
     -v "$root":/work:ro \
+    "${output_mount[@]}" \
     -e "VERSION=$version" \
     -e "NAME=$name" \
+    -e SOURCE_DATE_EPOCH \
+    -e CARGO_BUILD_JOBS \
     --workdir /work \
     "$image" /bin/sh -eu <<'INNER'
 apk add --no-cache \
-    abuild build-base cargo rust musl-dev gcc pkgconf tar \
+    abuild build-base cargo rust musl-dev gcc pkgconf tar curl \
     iproute2 nftables openresolv ca-certificates libcap-setcap openrc polkit-common
+. /work/tests/e2e/distro/toolchain.sh
 
 addgroup -S abuild 2>/dev/null || true
 adduser -D -s /bin/sh -G abuild builder 2>/dev/null || true
@@ -68,7 +79,7 @@ chown -R builder:abuild "$aports" "$packages"
 su builder -s /bin/sh -c "export HOME=/home/builder; cd $aports && abuild-keygen -a -n"
 cp /home/builder/.abuild/*.rsa.pub /etc/apk/keys/
 chmod 0644 /etc/apk/keys/*.rsa.pub
-su builder -s /bin/sh -c "export HOME=/home/builder; cd $aports && abuild checksum && abuild -r -P $packages"
+su builder -s /bin/sh -c "export PATH=/opt/ordonnanz-toolchain/cargo/bin:\$PATH; cd $aports && abuild checksum && abuild -r -P $packages"
 
 apk_files=$(find "$packages" -name '*.apk' ! -name '*-doc.apk' | tr '\n' ' ')
 apk add --allow-untrusted $apk_files
@@ -78,6 +89,7 @@ test -x /usr/bin/"$NAME"d
 test -x /usr/bin/"$NAME"-server
 test -x /usr/bin/"$NAME"-mcp
 test -x /usr/libexec/"$NAME"-helper
+"/usr/bin/$NAME" --version | grep -F "$VERSION"
 getent passwd "$NAME" >/dev/null
 getent passwd "$NAME-helper" >/dev/null
 test -x /etc/init.d/"$NAME"d
@@ -119,5 +131,11 @@ test ! -e /usr/bin/"$NAME"d
 test ! -e /usr/libexec/"$NAME"-helper
 test ! -e /etc/init.d/"$NAME"d
 test ! -e /etc/init.d/"$NAME"-helper
+if [ -d /out ]; then
+    set -- "$packages"/*/"$NAME-$VERSION-"*.apk
+    test "$#" -eq 1
+    test -f "$1"
+    cp "$1" /out/
+fi
 echo "ok: Alpine apk build/install/OpenRC/socket contract verified"
 INNER

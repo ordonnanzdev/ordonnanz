@@ -3,7 +3,8 @@
 set -eu
 : "${VERSION:?}"
 : "${NAME:?}"
-pacman -Syu --noconfirm --needed base-devel cargo rust gcc pkgconf iproute2 nftables polkit >/dev/null
+pacman -Syu --noconfirm --needed base-devel curl ca-certificates cargo rust gcc pkgconf iproute2 nftables polkit >/dev/null
+. /work/tests/e2e/distro/toolchain.sh
 useradd -m builder 2>/dev/null || true
 
 rm -rf /tmp/build "/tmp/$NAME-$VERSION"
@@ -30,15 +31,18 @@ checksum=$(sha256sum "/tmp/build/$NAME-$VERSION.tar.gz" | awk '{print $1}')
 sed -i "s/@SHA256SUMS@/$checksum/" /tmp/build/PKGBUILD
 chown -R builder:builder /tmp/build
 
-su builder -s /bin/sh -c "cd /tmp/build && makepkg -f"
-package=$(find /tmp/build -maxdepth 1 -name "$NAME-$VERSION-*.pkg.tar.*" | head -1)
-test -n "$package"
+su builder -s /bin/sh -c 'export PATH="/opt/ordonnanz-toolchain/cargo/bin:$PATH"; cd /tmp/build && makepkg -f'
+set -- /tmp/build/"$NAME-$VERSION-"*.pkg.tar.zst
+test "$#" -eq 1
+package=$1
+test -f "$package"
 pacman -U --noconfirm "$package" >/dev/null
 
 for binary in "$NAME" "$NAME"d "$NAME"-server "$NAME"-mcp; do
     test -x "/usr/bin/$binary"
 done
 test -x "/usr/libexec/$NAME-helper"
+"/usr/bin/$NAME" --version | grep -F "$VERSION"
 getent passwd "$NAME" >/dev/null
 getent passwd "$NAME-helper" >/dev/null
 test "$(stat -c %a "/etc/$NAME/profiles")" = "750"
@@ -49,4 +53,7 @@ test ! -e "/etc/init.d/$NAME"d
 pacman -R --noconfirm "$NAME" >/dev/null
 test ! -e "/usr/bin/$NAME"d
 test ! -e "/usr/libexec/$NAME-helper"
+if [ -d /out ]; then
+    cp "$package" /out/
+fi
 echo "ok: $NAME pacman package installed and removed on Arch Linux"

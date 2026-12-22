@@ -1,0 +1,112 @@
+name: Native Linux release candidates
+run-name: Native Linux candidates · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.repository == 'ordonnanzdev/ordonnanz' && !github.event.deleted && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.ref.outputs.version }}
+      epoch: ${{ steps.ref.outputs.epoch }}
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate source and annotated tag
+        id: ref
+        run: python3 .github/scripts/desktop_release.py ref
+      - name: Check release manifest validation and OpenWrt packaging contract
+        run: |
+          python3 -B -m unittest discover -s .github/scripts
+          bash tests/e2e/openwrt.sh
+      - name: Define the native distribution matrix
+        id: matrix
+        run: |
+          matrix=$(python3 .github/scripts/linux_release.py matrix)
+          printf 'value=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: source
+    environment: desktop-candidates
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.source.outputs.matrix) }}
+    env:
+      DISTRO: ${{ matrix.distro }}
+      ARCH: ${{ matrix.arch }}
+      ORDONNANZ_DISTRO_IMAGE: ${{ matrix.image }}
+      ORDONNANZ_ALPINE_IMAGE: ${{ matrix.image }}
+      SOURCE_DATE_EPOCH: ${{ needs.source.outputs.epoch }}
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build, install, and remove the native package
+        run: |
+          source_dir="$RUNNER_TEMP/ordonnanz-source"
+          mkdir "$source_dir"
+          git archive HEAD | tar -xf - -C "$source_dir"
+          if [[ "$DISTRO" == alpine ]]; then
+            test -c /dev/net/tun || sudo modprobe tun
+          fi
+          export ORDONNANZ_DISTRIBUTION_OUTPUT="$RUNNER_TEMP/ordonnanz-packages"
+          bash "$source_dir/tests/e2e/distro-matrix.sh" "$DISTRO"
+          python3 .github/scripts/linux_release.py stage "$DISTRO" "$ARCH" \
+            "$ORDONNANZ_DISTRIBUTION_OUTPUT" candidate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-linux-${{ github.run_id }}-${{ matrix.distro }}-${{ matrix.arch }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+
+  assemble:
+    needs: [source, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 .github/scripts/desktop_release.py ref
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: native-linux-${{ github.run_id }}-*
+          path: candidate
+          merge-multiple: true
+      - name: Verify the complete native distribution matrix
+        run: |
+          python3 .github/scripts/linux_release.py assemble candidate
+          cd candidate
+          sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ordonnanz-v${{ needs.source.outputs.version }}-${{ github.sha }}-native-linux-unsigned
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
