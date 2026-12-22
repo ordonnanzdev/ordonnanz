@@ -107,7 +107,12 @@ impl StagedUpdate {
 fn installer_name(manifest: &UpdateManifest, os: &str, arch: &str) -> Result<String, &'static str> {
     const UNSUPPORTED: &str =
         "The release does not provide a supported installer for this platform.";
-    if manifest.target != format!("{os}-{arch}") {
+    let mut target_parts = manifest.target.split('-');
+    if target_parts.next() != Some(os) || target_parts.next() != Some(arch) {
+        return Err(UNSUPPORTED);
+    }
+    let target_format = target_parts.next();
+    if target_parts.next().is_some() {
         return Err(UNSUPPORTED);
     }
     let url = https_url(&manifest.url).ok_or(UNSUPPORTED)?;
@@ -122,6 +127,9 @@ fn installer_name(manifest: &UpdateManifest, os: &str, arch: &str) -> Result<Str
         .iter()
         .find(|extension| path.ends_with(&format!(".{extension}")))
         .ok_or(UNSUPPORTED)?;
+    if target_format.is_some_and(|format| format != *extension) {
+        return Err(UNSUPPORTED);
+    }
     Ok(format!(
         "ordonnanz-{}-{os}-{arch}.{extension}",
         manifest.version
@@ -271,6 +279,36 @@ mod tests {
                 .is_err()
         );
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"existing user file");
+    }
+
+    #[tokio::test]
+    async fn format_specific_linux_target_matches_installer_extension() {
+        let directory = tempfile::tempdir().unwrap();
+        let package = b"synthetic rpm package";
+        let mut manifest = package_manifest(package);
+        manifest.target = "linux-x86_64-rpm".to_string();
+        manifest.url = "https://updates.example/ordonnanz-package.rpm".to_string();
+        let mut writer = PackageWriter::new().await.unwrap();
+        writer.write(package).await.unwrap();
+        let update = writer.finish(manifest.clone()).await.unwrap();
+        assert_eq!(
+            update
+                .save_installer(directory.path(), "linux", "x86_64")
+                .await
+                .unwrap(),
+            "ordonnanz-0.2.0-linux-x86_64.rpm"
+        );
+        let mut mismatch = manifest;
+        mismatch.target = "linux-x86_64-deb".to_string();
+        let mut writer = PackageWriter::new().await.unwrap();
+        writer.write(package).await.unwrap();
+        let update = writer.finish(mismatch).await.unwrap();
+        assert!(
+            update
+                .save_installer(directory.path(), "linux", "x86_64")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

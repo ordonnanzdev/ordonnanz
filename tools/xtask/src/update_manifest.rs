@@ -91,20 +91,46 @@ fn validate_release(release: &Release<'_>) -> Result<()> {
             "Android updates require an APK URL"
         );
     }
+    if let Some(format) = release.target.splitn(3, '-').nth(2) {
+        let expected = match format {
+            "deb" => ".deb",
+            "rpm" => ".rpm",
+            "apk" => ".apk",
+            "appimage" => ".appimage",
+            "arch" => ".pkg.tar.zst",
+            _ => anyhow::bail!("unknown Linux package target"),
+        };
+        ensure!(
+            url.path().to_ascii_lowercase().ends_with(expected),
+            "Linux package target must match the package extension"
+        );
+    }
     Ok(())
 }
 
 /// Check the release target before looking up its assets.
 pub(crate) fn validate_target(target: &str) -> Result<()> {
-    let (os, arch) = target
-        .split_once('-')
-        .context("use an OS-architecture target")?;
+    let parts: Vec<&str> = target.split('-').collect();
     ensure!(
-        (matches!(os, "linux" | "macos" | "windows" | "android")
-            && matches!(arch, "x86_64" | "aarch64"))
-            || (os == "android" && arch == "universal"),
+        (2..=3).contains(&parts.len()),
+        "use an OS-architecture target"
+    );
+    let (os, arch) = (parts[0], parts[1]);
+    ensure!(
+        matches!(os, "linux" | "macos" | "windows" | "android")
+            && matches!(arch, "x86_64" | "aarch64" | "universal"),
         "unknown update target"
     );
+    ensure!(
+        arch != "universal" || os == "android",
+        "unknown update target"
+    );
+    if parts.len() == 3 {
+        ensure!(
+            os == "linux" && matches!(parts[2], "deb" | "rpm" | "apk" | "appimage" | "arch"),
+            "unknown Linux package target"
+        );
+    }
     Ok(())
 }
 
@@ -214,6 +240,17 @@ mod tests {
 
     #[test]
     fn manifest_matches_the_desktop_signing_contract() {
+        for target in ["linux-x86_64", "linux-x86_64-deb", "linux-x86_64-rpm"] {
+            validate_target(target).unwrap();
+        }
+        for target in [
+            "linux-x86_64-dmg",
+            "macos-x86_64-deb",
+            "android-universal-deb",
+            "linux-universal",
+        ] {
+            assert!(validate_target(target).is_err(), "{target}");
+        }
         let key = SigningKey::from_bytes(&[0x33; 32]);
         let manifest = sign(
             b"abc".as_slice(),

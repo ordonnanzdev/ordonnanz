@@ -22,7 +22,7 @@ pub struct UpdateManifest {
     pub version: String,
     /// Update channel: stable or beta.
     pub channel: String,
-    /// Target identifier formatted as OS-architecture.
+    /// Target identifier formatted as OS-architecture, optionally with a Linux package format.
     pub target: String,
     /// User-facing release notes.
     #[serde(default)]

@@ -2,6 +2,8 @@ package dev.ordonnanz.mobile
 
 import dev.ordonnanz.mobile.update.copyVerified
 import dev.ordonnanz.mobile.update.readOffer
+import dev.ordonnanz.mobile.update.httpsRedirect
+import java.net.URI
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.Signature
@@ -11,6 +13,19 @@ import org.junit.Test
 
 class ApkFeedTest {
     private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+
+    @Test fun redirectsOnlyTrustedGitHubReleaseAssets() {
+        val latest = URI("https://github.com/ordonnanzdev/ordonnanz/releases/latest/download/ordonnanz.apk")
+        val direct = URI("https://github.com/ordonnanzdev/ordonnanz/releases/download/v0.10.0/ordonnanz.apk")
+        val cdn = URI("https://release-assets.githubusercontent.com/github-production-release-asset/example?token=synthetic")
+        assertEquals(direct, httpsRedirect(latest, direct.toString()))
+        assertEquals(cdn, httpsRedirect(direct, cdn.toString()))
+        assertNull(httpsRedirect(direct, "https://example.org/ordonnanz.apk"))
+        assertNull(httpsRedirect(direct, "http://release-assets.githubusercontent.com/github-production-release-asset/example"))
+        assertNull(httpsRedirect(latest, "https://github.com/ordonnanzdev/ordonnanz/releases/download/v0.10.0/other.apk"))
+        assertNull(httpsRedirect(direct, "https://github.com/other/repo/releases/download/v0.10.0/ordonnanz.apk"))
+        assertNull(httpsRedirect(direct, "https://github.com:8443/ordonnanzdev/ordonnanz/releases/download/v0.10.0/ordonnanz.apk"))
+    }
 
     @Test fun signedSnapshotAndExactPackage() {
         val pair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()

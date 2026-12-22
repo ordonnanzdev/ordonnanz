@@ -14,8 +14,13 @@ android {
         targetSdk = 35
         versionCode = providers.environmentVariable("ORDONNANZ_ANDROID_VERSION_CODE").orNull?.toInt() ?: 1
         versionName = providers.environmentVariable("ORDONNANZ_ANDROID_VERSION").orNull ?: "0.1.0"
-        for (name in listOf("ORDONNANZ_UPDATE_FEED", "ORDONNANZ_UPDATE_PUBLIC_KEY")) {
-            val value = providers.environmentVariable(name).orNull.orEmpty()
+        val updateFeed = providers.environmentVariable("ORDONNANZ_UPDATE_FEED").orNull
+            ?.takeIf { it.isNotBlank() } ?: "https://ordonnanzdev.github.io/download"
+        val updatePublicKey = providers.environmentVariable("ORDONNANZ_UPDATE_PUBLIC_KEY").orNull.orEmpty()
+        for ((name, value) in mapOf(
+            "ORDONNANZ_UPDATE_FEED" to updateFeed,
+            "ORDONNANZ_UPDATE_PUBLIC_KEY" to updatePublicKey,
+        )) {
             require(value.matches(Regex("[A-Za-z0-9._:/-]*")))
             buildConfigField("String", name, "\"$value\"")
         }

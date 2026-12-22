@@ -11,7 +11,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest as _, Sha256};
 
-use super::{ReleaseSource, download_package, verified_manifest};
+use super::{download_package, verified_manifest};
 use crate::updater::{UPDATE_SCHEMA, UpdateDecision, UpdateManifest, signing_payload};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -198,7 +198,10 @@ async fn discovers_downloads_saves_and_rejects_a_tampered_package_over_https() {
         _ => "deb",
     };
     let path = format!("/ordonnanz-worker.{extension}");
-    let target = format!("{os}-{arch}");
+    let target = super::target_candidates()
+        .into_iter()
+        .next()
+        .expect("current target");
     let key = SigningKey::from_bytes(&[0x33; 32]);
     let mut current = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     current.patch += 1;
@@ -230,7 +233,7 @@ async fn discovers_downloads_saves_and_rejects_a_tampered_package_over_https() {
 
     let (offer, decision) = verified_manifest(
         &client,
-        ReleaseSource::Snapshot(&base),
+        &base,
         &hex(key.verifying_key().as_bytes()),
         "stable",
     )

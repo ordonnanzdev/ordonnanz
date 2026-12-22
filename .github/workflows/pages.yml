@@ -43,13 +43,14 @@ jobs:
       - name: Test release selection
         run: node --test website/scripts/github-release.test.mjs
 
-      - name: Read published installers from GitHub Releases
+      - name: Read published installers and update feed from GitHub Releases
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          node website/scripts/github-release.mjs "$RUNNER_TEMP/desktop-release.json"
+          node website/scripts/github-release.mjs "$RUNNER_TEMP/desktop-release.json" "$RUNNER_TEMP/update-feed"
           echo "RELEASE_SNAPSHOT=$RUNNER_TEMP/desktop-release.json" >> "$GITHUB_ENV"
+          echo "UPDATE_FEED_DIR=$RUNNER_TEMP/update-feed" >> "$GITHUB_ENV"
 
       - name: Build documentation site
         env:

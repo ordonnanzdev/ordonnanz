@@ -47,23 +47,72 @@ internal fun readOffer(json: String, key: String, installed: String, target: Str
     return if (difference != null && difference.first > difference.second) ApkOffer(version, url, digest, signature) else null
 }
 
-private fun <T> fetch(url: String, limit: Long, consume: (InputStream) -> T): T {
-    val connection = https(url).toURL().openConnection() as HttpsURLConnection
-    try {
-        connection.instanceFollowRedirects = false
-        connection.useCaches = false
-        connection.connectTimeout = 15000
-        connection.readTimeout = 30000
-        if (connection.responseCode == 404) throw java.io.FileNotFoundException()
-        require(connection.responseCode == 200 && connection.contentLengthLong <= limit)
-        return connection.inputStream.use(consume)
-    } finally {
-        connection.disconnect()
+internal fun httpsRedirect(from: URI, location: String?): URI? {
+    if (location.isNullOrBlank()) return null
+    val next = runCatching { from.resolve(location) }.getOrNull() ?: return null
+    if (next.scheme != "https" || next.host.isNullOrEmpty() || next.port != -1 ||
+        from.port != -1 || next.userInfo != null || next.fragment != null) {
+        return null
+    }
+    val fromPath = from.path.orEmpty()
+    val nextPath = next.path.orEmpty()
+    val githubRelease = from.host == "github.com" &&
+        (fromPath.startsWith("/ordonnanzdev/ordonnanz/releases/latest/download/") ||
+            fromPath.startsWith("/ordonnanzdev/ordonnanz/releases/download/"))
+    if (!githubRelease) return null
+    if (fromPath.startsWith("/ordonnanzdev/ordonnanz/releases/latest/download/") &&
+        next.host == "github.com" && next.query == null &&
+        nextPath.startsWith("/ordonnanzdev/ordonnanz/releases/download/") &&
+        nextPath.substringAfterLast('/') == fromPath.substringAfterLast('/')) {
+        return next
+    }
+    if ((next.host == "release-assets.githubusercontent.com" ||
+            next.host == "objects.githubusercontent.com") &&
+        nextPath.startsWith("/github-production-release-asset")) {
+        return next
+    }
+    return null
+}
+
+private fun <T> fetch(
+    url: String,
+    limit: Long,
+    allowRedirects: Boolean,
+    consume: (InputStream) -> T,
+): T {
+    var current = https(url)
+    var redirects = 0
+    while (true) {
+        val connection = current.toURL().openConnection() as HttpsURLConnection
+        try {
+            connection.instanceFollowRedirects = false
+            connection.useCaches = false
+            connection.connectTimeout = 15000
+            connection.readTimeout = 30000
+            connection.setRequestProperty("Accept", "application/octet-stream")
+            val code = connection.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                if (!allowRedirects || redirects >= 3) {
+                    throw java.io.IOException("Update redirect refused")
+                }
+                val next = httpsRedirect(current, connection.getHeaderField("Location"))
+                    ?: throw java.io.IOException("Unsafe update redirect")
+                require(next != current)
+                current = next
+                redirects += 1
+                continue
+            }
+            if (code == 404) throw java.io.FileNotFoundException()
+            require(code == 200 && connection.contentLengthLong <= limit)
+            return connection.inputStream.use(consume)
+        } finally {
+            connection.disconnect()
+        }
     }
 }
 
 internal fun discover(feed: String, key: String, installed: String, target: String): ApkOffer? =
-    fetch("${feed.trimEnd('/')}/stable/$target.json", 32768) { input ->
+    fetch("${feed.trimEnd('/')}/stable/$target.json", 32768, allowRedirects = false) { input ->
         val buffer = ByteArray(32769)
         var size = 0
         while (size < buffer.size) {
@@ -75,7 +124,7 @@ internal fun discover(feed: String, key: String, installed: String, target: Stri
         readOffer(String(buffer, 0, size, Charsets.UTF_8), key, installed, target)
     }
 
-internal fun download(offer: ApkOffer, file: File) = fetch(offer.url, MAX_APK_BYTES) {
+internal fun download(offer: ApkOffer, file: File) = fetch(offer.url, MAX_APK_BYTES, allowRedirects = true) {
     copyVerified(it, file, offer.digest)
 }
 
