@@ -1,6 +1,6 @@
 ---
 name: ordonnanz-release
-description: Prepare, verify, tag, draft, publish or roll back an Ordonnanz release or documentation deployment. Use for release readiness, signed artifacts, GitHub Releases and Pages.
+description: Build and verify local Ordonnanz desktop installers, or prepare, sign, publish and roll back releases and documentation deployments.
 ---
 
 # Ordonnanz release and deployment
@@ -17,6 +17,54 @@ distribution, site deployment and rollback. Use
 [GitHub updates](../ordonnanz-github-update/SKILL.md) for source delivery.
 A request to prepare a release ends at the readiness report unless it also
 authorizes remote actions.
+
+## Custom desktop installers
+
+For local handoff, build from the requested source with the lockfile, fresh
+desktop UI, custom protocol and all six executables. Follow the build steps
+in `.github/workflows/desktop-release.yml`. Local packaging grants no
+installation, publication or signing authority. Keep release gates below for
+distribution. Never reuse an earlier installer based on its name or version.
+
+- Windows uses `packaging/windows/installer.nsi` with `setup.nsh`. Stage
+  the pinned Wintun DLL with `stage-wintun.mjs` (amd64 for x64, arm64 for
+  arm64). Run makensis with NOCD, VERSION, ARCH, SOURCE_DIR and OUTFILE.
+  Extract with 7z. Compare all executable payloads to the fresh build, verify
+  PE machine types and check nsDialogs and the exact `live-swap.ps1`.
+  Exclude MSI, stock Tauri setup and the UI-only test harness.
+- macOS uses the verified app and `make -f packaging/macos/Makefile`.
+  For ad hoc builds, run `make -f packaging/macos/Makefile sign-local`
+  first, passing the same `APP` path to both targets. Reserve `--deep` for
+  verification. Recursive signing strips the widget sandbox entitlement.
+  Inspect the expanded distribution PKG for both HTML pages, the embedded
+  desktop.pkg, matching postinstall and helper, app signature and Mach-O
+  architectures. Exclude bare component packages and DMGs.
+  Test two upgrades and verify a single `Previous.noindex/ordonnanz.app.zip`
+  outside Applications. Verify Settings can delete only that archive.
+  For a live widget check, display the widget and run
+  `python3 packaging/macos/check_widget.py` as the desktop user. A registered
+  extension can still run from a hidden previous bundle. Compare the displayed
+  status and counters with the core. Report the live check as unverified if
+  unavailable. Identify legacy copies and obtain approval before removing them.
+- On Windows, let NSIS retire staged images after Live Update. On Linux, leave
+  package history and caches to the package manager. Expose archive deletion
+  only for a persistent backup owned by ordonnanz. Never remove a running
+  image, an in-progress rollback or a package-manager cache from Settings.
+- For Linux use the native desktop packages. The signed-feed assistant in
+  `packaging/linux/install.py` is for first installs. Preserve the active
+  connection through Live Update for upgrades on every platform.
+- For local folders use `ordonnanz-<platform>-<arch>` with windows or macos
+  and x64 or arm64. Include README.md with prerequisites, setup steps,
+  active-session upgrade instructions and actual signing status. Record and
+  recheck SHA-256 after copying. Preserve earlier files and report untested
+  platforms. Stop the affected handoff on a payload or architecture mismatch.
+- For an unsigned local macOS handoff, copy `packaging/macos/prepare-installer.sh`
+  beside the PKG. After the checksum instructions in the handoff README, recommend
+  `bash ./prepare-installer.sh` from the installer folder for a trusted build.
+  Show `xattr -d com.apple.quarantine` with the actual PKG path under `~/Downloads`
+  as the manual alternative. The script finds the single Ordonnanz macOS PKG
+  beside itself and removes only its quarantine attribute. Keep the release
+  signing and notarization requirements for distribution.
 
 ## Preconditions
 

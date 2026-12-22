@@ -54,7 +54,8 @@ pub use model::{
     DIRECT_OUTBOUND, DnsConfig, DnsRule, DnsServer, Inbound, InboundKind, LogConfig, LogLevel,
     Network, Outbound, OutboundKind, PostQuantumPolicy, REJECT_OUTBOUND, RealitySettings,
     RootConfig, RouteConfig, RouteRule, SUPPORTED_CONFIG_VERSION, SYSTEM_DNS_SERVER,
-    SecurityConfig, TlsSettings, TransportKind, TransportSettings, parse_certificate_sha256,
+    SecurityConfig, TlsSettings, TransportKind, TransportSettings, VlessPacketEncoding,
+    parse_certificate_sha256,
 };
 pub use parser::{ParseError, Parsed, parse};
 pub use posture::{KeyExchangeCapability, OutboundPosture, PeerAuthentication};

@@ -6,6 +6,7 @@
 //! errors are redacted before they reach the snapshot. The host must be running for live
 //! status; after shutdown the snapshot is marked unavailable and never claims connected.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{
@@ -43,8 +44,8 @@ const MAX_COMMANDS_PER_TICK: usize = 8;
 const WORKER_TICK: Duration = Duration::from_millis(250);
 /// Status polling interval.
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(1000);
-/// Minimum interval between heartbeat snapshot writes.
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// Quiet sessions need only a periodic liveness signal.
+const IDLE_HEARTBEAT: Duration = Duration::from_secs(5);
 /// Settings polling interval for widget/control options.
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Fixed filename for an optional user-chosen widget background image.
@@ -187,7 +188,11 @@ fn fetch_preferences(socket: &Path) -> SurfacePreferences {
     DaemonClient::new(socket.to_path_buf())
         .settings()
         .map(|response| SurfacePreferences::from_settings(&response.settings))
-        .unwrap_or_default()
+        .unwrap_or_else(|_| SurfacePreferences {
+            allow_actions: false,
+            show_profile_name: false,
+            ..SurfacePreferences::default()
+        })
 }
 
 /// Versioned status snapshot read by the sandboxed WidgetKit extension.
@@ -398,16 +403,60 @@ fn sanitize_profiles(profiles: &[String]) -> Vec<String> {
     result
 }
 
-fn fetch_profiles(socket: &Path) -> Vec<String> {
+// The small picker pages through a separate index so traffic writes stay <= 8 KiB.
+const MAX_INDEX_BYTES: usize = 256 * 1024;
+type ProfileIndex = BTreeMap<String, Vec<String>>;
+
+fn profile_index(profiles: &[(String, String)]) -> ProfileIndex {
+    let mut groups = ProfileIndex::new();
+    let mut remaining = MAX_INDEX_BYTES - 2;
+    for (name, group) in profiles.iter().take(2048) {
+        if sanitize_profile(name).as_ref() != Some(name)
+            || sanitize_profile(group).as_ref() != Some(group)
+        {
+            continue;
+        }
+        // Quoting can double each byte. Count the group on its first appearance.
+        let cost = name.len() * 2
+            + 3
+            + if groups.contains_key(group) {
+                0
+            } else {
+                group.len() * 2 + 6
+            };
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        groups.entry(group.clone()).or_default().push(name.clone());
+    }
+    groups
+}
+
+fn fetch_profiles(socket: &Path, prefs: &SurfacePreferences) -> (Vec<String>, ProfileIndex) {
     let Ok(profiles) = DaemonClient::new(socket.to_path_buf()).profiles() else {
-        return Vec::new();
+        return Default::default();
     };
-    let names: Vec<String> = profiles
+    let valid: Vec<_> = profiles
         .into_iter()
-        .filter(|profile| profile.valid)
-        .map(|profile| profile.name)
+        .filter(|p| p.valid)
+        .map(|p| (p.name, p.group))
         .collect();
-    sanitize_profiles(&names)
+    let groups = if prefs.allow_actions && prefs.show_profile_name {
+        profile_index(&valid)
+    } else {
+        ProfileIndex::new()
+    };
+    let names = valid.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    (sanitize_profiles(&names), groups)
+}
+
+fn publish_index(dir: &Path, groups: &ProfileIndex) -> io::Result<()> {
+    let data = serde_json::to_vec(groups)?;
+    if data.len() > MAX_INDEX_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    atomic_write_private(&dir.join("profile-groups.json"), &data)
 }
 
 fn sanitize_error(raw: &str) -> String {
@@ -812,11 +861,17 @@ fn select_profile(bridge: &DesktopBridge, requested: Option<&str>) -> Result<(),
     let requested = requested
         .and_then(sanitize_profile)
         .ok_or_else(|| BridgeError::invalid("invalid profile target"))?;
-    let valid = valid_profiles(bridge)?;
-    if !valid.iter().any(|profile| profile == &requested) {
+    if !bridge
+        .profiles()?
+        .iter()
+        .any(|p| p.valid && p.name == requested)
+    {
         return Err(BridgeError::invalid("profile is not available"));
     }
     let mut settings = bridge.settings()?.settings;
+    if !settings.native_surfaces.allow_actions || !settings.native_surfaces.show_profile_name {
+        return Err(BridgeError::invalid("widget profile selection is disabled"));
+    }
     if sanitize_profile(&settings.native_surfaces.target_profile).as_deref()
         != Some(requested.as_str())
     {
@@ -908,11 +963,17 @@ fn process_commands(
     attempted
 }
 
+fn publish_sample(snapshot: &SurfaceSnapshot, since_write: Duration) -> bool {
+    // Called on each one-second status poll. Traffic does not spend a WidgetKit reload.
+    snapshot.state == "active" || since_write >= IDLE_HEARTBEAT
+}
+
 fn semantic_changed(previous: Option<&SurfaceSnapshot>, next: &SurfaceSnapshot) -> bool {
     let Some(previous) = previous else {
         return true;
     };
     previous.state != next.state
+        || previous.profiles != next.profiles
         || previous.profile != next.profile
         || previous.target_profile != next.target_profile
         || previous.allow_actions != next.allow_actions
@@ -957,10 +1018,12 @@ fn worker_loop(bridge: DesktopBridge, dir: PathBuf, core: Option<CoreSupervisor>
     let socket = control_socket_from_env();
     let mut preferences = SurfacePreferences::default();
     let mut profiles: Vec<String> = Vec::new();
+    let mut groups = ProfileIndex::new();
+    let mut published_groups = None;
     let mut last_settings_poll = Instant::now() - SETTINGS_POLL_INTERVAL;
     let mut last_snapshot: Option<SurfaceSnapshot> = None;
     let mut last_poll = Instant::now() - STATUS_POLL_INTERVAL;
-    let mut last_heartbeat = Instant::now() - HEARTBEAT_INTERVAL;
+    let mut last_heartbeat = Instant::now() - IDLE_HEARTBEAT;
     let mut last_core_ensure = Instant::now() - Duration::from_secs(60);
     if let Some(supervisor) = core.as_ref() {
         let _ = supervisor.ensure();
@@ -969,16 +1032,19 @@ fn worker_loop(bridge: DesktopBridge, dir: PathBuf, core: Option<CoreSupervisor>
     while !STOPPED.load(Ordering::SeqCst) {
         if last_settings_poll.elapsed() >= SETTINGS_POLL_INTERVAL {
             preferences = fetch_preferences(&socket);
-            profiles = fetch_profiles(&socket);
+            (profiles, groups) = fetch_profiles(&socket, &preferences);
             last_settings_poll = Instant::now();
         }
         let command_attempted = process_commands(&bridge, &dir, &preferences, &profiles);
         if command_attempted || last_poll.elapsed() >= STATUS_POLL_INTERVAL {
-            let preferences = fetch_preferences(&socket);
-            let profiles = fetch_profiles(&socket);
-            last_settings_poll = Instant::now();
-            let now = unix_now();
+            last_poll = Instant::now();
+            if command_attempted {
+                preferences = fetch_preferences(&socket);
+                (profiles, groups) = fetch_profiles(&socket, &preferences);
+                last_settings_poll = Instant::now();
+            }
             let status = bridge.status();
+            let now = unix_now();
             if status.is_err() {
                 if let Some(supervisor) = core.as_ref() {
                     if last_core_ensure.elapsed() >= Duration::from_secs(5) {
@@ -994,10 +1060,19 @@ fn worker_loop(bridge: DesktopBridge, dir: PathBuf, core: Option<CoreSupervisor>
             if STOPPED.load(Ordering::SeqCst) {
                 break;
             }
-            let changed = semantic_changed(last_snapshot.as_ref(), &snapshot);
-            if changed || last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL || command_attempted {
+            let index_changed = published_groups.as_ref() != Some(&groups);
+            let index_written = index_changed && publish_index(&dir, &groups).is_ok();
+            if index_changed && !index_written {
+                let _ = fs::remove_file(dir.join("profile-groups.json"));
+                published_groups = None;
+            }
+            let changed = index_written || semantic_changed(last_snapshot.as_ref(), &snapshot);
+            if changed || command_attempted || publish_sample(&snapshot, last_heartbeat.elapsed()) {
                 match write_snapshot(&dir, &snapshot) {
                     Ok(()) => {
+                        if index_written {
+                            published_groups = Some(groups.clone());
+                        }
                         last_heartbeat = Instant::now();
                         if command_attempted {
                             clear_pending_connection(&dir);
@@ -1014,9 +1089,9 @@ fn worker_loop(bridge: DesktopBridge, dir: PathBuf, core: Option<CoreSupervisor>
                     }
                 }
             }
-            last_poll = Instant::now();
         }
-        thread::sleep(WORKER_TICK);
+        let remaining = STATUS_POLL_INTERVAL.saturating_sub(last_poll.elapsed());
+        thread::sleep(remaining.min(WORKER_TICK));
     }
     drop(lock);
 }
@@ -1111,13 +1186,17 @@ mod tests {
         StatusResponse {
             state: state.to_string(),
             startup_stage: None,
+            reconnect_pending: None,
+            profile_switch_guard: None,
             profile: profile.map(str::to_string),
             since: Some(1_790_000_000),
             bytes_up: 0,
             bytes_down: 0,
+            session_bytes_by_decision: None,
             lifetime_bytes_up: 0,
             lifetime_bytes_down: 0,
             resolver: Some("captured-local".to_string()),
+            startup_dns_warning: None,
             last_exit_reason: None,
             last_profile: profile.map(str::to_string),
             generation: 3,
@@ -1199,6 +1278,37 @@ mod tests {
         fs::write(&bad, b"not an image").expect("bad fixture");
         assert!(import_custom_widget_icon(&bad).is_err());
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn picker_groups_include_later_profiles_without_exposing_ambiguous_names() {
+        let mut rows: Vec<_> = (0..15).map(|i| (format!("p{i}"), "local".into())).collect();
+        rows.push(("work".into(), "remote".into()));
+        rows.push(("work\n".into(), "bad".into()));
+        let groups = profile_index(&rows);
+        assert_eq!(groups["remote"], ["work"]);
+        assert_eq!(groups["local"].len(), 15);
+        assert!(!groups.contains_key("bad"));
+        let many = vec![("界".repeat(96), "test".into()); 2048];
+        assert!(serde_json::to_vec(&profile_index(&many)).unwrap().len() <= MAX_INDEX_BYTES);
+    }
+
+    #[test]
+    fn active_traffic_is_published_every_second_without_reloading_the_timeline() {
+        assert_eq!(STATUS_POLL_INTERVAL, Duration::from_secs(1));
+        let prefs = SurfacePreferences::default();
+        let mut status = sample_status("active", Some("work"));
+        let start = snapshot_from_status(&status, 10, &prefs, &[]);
+        status.bytes_up += 8;
+        status.bytes_down += 16;
+        status.active_connections += 1;
+        let next = snapshot_from_status(&status, 11, &prefs, &[]);
+        assert!(publish_sample(&next, STATUS_POLL_INTERVAL));
+        assert!(!semantic_changed(Some(&start), &next));
+        let idle = snapshot_from_status(&sample_status("idle", None), 12, &prefs, &[]);
+        assert!(semantic_changed(Some(&next), &idle));
+        assert!(!publish_sample(&idle, STATUS_POLL_INTERVAL));
+        assert!(publish_sample(&idle, IDLE_HEARTBEAT));
     }
 
     #[test]
@@ -1388,7 +1498,10 @@ mod tests {
         assert!(widget.contains("supportedFamilies"));
         assert!(widget.contains("Button(intent:"));
         assert!(widget.contains("allowActions"));
-        assert!(widget.contains("refreshMinutes"));
+        assert!(widget.contains("policy: .after(entry.refreshWindow.upperBound)"));
+        assert!(widget.contains("Text(timerInterval: entry.refreshWindow"));
+        assert!(widget.contains("Button(intent: RefreshStatusIntent())"));
+        assert!(actions.contains("struct RefreshStatusIntent: AppIntent"));
         assert!(widget.contains("style: .relative"));
         assert!(widget.contains("bytesUp"));
         assert!(widget.contains("lifetimeBytesUp"));

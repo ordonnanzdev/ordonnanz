@@ -21,6 +21,8 @@ mod client_import;
 mod control;
 #[cfg(not(target_os = "android"))]
 mod detected_apps;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod dns_region;
 #[cfg(target_os = "linux")]
 mod driver;
 #[cfg(target_os = "macos")]
@@ -31,6 +33,8 @@ mod driver_session;
 mod driver_windows;
 #[cfg(not(target_os = "android"))]
 mod fs_secure;
+#[cfg(not(target_os = "android"))]
+mod gaming;
 #[cfg(not(target_os = "android"))]
 mod http_security;
 #[cfg(not(target_os = "android"))]
@@ -43,17 +47,25 @@ mod ne_server;
 mod ne_xpc;
 #[cfg(not(target_os = "android"))]
 mod network_map;
+#[cfg(not(target_os = "android"))]
+mod optimizer_geo;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod post_quantum;
 #[cfg(not(target_os = "android"))]
 mod profile;
 #[cfg(not(target_os = "android"))]
+mod profile_test_path;
+#[cfg(not(target_os = "android"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod reload;
+#[cfg(not(target_os = "android"))]
+mod resolver_catalog;
 #[cfg(not(target_os = "android"))]
 mod routing_bypass;
 #[cfg(not(target_os = "android"))]
 mod routing_log;
+#[cfg(target_os = "macos")]
+mod startup_dns;
 #[cfg(not(target_os = "android"))]
 mod subscription_feed;
 #[cfg(not(target_os = "android"))]
@@ -62,7 +74,7 @@ mod traces;
 mod traffic;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod tun_routing;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod update_worker;
 
 #[derive(Debug, Parser)]
@@ -74,7 +86,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(hide = true)]
     UpdateWorker,
     /// Bring the tunnel up through the helper, probe it, and tear it down again.
@@ -174,7 +186,7 @@ pub struct UpArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::UpdateWorker => update_worker::serve(),
         Command::Up(args) => up(&args),
         Command::Serve(args) => serve(&args),

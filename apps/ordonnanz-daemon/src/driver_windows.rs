@@ -66,6 +66,7 @@ impl std::error::Error for HelperDenied {}
 struct HelperLink {
     stream: File,
     snapshot: u64,
+    reserved_test_ports: Vec<std::os::windows::io::OwnedSocket>,
 }
 
 impl HelperLink {
@@ -76,6 +77,7 @@ impl HelperLink {
         Ok(Self {
             stream,
             snapshot: 0,
+            reserved_test_ports: Vec::new(),
         })
     }
 
@@ -113,6 +115,46 @@ pub(crate) fn repair_interrupted_session(args: &UpArgs) -> Result<()> {
     expect_ok(&link.request(Request::Shutdown)?)
 }
 
+pub(crate) fn set_kill_switch(args: &UpArgs, enabled: bool) -> Result<()> {
+    let mut link = HelperLink::connect(&args.helper_socket.to_string_lossy())?;
+    let request = if enabled {
+        Request::HoldKillSwitch {
+            bootstrap_dns: Vec::new(),
+        }
+    } else {
+        Request::ReleaseKillSwitch
+    };
+    expect_ok(&link.request(request)?)
+}
+
+pub(crate) fn with_guarded_endpoint_dns<T>(
+    args: &UpArgs,
+    resolve: impl FnOnce(&mut dyn FnMut(&OutboundConfig) -> Result<SocketAddr>) -> Result<T>,
+    stop: Option<&tokio::sync::watch::Receiver<()>>,
+) -> Result<T> {
+    let mut link = HelperLink::connect(&args.helper_socket.to_string_lossy())?;
+    expect_ok(&link.request(Request::HoldKillSwitch {
+        bootstrap_dns: Vec::new(),
+    })?)?;
+    crate::driver_session::with_scoped_endpoint_dns(
+        resolve,
+        stop,
+        default_route_interface,
+        system_dns_servers,
+        |socket, physical, address| {
+            bind_socket_to_interface(socket.as_raw_socket(), physical, address.is_ipv6())
+        },
+        |source_port, destination, enabled| {
+            expect_ok(&link.request(Request::SetTestSocketPermit {
+                source_port,
+                destination,
+                udp: true,
+                enabled,
+            })?)
+        },
+    )
+}
+
 const DIRECT_INTERFACE_TTL: Duration = Duration::from_secs(5);
 
 struct WindowsDirectEgress {
@@ -148,7 +190,70 @@ impl WindowsDirectEgress {
     }
 }
 
+/// Keep the source port reserved until the helper removes its matching WFP filter.
+pub(crate) struct TestSocketPermit {
+    helper: Arc<Mutex<HelperLink>>,
+    socket: Option<std::os::windows::io::OwnedSocket>,
+    source_port: u16,
+    destination: SocketAddr,
+    udp: bool,
+}
+
+impl Drop for TestSocketPermit {
+    fn drop(&mut self) {
+        let helper = self.helper.clone();
+        let socket = self.socket.take();
+        let request = Request::SetTestSocketPermit {
+            source_port: self.source_port,
+            destination: self.destination,
+            udp: self.udp,
+            enabled: false,
+        };
+        tokio::task::spawn_blocking(move || {
+            if let Ok(mut helper) = helper.lock() {
+                if !matches!(
+                    helper.request(request),
+                    Ok(Reply {
+                        response: Response::Ok,
+                        ..
+                    })
+                ) {
+                    helper.reserved_test_ports.extend(socket);
+                }
+            }
+        });
+    }
+}
+
 impl DirectEgress for WindowsDirectEgress {
+    fn allow_test_socket(
+        &self,
+        socket: std::os::windows::io::OwnedSocket,
+        source_port: u16,
+        destination: SocketAddr,
+        udp: bool,
+    ) -> std::io::Result<TestSocketPermit> {
+        let response = self
+            .helper
+            .lock()
+            .map_err(|_| std::io::Error::other("helper connection lock is poisoned"))?
+            .request(Request::SetTestSocketPermit {
+                source_port,
+                destination,
+                udp,
+                enabled: true,
+            })
+            .map_err(std::io::Error::other)?;
+        expect_ok(&response).map_err(std::io::Error::other)?;
+        Ok(TestSocketPermit {
+            helper: self.helper.clone(),
+            socket: Some(socket),
+            source_port,
+            destination,
+            udp,
+        })
+    }
+
     fn allow_direct(&self, destination: SocketAddr) -> Result<(), OutboundError> {
         let mut link = self.helper.lock().map_err(|_| {
             OutboundError::Io(std::io::Error::other("helper connection lock is poisoned"))
@@ -289,12 +394,25 @@ impl Default for WindowsSession {
 impl SessionPlatform for WindowsSession {
     type Device = HelperTunDevice;
 
+    fn set_profile_switch_guard(&self, enabled: bool) -> Result<()> {
+        let helper = self
+            .helper
+            .as_ref()
+            .context("the tunnel helper session is unavailable")?;
+        let mut link = helper
+            .lock()
+            .map_err(|_| anyhow::anyhow!("helper lock is poisoned"))?;
+        expect_ok(&link.request(Request::SetProfileSwitchGuard { enabled })?)
+    }
+
     fn profile_mark() -> Option<u32> {
         None
     }
 
     fn probe_mode() -> SessionProbeMode {
-        SessionProbeMode::CollectAndStrict
+        SessionProbeMode::CollectAndStrict {
+            use_local_dns: true,
+        }
     }
 
     fn prepare(_args: &UpArgs, _options: &SessionOptions) -> Result<Self> {
@@ -443,6 +561,12 @@ pub(crate) fn start_session(args: &UpArgs, options: SessionOptions) -> Result<Ru
     start_shared_session::<WindowsSession>(args, options)
 }
 
+pub(crate) fn set_idle_profile_switch_guard(args: &UpArgs, enabled: bool) -> Result<()> {
+    let pipe = args.helper_socket.to_string_lossy();
+    let mut link = HelperLink::connect(&pipe)?;
+    expect_ok(&link.request(Request::SetProfileSwitchGuard { enabled })?)
+}
+
 /// Bring a Windows tunnel up, run probes and tear it down again.
 ///
 /// # Errors
@@ -471,6 +595,7 @@ fn up_profile(args: &UpArgs) -> Result<ExitCode> {
         observer: None,
         prepared: None,
         route_overlay: None,
+        private_direct: true,
         rule_sets_dir: None,
         report_proxy_readback: true,
         linux_networkmanager_connectivity_workaround: false,
@@ -478,6 +603,7 @@ fn up_profile(args: &UpArgs) -> Result<ExitCode> {
         ipv6_policy: ordonnanz_client_core::platform::Ipv6Policy::Block,
         windows_bypass_prefixes: Vec::new(),
         strict_route: true,
+        kill_switch: false,
         stop: None,
     };
     match start_shared_session::<WindowsSession>(args, options) {
@@ -516,6 +642,7 @@ fn up_probe_only(args: &UpArgs) -> Result<ExitCode> {
         observer: None,
         prepared: None,
         route_overlay: None,
+        private_direct: true,
         rule_sets_dir: None,
         report_proxy_readback: true,
         linux_networkmanager_connectivity_workaround: false,
@@ -523,6 +650,7 @@ fn up_probe_only(args: &UpArgs) -> Result<ExitCode> {
         ipv6_policy: ordonnanz_client_core::platform::Ipv6Policy::Block,
         windows_bypass_prefixes: Vec::new(),
         strict_route: true,
+        kill_switch: false,
         stop: None,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -549,7 +677,7 @@ fn up_probe_only(args: &UpArgs) -> Result<ExitCode> {
         runtime.shutdown_background();
         return Err(error);
     }
-    let evidence = runtime.block_on(collect_probes(args, None));
+    let evidence = runtime.block_on(collect_probes(args, None, None));
     let proxy_override = platform.proxy_override(true);
     let state: PlatformState =
         session_state(&mut platform, args, permit_server, evidence, proxy_override);

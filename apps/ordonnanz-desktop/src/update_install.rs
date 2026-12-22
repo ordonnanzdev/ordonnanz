@@ -46,6 +46,7 @@ fn windows_adapter(package: &Path, digest: &str) -> Result<Command, &'static str
         return Err(UNSUPPORTED);
     }
     let mut command = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    ordonnanz_platform::windows::hide_console_window(&mut command);
     command
         .args([
             "-NoProfile",
@@ -53,6 +54,7 @@ fn windows_adapter(package: &Path, digest: &str) -> Result<Command, &'static str
             "-Command",
             include_str!("update_install/windows.ps1"),
         ])
+        .env("ORDONNANZ_INSTALL_MODE", "idle")
         .env("ORDONNANZ_STAGED_PACKAGE", package)
         .env("ORDONNANZ_DIGEST", digest)
         .env("ORDONNANZ_PARENT", std::process::id().to_string())
@@ -69,19 +71,16 @@ fn windows_adapter(package: &Path, digest: &str) -> Result<Command, &'static str
 #[cfg(windows)]
 pub(crate) fn schedule_windows(package: &Path, digest: &str) -> Result<(), &'static str> {
     let mut command = windows_adapter(package, digest)?;
-    ordonnanz_platform::windows::hide_console_window(&mut command);
     command.spawn().map_err(|_| FAILED)?;
     Ok(())
 }
 
-#[cfg(not(windows))]
 #[derive(Default)]
 pub(crate) struct Installation {
     #[cfg(target_os = "macos")]
     swap: Option<macos::BundleSwap>,
 }
 
-#[cfg(not(windows))]
 impl Installation {
     pub(crate) fn commit(self) {
         #[cfg(target_os = "macos")]
@@ -95,7 +94,31 @@ impl Installation {
 pub(crate) fn install(package: &Path, version: &str) -> Result<Installation, &'static str> {
     let executable = std::env::current_exe().map_err(|_| FAILED)?;
     let installation = apply_package(package)?;
-    let daemon = executable.with_file_name("ordonnanzd");
+    verify_installed(executable, version)?;
+    Ok(installation)
+}
+
+#[cfg(windows)]
+pub(crate) fn install_windows_live(
+    package: &Path,
+    version: &str,
+    digest: &str,
+) -> Result<Installation, &'static str> {
+    if !package.extension().is_some_and(|ext| ext == "exe") {
+        return Err(UNSUPPORTED);
+    }
+    let executable = std::env::current_exe().map_err(|_| FAILED)?;
+    let mut command = windows_adapter(package, digest)?;
+    command.env("ORDONNANZ_INSTALL_MODE", "live");
+    if !command.status().map_err(|_| FAILED)?.success() {
+        return Err("Live installation failed. Use an installer with Live Update support.");
+    }
+    verify_installed(executable, version)?;
+    Ok(Installation::default())
+}
+
+fn verify_installed(executable: std::path::PathBuf, version: &str) -> Result<(), &'static str> {
+    let daemon = executable.with_file_name(format!("ordonnanzd{}", std::env::consts::EXE_SUFFIX));
     for (binary, argument, expected) in [
         (
             executable,
@@ -104,15 +127,14 @@ pub(crate) fn install(package: &Path, version: &str) -> Result<Installation, &'s
         ),
         (daemon, "--version", format!("ordonnanzd {version}")),
     ] {
-        let result = Command::new(binary)
-            .arg(argument)
-            .output()
-            .map_err(|_| FAILED)?;
+        let mut command = Command::new(binary);
+        ordonnanz_platform::windows::hide_console_window(&mut command);
+        let result = command.arg(argument).output().map_err(|_| FAILED)?;
         if !result.status.success() || String::from_utf8_lossy(&result.stdout).trim() != expected {
             return Err("The installed application and core versions could not be confirmed.");
         }
     }
-    Ok(installation)
+    Ok(())
 }
 
 #[cfg(not(windows))]

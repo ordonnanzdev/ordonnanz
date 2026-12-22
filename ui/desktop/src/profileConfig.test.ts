@@ -111,7 +111,7 @@ describe("profile config JSONC helpers and field metadata", () => {
 
   it("shows protocol-specific fields and selectable options with descriptions", () => {
     const vless = { type: "vless", tag: "proxy", uuid: "uuid" };
-    expect(protocolFields("vless", vless).map((field) => field.key)).toEqual(["uuid", "flow", "encryption"]);
+    expect(protocolFields("vless", vless).map((field) => field.key)).toEqual(["uuid", "flow", "packet_encoding", "encryption"]);
     const vlessEncryption = protocolFields("vless", vless).find((field) => field.key === "encryption");
     expect(vlessEncryption?.kind).toBe("text");
     expect(vlessEncryption?.placeholder).toContain("mlkem768x25519plus.native.1rtt.");

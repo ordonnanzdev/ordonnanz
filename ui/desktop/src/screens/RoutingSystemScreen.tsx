@@ -8,9 +8,13 @@ import {
   type ConnectionView,
   type NetworkMapResponse,
   type NetworkRouteView,
+  type OrphanCleanupAction,
+  type OrphanFindingView,
   type ProxyStatusResponse,
   type RoutingConfigResponse,
 } from "../daemonApi";
+import { nativeRemoveScopedIpv6Route } from "../bridge/client";
+import { currentPlatform } from "../platform";
 import type { StatusResponse } from "../bridge/types";
 import { buildRoutingGraph, type RoutingGraphAction, type RoutingGraphData } from "../routingGraph";
 import {
@@ -25,6 +29,8 @@ import { useI18n } from "../i18n";
 import {
   Badge,
   Button,
+  Dialog,
+  DialogActions,
   EmptyState,
   ErrorBanner,
   KeyValue,
@@ -111,7 +117,7 @@ const RouteTable = ({ routes, emptyTitle }: { routes: NetworkRouteView[]; emptyT
   routes.length === 0 ? (
     <EmptyState title={emptyTitle} description="Refresh to collect the current routing table again." />
   ) : (
-    <div className="log-table-wrap">
+    <div className="log-table-wrap routing-scroll-region" role="region" aria-label="Operating system routing table" tabIndex={0}>
       <table className="routing-table">
         <caption className="ui-visually-hidden">Operating system routes</caption>
         <thead>
@@ -385,22 +391,75 @@ const DETECTED_APP_KIND_LABELS: Record<string, string> = {
 export const detectedAppKindLabel = (kind: string): string =>
   DETECTED_APP_KIND_LABELS[kind] ?? kind;
 
-export const DetectedSoftwarePanel = ({ map }: { map: NetworkMapResponse }) => {
+function scopedTunnelDefault(route: NetworkRouteView) {
+  const { interface: interfaceName, gateway } = route;
+  if (route.family !== "ipv6" || route.destination !== "default" || !route.flags.includes("I")
+    || !interfaceName || !/^utun[0-9]+$/.test(interfaceName)
+    || !gateway || !/^fe[89ab][0-9a-f]:/i.test(gateway)
+    || !gateway.endsWith(`%${interfaceName}`)) {
+    return null;
+  }
+  return { interfaceName, gateway };
+}
+
+export const DetectedSoftwarePanel = ({ map, onCleanup }: {
+  map: NetworkMapResponse;
+  onCleanup?: (targets: OrphanFindingView[]) => Promise<OrphanCleanupAction[]>;
+}) => {
+  const [cleanupTargets, setCleanupTargets] = useState<OrphanFindingView[] | null>(null);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [cleanupError, setCleanupError] = useState<string | null>(null);
+  const [cleanupResults, setCleanupResults] = useState<OrphanCleanupAction[]>([]);
+  const closeCleanup = () => { if (!cleanupBusy) setCleanupTargets(null); };
+
+  const clean = async () => {
+    if (!onCleanup || !cleanupTargets?.length || cleanupBusy) return;
+    setCleanupBusy(true);
+    setCleanupError(null);
+    try {
+      setCleanupResults(await onCleanup(cleanupTargets));
+      setCleanupTargets(null);
+    } catch (failure) {
+      setCleanupError(describeFailure(failure));
+    } finally {
+      setCleanupBusy(false);
+    }
+  };
   const apps = map.detected_apps ?? [];
-  const conflicts = map.conflicts ?? [];
-  const orphans = map.orphans ?? [];
+  const scopedOnly = new Set<string>();
+  if (map.platform === "macos") {
+    const unscoped = new Set(map.default_routes.filter((route) => !route.flags.includes("I")).map((route) => route.interface));
+    for (const route of map.default_routes) {
+      if (route.interface && route.flags.includes("I") && !unscoped.has(route.interface)) {
+        scopedOnly.add(route.interface);
+      }
+    }
+  }
+  // An older background core can still report these interface-scoped entries as conflicts.
+  const conflicts = (map.conflicts ?? []).filter((item) =>
+    item.code !== "tunnel-interface" || !item.detail || !scopedOnly.has(item.detail));
+  const orphans = (map.orphans ?? []).filter((item) =>
+    item.kind !== "tunnel-route" || !scopedOnly.has(item.target));
+  const hasCleanupTargets = Boolean(cleanupTargets?.length);
+  const removable = orphans.filter((orphan) => orphan.status === "removable").slice(0, 64);
   const runningCount = apps.filter((app) => app.running).length;
   return (
     <Panel
       title="Other VPN and proxy software"
       shortcut="routing-system.detected"
-      description="Software found on this computer by name: running processes, local listening ports and installed apps or services. Detection never stops or changes other software; removable orphan leftovers are cleaned automatically after a safety re-check, and anything owned by a running client app is kept."
+      description="Software identified from running processes, local listening ports and installed apps or services."
       actions={
         <>
           <Badge tone={apps.length > 0 ? "accent" : "neutral"}>{apps.length} detected</Badge>
           {runningCount > 0 && <Badge tone="warning">{runningCount} running</Badge>}
           {orphans.length > 0 && (
             <Badge tone="warning">{orphans.length} orphan finding(s)</Badge>
+          )}
+          {onCleanup && (
+            <Button size="sm" onClick={() => {
+              setCleanupError(null);
+              setCleanupTargets(removable);
+            }}>Review cleanup</Button>
           )}
         </>
       }
@@ -411,9 +470,9 @@ export const DetectedSoftwarePanel = ({ map }: { map: NetworkMapResponse }) => {
           description="No running process, listening port, installed app or service matched the known names. Software that renames its process may not be detected."
         />
       ) : (
-        <div className="routing-interfaces">
+        <ul className="routing-interface-list routing-scroll-region" aria-label="Detected software" tabIndex={0}>
           {apps.map((app) => (
-            <article key={app.id} className="routing-interface">
+            <li key={app.id} className="routing-interface">
               <header className="routing-interface__header">
                 <div>
                   <strong dir="ltr"><TruncatedText text={app.name} maxChars={40} dir="ltr" /></strong>
@@ -447,16 +506,16 @@ export const DetectedSoftwarePanel = ({ map }: { map: NetworkMapResponse }) => {
                   ))}
                 </ul>
               )}
-            </article>
+            </li>
           ))}
-        </div>
+        </ul>
       )}
       {conflicts.length > 0 && (
         <div className="routing-conflicts" role="status" aria-label="Possible conflicts with other software">
           <p className="ui-field__hint">
-            Possible conflicts with ordonnanz — these are warnings to check; nothing was changed automatically:
+            Possible conflicts with ordonnanz
           </p>
-          <ul className="routing-system-list">
+          <ul className="routing-system-list routing-scroll-region routing-scroll-list" aria-label="Possible conflict entries" tabIndex={0}>
             {conflicts.map((conflict, index) => (
               <li key={`${conflict.code}-${index}`}>
                 <Badge tone={conflict.severity === "warning" ? "warning" : "info"}>
@@ -476,9 +535,9 @@ export const DetectedSoftwarePanel = ({ map }: { map: NetworkMapResponse }) => {
       {orphans.length > 0 && (
         <div className="routing-conflicts" role="status" aria-label="Orphan leftovers">
           <p className="ui-field__hint">
-            Orphan leftovers from other VPN or proxy software — removable items are cleaned automatically after a safety re-check; kept and manual items are left for you:
+            Orphan leftovers and routes to review
           </p>
-          <ul className="routing-system-list">
+          <ul className="routing-system-list routing-scroll-region routing-scroll-list" aria-label="Orphan findings and routes" tabIndex={0}>
             {orphans.map((orphan, index) => (
               <li key={`${orphan.kind}-${orphan.target}-${orphan.pid ?? index}`}>
                 <Badge
@@ -491,7 +550,7 @@ export const DetectedSoftwarePanel = ({ map }: { map: NetworkMapResponse }) => {
                   }
                 >
                   {orphan.status === "removable"
-                    ? "Cleaned automatically"
+                    ? "Available for cleanup"
                     : orphan.status === "protected"
                       ? "Kept"
                       : "Check manually"}
@@ -507,13 +566,44 @@ export const DetectedSoftwarePanel = ({ map }: { map: NetworkMapResponse }) => {
           </ul>
         </div>
       )}
+      {cleanupResults.length > 0 && (
+        <div role="status" aria-label="Cleanup results">
+          <ul className="routing-system-list routing-scroll-region routing-scroll-list" aria-label="Cleanup outcomes" tabIndex={0}>
+            {cleanupResults.map((action, index) => (
+              <li key={index}><StatusBadge status={action.result} /> <strong>{action.target}</strong> {action.detail}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       <p className="ui-field__hint">
-        Beginner tip: this list is information only. If ordonnanz will not connect or traffic does not pass through it,
-        disconnect the listed VPN or proxy first, clear its system proxy setting, or free the port it uses. "Running" means
-        a matching process was found now; "Not running" means the software is installed but idle. Orphan leftovers are
-        pieces a crashed or removed tool left behind: removable ones are cleaned automatically after a safety re-check,
-        while processes or settings that belong to a running client app are always kept.
+        If a VPN is still using a route, disconnect it in that app or in system settings, then refresh.
+        Cleanup checks the selected leftovers again before asking an orphan process to stop or clearing a dead local proxy.
       </p>
+      <Dialog open={cleanupTargets !== null} title="Review network cleanup" onClose={closeCleanup}
+        footer={<DialogActions dismiss={
+          <Button disabled={cleanupBusy} onClick={closeCleanup}>{hasCleanupTargets ? "Cancel" : "Close"}</Button>
+        } actions={hasCleanupTargets && (
+          <Button variant="primary" loading={cleanupBusy} onClick={() => void clean()}>Clean up</Button>
+        )} />}>
+        {hasCleanupTargets ? (
+          <>
+            <p className="ui-field__hint">Disconnect ordonnanz first. Items that are in use or have changed are skipped.</p>
+            <ul className="routing-system-list">
+              {cleanupTargets?.map((orphan, index) => (
+                <li key={index}><strong>{orphan.target}</strong> {orphan.reason}</li>
+              ))}
+            </ul>
+          </>
+        ) : (
+          <EmptyState
+            title="No leftovers to clean up"
+            description={map.platform === "macos"
+              ? "To remove an individual scoped tunnel route, use Remove route under Default routes."
+              : "If you have disconnected another VPN, refresh the network map to check again."}
+          />
+        )}
+        {cleanupError && <ErrorBanner message={cleanupError} />}
+      </Dialog>
     </Panel>
   );
 };
@@ -551,15 +641,18 @@ export const RoutingSystemScreen = ({
   const [loading, setLoading] = useState(!initialMap && !initialError);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(initialError ?? null);
+  const [routeToRemove, setRouteToRemove] = useState<ReturnType<typeof scopedTunnelDefault>>(null);
+  const [removingRoute, setRemovingRoute] = useState(false);
+  const [routeError, setRouteError] = useState<string | null>(null);
   const [query, setQuery] = useState(initialQuery);
   const [connections, setConnections] = useState<ConnectionView[] | null>(initialConnections ?? null);
   const [connectionsAvailable, setConnectionsAvailable] = useState(
     initialConnections !== undefined && initialConnections !== null,
   );
 
-  const fetchSnapshot = () =>
+  const fetchSnapshot = (loadMap = networkApi.systemMap) =>
     Promise.all([
-      networkApi.systemMap(),
+      loadMap(),
       statusApi.status().catch(() => null),
       statusApi.proxy().catch(() => null),
       routingApi.currentConfig().catch(() => null),
@@ -569,10 +662,10 @@ export const RoutingSystemScreen = ({
         .catch(() => null),
     ]);
 
-  const refresh = () => {
+  const refreshWith = (loadMap: typeof networkApi.systemMap) => {
     setBusy(true);
     setError(null);
-    fetchSnapshot()
+    fetchSnapshot(loadMap)
       .then(([mapResponse, nextStatus, nextProxy, nextRouting, nextConnections]) => {
         setMap(mapResponse);
         setStatus(nextStatus);
@@ -587,6 +680,24 @@ export const RoutingSystemScreen = ({
         setBusy(false);
         setLoading(false);
       });
+  };
+
+  const refresh = () => refreshWith(networkApi.systemMap);
+
+  const removeSelectedRoute = async () => {
+    if (!routeToRemove || removingRoute) return;
+    setRemovingRoute(true);
+    setRouteError(null);
+    try {
+      await nativeRemoveScopedIpv6Route(routeToRemove.interfaceName, routeToRemove.gateway);
+      setRouteToRemove(null);
+      notify("Scoped IPv6 default route removed.");
+      refreshWith(networkApi.refreshSystemMap);
+    } catch (failure) {
+      setRouteError(describeFailure(failure));
+    } finally {
+      setRemovingRoute(false);
+    }
   };
 
   useEffect(() => {
@@ -742,7 +853,7 @@ export const RoutingSystemScreen = ({
         {map.notes.length > 0 && (
           <div className="routing-system-notes" role="note">
             <p className="ui-field__hint">Collector notes (partial data is reported honestly):</p>
-            <ul>
+            <ul className="routing-scroll-region" aria-label="Collector notes" tabIndex={0}>
               {map.notes.map((note, index) => (
                 <li key={index}><TruncatedText text={note} maxChars={120} /></li>
               ))}
@@ -751,36 +862,66 @@ export const RoutingSystemScreen = ({
         )}
       </Panel>
 
-      <DetectedSoftwarePanel map={map} />
+      <DetectedSoftwarePanel map={map} onCleanup={async (targets) => {
+        const { actions } = await networkApi.cleanupOrphans(targets);
+        await networkApi.refreshSystemMap().then(setMap).catch((failure) => setError(describeFailure(failure)));
+        return actions;
+      }} />
 
       <div className="routing-system-grid">
-        <Panel title="Default routes" shortcut="routing-system.default-routes" description="Active default gateways selected by the OS routing table.">
+        <Panel title="Default routes" shortcut="routing-system.default-routes" description="Default gateways reported by the OS, including per-interface routes.">
           {map.default_routes.length === 0 ? (
             <p className="ui-field__hint">No default route was reported.</p>
           ) : (
-            <ul className="routing-system-list">
-              {map.default_routes.map((route, index) => (
-                <li key={`${route.family}-${index}`}>
-                  <Badge tone="accent">{route.family}</Badge>
-                  <span className="ui-code" dir="ltr">
-                    <TruncatedText text={route.gateway ?? "on-link"} maxChars={36} dir="ltr" />
-                  </span>
-                  <span className="ui-field__hint" dir="ltr">
-                    via <TruncatedText text={route.interface ?? "unknown"} maxChars={24} dir="ltr" />
-                  </span>
-                </li>
-              ))}
+            <ul className="routing-system-list routing-scroll-region routing-scroll-list" aria-label="Default route entries" tabIndex={0}>
+              {map.default_routes.map((route, index) => {
+                const scoped = map.platform === "macos" && currentPlatform() === "macos"
+                  ? scopedTunnelDefault(route) : null;
+                return (
+                  <li key={`${route.family}-${index}`}>
+                    <Badge tone="accent">{route.family}</Badge>
+                    <span className="ui-code" dir="ltr">
+                      <TruncatedText text={route.gateway ?? "on-link"} maxChars={36} dir="ltr" />
+                    </span>
+                    <span className="ui-field__hint" dir="ltr">
+                      via <TruncatedText text={route.interface ?? "unknown"} maxChars={24} dir="ltr" />
+                    </span>
+                    {scoped && (
+                      <Button size="sm" aria-label={`Remove route on ${scoped.interfaceName}`}
+                        onClick={() => {
+                          setRouteError(null);
+                          setRouteToRemove(scoped);
+                        }}>Remove route</Button>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
+          <Dialog open={routeToRemove !== null} title="Remove this tunnel route?"
+            onClose={() => { if (!removingRoute) setRouteToRemove(null); }}
+            footer={<DialogActions dismiss={
+              <Button disabled={removingRoute} onClick={() => setRouteToRemove(null)}>Cancel</Button>
+            } actions={
+              <Button variant="danger" loading={removingRoute} onClick={() => void removeSelectedRoute()}>
+                Remove route
+              </Button>
+            } />}>
+            {routeToRemove && (
+              <p>Remove the scoped IPv6 default via <bdi>{routeToRemove.gateway}</bdi> on <bdi>{routeToRemove.interfaceName}</bdi>.</p>
+            )}
+            <p className="ui-field__hint">Disconnect ordonnanz before continuing. Removing this route can interrupt the VPN using it or change where its traffic goes. Reconnect the original VPN to restore the route. macOS will ask for administrator approval.</p>
+            {routeError && <ErrorBanner message={routeError} />}
+          </Dialog>
         </Panel>
 
         <Panel title="Interfaces and addresses" shortcut="routing-system.interfaces" description="Link state, MTU, hardware address and assigned IPv4/IPv6 addresses.">
           {map.interfaces.length === 0 ? (
             <EmptyState title="No interfaces reported" description="Standard OS network tools did not return interfaces." />
           ) : (
-            <div className="routing-interfaces">
+            <ul className="routing-interface-list routing-scroll-region" aria-label="Network interfaces" tabIndex={0}>
               {map.interfaces.map((interfaceView) => (
-                <article key={interfaceView.name} className="routing-interface">
+                <li key={interfaceView.name} className="routing-interface">
                   <header className="routing-interface__header">
                     <div>
                       <strong dir="ltr"><TruncatedText text={interfaceView.name} maxChars={24} dir="ltr" /></strong>
@@ -811,9 +952,9 @@ export const RoutingSystemScreen = ({
                       ))}
                     </div>
                   )}
-                </article>
+                </li>
               ))}
-            </div>
+            </ul>
           )}
         </Panel>
       </div>
@@ -827,7 +968,7 @@ export const RoutingSystemScreen = ({
           {map.dns.servers.length === 0 && map.dns.search_domains.length === 0 ? (
             <p className="ui-field__hint">No DNS servers or search domains were reported.</p>
           ) : (
-            <dl className="routing-system-kv">
+            <dl className="routing-system-kv routing-scroll-region" aria-label="DNS servers and search domains" tabIndex={0}>
               <div>
                 <dt>Servers</dt>
                 <dd>
@@ -852,7 +993,7 @@ export const RoutingSystemScreen = ({
           {activeProxy.length === 0 && map.proxy.bypass.length === 0 ? (
             <p className="ui-field__hint">No enabled system proxy or bypass entries reported.</p>
           ) : (
-            <dl className="routing-system-kv">
+            <dl className="routing-system-kv routing-scroll-region" aria-label="System proxy and bypass entries" tabIndex={0}>
               <div><dt>HTTP</dt><dd dir="ltr">{map.proxy.http_proxy ?? "—"}</dd></div>
               <div><dt>HTTPS</dt><dd dir="ltr">{map.proxy.https_proxy ?? "—"}</dd></div>
               <div><dt>SOCKS</dt><dd dir="ltr">{map.proxy.socks_proxy ?? "—"}</dd></div>

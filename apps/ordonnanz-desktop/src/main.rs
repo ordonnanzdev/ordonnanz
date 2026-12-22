@@ -11,9 +11,11 @@ mod bridge;
 mod core;
 mod core_install;
 mod deep_link;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod instance;
 mod log_export;
+#[cfg(target_os = "macos")]
+mod macos_route_cleanup;
 #[cfg(target_os = "macos")]
 mod macos_surfaces_agent;
 mod macos_tun;
@@ -36,6 +38,7 @@ use std::time::Duration;
 
 use bridge::{BridgeError, DesktopBridge, control_socket_from_env};
 use deep_link::{DeepLink, parse_deep_link};
+use ordonnanz_control::daemon::DockVisibility;
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -45,6 +48,40 @@ const ALLOWED_TRAY_ACTIONS: &[&str] =
     &["toggle_connection", "show", "profiles", "settings", "quit"];
 
 struct PendingDeepLink(Mutex<Option<DeepLink>>);
+
+#[derive(Default)]
+struct QuitTip {
+    ready: AtomicBool,
+    confirmed: AtomicBool,
+}
+
+#[tauri::command]
+fn register_quit_tip(state: tauri::State<'_, QuitTip>) {
+    state.ready.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn confirm_quit(app: AppHandle, state: tauri::State<'_, QuitTip>) {
+    state.confirmed.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
+fn request_quit_tip(app: &AppHandle) -> bool {
+    if !app.state::<QuitTip>().ready.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        return false;
+    };
+    if window
+        .eval("window.dispatchEvent(new Event('ordonnanz-quit-requested'))")
+        .is_err()
+    {
+        return false;
+    }
+    show_main(app);
+    true
+}
 
 #[tauri::command]
 fn validate_deep_link(input: String) -> Result<DeepLink, String> {
@@ -60,6 +97,7 @@ struct TrayBehavior {
     close_to_tray: AtomicBool,
     start_minimized: AtomicBool,
     tray_available: AtomicBool,
+    opening_window: AtomicBool,
     actions: Mutex<Vec<String>>,
 }
 
@@ -77,6 +115,7 @@ impl Default for TrayBehavior {
             close_to_tray: AtomicBool::new(false),
             start_minimized: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
+            opening_window: AtomicBool::new(false),
             actions: Mutex::new(default_tray_actions()),
         }
     }
@@ -93,8 +132,8 @@ impl TrayBehavior {
         Self {
             close_to_tray: AtomicBool::new(window.close_to_tray),
             start_minimized: AtomicBool::new(window.start_minimized),
-            tray_available: AtomicBool::new(false),
             actions: Mutex::new(actions),
+            ..default
         }
     }
 
@@ -109,6 +148,8 @@ impl TrayBehavior {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct WindowBehaviorRequest {
+    #[serde(default)]
+    dock_visibility: DockVisibility,
     close_to_tray: bool,
     start_minimized: bool,
     tray_actions: Vec<String>,
@@ -139,10 +180,12 @@ fn validate_tray_actions(actions: &[String]) -> Result<Vec<String>, BridgeError>
 
 #[tauri::command]
 fn set_window_behavior(
+    app: AppHandle,
     state: tauri::State<'_, TrayBehavior>,
     request: WindowBehaviorRequest,
 ) -> Result<WindowBehaviorRequest, BridgeError> {
     let actions = validate_tray_actions(&request.tray_actions)?;
+    update_dock(&app, Some(request.dock_visibility));
     state
         .close_to_tray
         .store(request.close_to_tray, Ordering::SeqCst);
@@ -153,24 +196,137 @@ fn set_window_behavior(
         *guard = actions.clone();
     }
     Ok(WindowBehaviorRequest {
+        dock_visibility: request.dock_visibility,
         close_to_tray: request.close_to_tray,
         start_minimized: request.start_minimized,
         tray_actions: actions,
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+fn update_dock(_: &AppHandle, _: Option<DockVisibility>) {}
+
+#[cfg(target_os = "macos")]
+fn update_dock(app: &AppHandle, mode: Option<DockVisibility>) {
+    unsafe extern "C" {
+        fn ordonnanz_dock_update(window: *mut std::ffi::c_void, mode: i32);
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window("main") else {
+            return;
+        };
+        let Ok(raw) = window.ns_window() else { return };
+        if raw.is_null() {
+            return;
+        }
+        let available = handle
+            .state::<TrayBehavior>()
+            .tray_available
+            .load(Ordering::SeqCst);
+        let mode = match (available, mode) {
+            (false, _) | (_, Some(DockVisibility::Always)) => 0,
+            (_, Some(DockVisibility::WhenVisible)) => 1,
+            (_, Some(DockVisibility::Never)) => 2,
+            (_, None) => -1,
+        };
+        // SAFETY: Tauri owns this live NSWindow on the main thread. The synchronous
+        // Swift call borrows it and stores only a weak reference for notifications.
+        unsafe { ordonnanz_dock_update(raw, mode) };
+    });
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn previous_archive(dir: &std::path::Path, remove: bool) -> Result<bool, std::io::Error> {
+    let folder = dir.join("Previous.noindex");
+    if folder.is_symlink() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let archive = folder.join("ordonnanz.app.zip");
+    match archive.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(meta) if !meta.is_file() => Err(std::io::ErrorKind::InvalidInput.into()),
+        Ok(_) if remove => std::fs::remove_file(archive).map(|_| false),
+        Ok(_) => Ok(true),
+    }
+}
+
+#[tauri::command]
+fn previous_mac_version(app: AppHandle, remove: bool) -> Result<bool, BridgeError> {
+    #[cfg(target_os = "macos")]
+    {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|_| BridgeError::internal("Cannot locate app data"))?;
+        previous_archive(&dir, remove)
+            .map_err(|_| BridgeError::internal("Cannot access the previous version archive"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, remove);
+        Ok(false)
+    }
+}
+
 #[tauri::command]
 fn hide_to_tray(window: tauri::Window) -> Result<(), BridgeError> {
     window
         .hide()
-        .map_err(|error| BridgeError::invalid(format!("cannot hide window: {error}")))
+        .map_err(|error| BridgeError::invalid(format!("cannot hide window: {error}")))?;
+    update_dock(window.app_handle(), None);
+    Ok(())
+}
+
+fn build_main_window(handle: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    let config = handle
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .ok_or(tauri::Error::WindowNotFound)?;
+    tauri::WebviewWindowBuilder::from_config(handle, config)?.build()
+}
+
+fn reveal_main_window(window: &tauri::WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    update_dock(window.app_handle(), None);
+    let _ = window.set_focus();
 }
 
 fn show_main(handle: &AppHandle) {
+    // The background agent may already own a fresh snapshot with no status change.
+    #[cfg(target_os = "macos")]
+    native_surfaces::request_reload();
     if let Some(window) = handle.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        reveal_main_window(&window);
+        return;
+    }
+    let behavior = handle.state::<TrayBehavior>();
+    if behavior.opening_window.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    // On Windows, building a WebView2 window inside a tray event handler can deadlock.
+    let app = handle.clone();
+    let spawn = std::thread::Builder::new().spawn(move || {
+        match build_main_window(&app) {
+            Ok(window) => {
+                fit_window_to_monitor(&window);
+                reveal_main_window(&window);
+            }
+            Err(error) => eprintln!("ordonnanz-desktop: cannot open window: {error}"),
+        }
+        app.state::<TrayBehavior>()
+            .opening_window
+            .store(false, Ordering::SeqCst);
+    });
+    if let Err(error) = spawn {
+        behavior.opening_window.store(false, Ordering::SeqCst);
+        eprintln!("ordonnanz-desktop: cannot start window creation: {error}");
     }
 }
 
@@ -339,27 +495,25 @@ fn main() {
         .skip(1)
         .find(|argument| argument.starts_with("ordonnanz://"))
         .and_then(|raw| parse_deep_link(raw).ok());
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let has_deep_link = arguments
         .iter()
         .skip(1)
         .any(|argument| argument.starts_with("ordonnanz://"));
-    #[cfg(unix)]
-    let activation_socket = instance::socket_path(&control_socket_from_env());
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
+    let activation_endpoint = instance::endpoint(&control_socket_from_env());
+    #[cfg(any(unix, windows))]
     let mut activation_listener = None;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if !has_deep_link {
-        match instance::claim(&activation_socket) {
+        match instance::claim(&activation_endpoint) {
             instance::Launch::Secondary => return,
             instance::Launch::Primary(listener) => activation_listener = Some(listener),
             instance::Launch::Unavailable => {}
         }
     }
     #[cfg(unix)]
-    let cleanup_activation_socket = activation_listener
-        .is_some()
-        .then(|| activation_socket.clone());
+    let cleanup_activation_socket = activation_listener.is_some().then_some(activation_endpoint);
     let supervisor = std::sync::Arc::new(core::CoreSupervisor::from_env());
     match supervisor.ensure() {
         core::CoreStart::Unavailable(error) => {
@@ -384,12 +538,25 @@ fn main() {
     let bridge = DesktopBridge::from_env();
     #[cfg(target_os = "macos")]
     let surface_bridge = bridge.clone();
+    let mut context = tauri::generate_context!();
+    if cfg!(any(target_os = "windows", target_os = "linux"))
+        && startup_window
+            .as_ref()
+            .is_some_and(|window| window.start_minimized)
+    {
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "main" {
+                window.create = false;
+            }
+        }
+    }
     let app = match tauri::Builder::default()
         .manage(supervisor.clone())
         .manage(bridge)
         .manage(alerts)
         .manage(release_check::UpdateStaging::default())
         .manage(TrayBehavior::from_window_settings(startup_window.as_ref()))
+        .manage(QuitTip::default())
         .manage(PendingDeepLink(Mutex::new(pending_link)))
         .invoke_handler(tauri::generate_handler![
             notifications::connection_notifications,
@@ -409,6 +576,9 @@ fn main() {
             bridge::daemon_events,
             log_export::save_log_export,
             set_window_behavior,
+            previous_mac_version,
+            register_quit_tip,
+            confirm_quit,
             hide_to_tray,
             validate_deep_link,
             take_pending_deep_link,
@@ -428,6 +598,7 @@ fn main() {
             bridge::native_sign_and_relaunch,
             bridge::native_open_system_settings,
             bridge::native_install_tun_helper,
+            bridge::native_remove_scoped_ipv6_route,
             bridge::native_request_local_network_permission,
             bridge::native_open_local_network_settings,
             bridge::native_extension_activate,
@@ -436,18 +607,15 @@ fn main() {
             bridge::native_profile_remove,
             bridge::core_install_status,
             bridge::core_install_core,
+            bridge::core_uninstall_core,
             bridge::core_configure_path,
+            bridge::core_remove_path,
         ])
         .setup(move |app| {
             app.state::<notifications::Alerts>()
                 .start(app.state::<DesktopBridge>().inner().clone());
             #[cfg(target_os = "macos")]
             app.state::<DesktopBridge>().observe_native_sessions();
-            #[cfg(unix)]
-            if let Some(listener) = activation_listener {
-                let handle = app.handle().clone();
-                listener.spawn(move || show_main(&handle));
-            }
             match setup_tray(app) {
                 Ok(()) => app
                     .state::<TrayBehavior>()
@@ -457,14 +625,30 @@ fn main() {
                     eprintln!("ordonnanz-desktop: tray unavailable: {error}");
                 }
             }
-            if let Some(window) = app.get_webview_window("main") {
-                fit_window_to_monitor(&window);
-            }
             if !app.state::<TrayBehavior>().should_start_minimized() {
-                show_main(app.handle());
-            }
-            if let Some(window) = app.get_webview_window("main") {
+                let window = match app.get_webview_window("main") {
+                    Some(window) => window,
+                    None => build_main_window(app.handle())?,
+                };
                 fit_window_to_monitor(&window);
+                reveal_main_window(&window);
+                fit_window_to_monitor(&window);
+            } else if let Some(window) = app.get_webview_window("main") {
+                fit_window_to_monitor(&window);
+            }
+            update_dock(
+                app.handle(),
+                Some(
+                    startup_window
+                        .as_ref()
+                        .map(|w| w.dock_visibility)
+                        .unwrap_or_default(),
+                ),
+            );
+            #[cfg(any(unix, windows))]
+            if let Some(listener) = activation_listener {
+                let handle = app.handle().clone();
+                listener.spawn(move || show_main(&handle));
             }
             Ok(())
         })
@@ -473,11 +657,15 @@ fn main() {
                 let behavior = window.app_handle().state::<TrayBehavior>();
                 if behavior.should_hide_on_close() {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if window.hide().is_ok() {
+                        update_dock(window.app_handle(), None);
+                    }
+                } else if request_quit_tip(window.app_handle()) {
+                    api.prevent_close();
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
     {
         Ok(app) => app,
         Err(error) => {
@@ -493,8 +681,24 @@ fn main() {
     #[cfg(target_os = "macos")]
     native_surfaces::start(surface_bridge);
     #[cfg(target_os = "macos")]
+    native_surfaces::request_reload();
+    #[cfg(target_os = "macos")]
     let _ = macos_surfaces_agent::ensure_installed();
-    app.run(move |_handle, event| {
+    app.run(move |handle, event| {
+        #[cfg(target_os = "macos")]
+        if matches!(&event, tauri::RunEvent::Reopen { .. }) {
+            show_main(handle);
+        }
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = &event
+            && matches!(code, None | Some(0))
+            && !handle
+                .state::<QuitTip>()
+                .confirmed
+                .swap(false, Ordering::SeqCst)
+            && request_quit_tip(handle)
+        {
+            api.prevent_exit();
+        }
         if let tauri::RunEvent::Exit = event {
             #[cfg(target_os = "macos")]
             let keep_core_running =
@@ -515,6 +719,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_version_only_removes_the_fixed_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Previous.noindex");
+        std::fs::create_dir(&folder).unwrap();
+        let other = folder.join("settings.json");
+        std::fs::write(&other, "{}").unwrap();
+        let archive = folder.join("ordonnanz.app.zip");
+        std::fs::write(&archive, "archive").unwrap();
+        assert!(previous_archive(root.path(), false).unwrap());
+        assert!(!previous_archive(root.path(), true).unwrap());
+        assert!(!archive.exists() && other.exists());
+        assert!(!previous_archive(root.path(), true).unwrap());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, &archive).unwrap();
+            assert!(previous_archive(root.path(), true).is_err());
+            assert!(other.exists());
+        }
+    }
 
     #[test]
     fn the_capability_manifest_grants_no_shell_or_filesystem_access() {

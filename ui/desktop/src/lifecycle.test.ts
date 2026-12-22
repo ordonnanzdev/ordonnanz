@@ -36,6 +36,7 @@ describe("desktop lifecycle and tray behavior", () => {
       await applyWindowBehavior({
         close_to_tray: false,
         start_minimized: true,
+        dock_visibility: "when_visible",
         tray_actions: ["show", "show", "shell", "quit"],
       }),
     ).toBe(true);
@@ -43,6 +44,7 @@ describe("desktop lifecycle and tray behavior", () => {
       request: {
         close_to_tray: false,
         start_minimized: true,
+        dock_visibility: "when_visible",
         tray_actions: ["show", "quit"],
       },
     });

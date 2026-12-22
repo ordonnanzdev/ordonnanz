@@ -14,6 +14,7 @@ pub(crate) enum LogScope {
     Routing,
     Events,
     All,
+    Diagnostics,
 }
 
 impl LogScope {
@@ -23,6 +24,7 @@ impl LogScope {
             Self::Routing => "routing",
             Self::Events => "events",
             Self::All => "all",
+            Self::Diagnostics => "diagnostics",
         }
     }
 }
@@ -75,7 +77,10 @@ pub(crate) async fn save_log_export(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| save_error("Could not read the system clock."))?
         .as_secs();
-    let stem = format!("ordonnanz-logs-{}-{timestamp}", scope.file_group());
+    let stem = match scope {
+        LogScope::Diagnostics => format!("ordonnanz-diagnostics-{timestamp}"),
+        _ => format!("ordonnanz-logs-{}-{timestamp}", scope.file_group()),
+    };
     tokio::task::spawn_blocking(move || {
         save(&directory, &stem, format.extension(), content.as_bytes())
     })

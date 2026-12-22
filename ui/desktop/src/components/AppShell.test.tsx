@@ -49,6 +49,8 @@ describe("desktop app shell and navigation", () => {
     expect(html).toContain('href="#main-content"');
     expect(html).toContain("Skip to main content");
     expect(html).toContain('aria-label="Primary navigation"');
+    const brandName = html.match(/<p class="app-shell__brand-name">(.*?)<\/p>/)?.[1];
+    expect(brandName?.replace(/<[^>]+>/g, "")).toBe("ordonnanz alpha");
     expect(html).toContain('id="main-content"');
     expect(html).toContain('aria-current="page"');
     expect(html).toContain("Profiles");

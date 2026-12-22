@@ -1,5 +1,5 @@
 // NativeSurfaceActions.swift — shared App Intents action layer for the macOS widget and
-// Control Center/menu-bar control. Intents only enqueue one bounded command file for the
+// Control Center/menu-bar control. Connection intents enqueue one bounded command file for the
 // active surfaces worker (desktop host or headless background agent) and report failure
 // instead of claiming success when the surface snapshot is stale or actions are disabled.
 
@@ -26,6 +26,19 @@ private func reloadControlSurfaces() {
     WidgetCenter.shared.reloadTimelines(ofKind: NativeSurfaceKind.widget)
     ControlCenter.shared.reloadAllControls()
     ControlCenter.shared.reloadControls(ofKind: NativeSurfaceKind.control)
+}
+
+struct RefreshStatusIntent: AppIntent {
+    static let title: LocalizedStringResource = "Refresh ordonnanz status"
+    static let description = IntentDescription("Read the latest connection status and traffic without changing the VPN.")
+    static let openAppWhenRun = false
+    static let isDiscoverable = false
+
+    func perform() async throws -> some IntentResult {
+        // Request the latest published sample for all sizes, including read-only widgets.
+        WidgetCenter.shared.reloadTimelines(ofKind: NativeSurfaceKind.widget)
+        return .result()
+    }
 }
 
 struct ToggleConnectionIntent: AppIntent {
@@ -57,6 +70,31 @@ struct DisconnectConnectionIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         try queueCommand(.disconnect)
+        return .result()
+    }
+}
+
+struct BrowseGroupIntent: AppIntent {
+    static let title: LocalizedStringResource = "Browse ordonnanz profile groups"
+    static let openAppWhenRun = false
+    static let isDiscoverable = false
+
+    @Parameter(title: "Group") var group: String?
+    @Parameter(title: "Page") var page: Int
+    @Parameter(title: "Profile") var profile: String?
+
+    init() {}
+    init(group: String? = nil, page: Int = 0, profile: String? = nil) {
+        self.group = group
+        self.page = page
+        self.profile = profile
+    }
+
+    func perform() async throws -> some IntentResult {
+        guard NativeSurfaceStore.navigatePicker(group: group, page: page, profile: profile) else {
+            throw SurfaceActionError.unavailable
+        }
+        WidgetCenter.shared.reloadTimelines(ofKind: NativeSurfaceKind.widget)
         return .result()
     }
 }

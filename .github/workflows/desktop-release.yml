@@ -67,6 +67,8 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Test live installer transactions
+        run: python3 -B -m unittest discover -s packaging -p test_live_update.py
       - name: Test desktop and panel
         run: |
           npm --prefix ui/desktop ci
@@ -132,13 +134,42 @@ jobs:
         run: cargo install tauri-cli --version '=2.11.4' --locked
       - run: npm --prefix ui/desktop ci
       - name: Build frontend and core through the Tauri hook, then package the desktop
+        if: runner.os != 'Windows'
         working-directory: apps/ordonnanz-desktop
         run: cargo tauri build --ci --bundles ${{ matrix.bundles }} -- --locked
+      - name: Build Windows desktop and the live NSIS installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PACKAGE_VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./packaging/windows/test-live-swap.ps1
+          & ./packaging/windows/test-setup-session.ps1
+          Push-Location apps/ordonnanz-desktop
+          try {
+            cargo tauri build --ci --no-bundle -- --locked
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (!(Test-Path -LiteralPath $compiler)) {
+            choco install nsis --version=3.11 -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $arch = switch ($env:RUNNER_ARCH) {
+            'ARM64' { 'arm64' }
+            'X64' { 'x64' }
+            default { throw 'Unsupported Windows runner' }
+          }
+          $out = 'target/release/bundle/nsis'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          & $compiler /NOCD /V2 "/DVERSION=$env:PACKAGE_VERSION" "/DARCH=$arch" "/DOUTFILE=$out/ordonnanz-$env:PACKAGE_VERSION-$arch.exe" packaging/windows/installer.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify the local Mac app and build the installer
         if: runner.os == 'macOS'
         run: |
           app=target/release/bundle/macos/ordonnanz.app
-          codesign --force --deep --sign - "$app"
+          make -f packaging/macos/Makefile sign-local APP="$app"
           "$app/Contents/MacOS/ordonnanz-desktop" --smoke
           make -f packaging/macos/Makefile
       - name: Inspect native package contents and record checksums

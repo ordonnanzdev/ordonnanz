@@ -152,10 +152,13 @@ impl Rule {
         self
     }
 
-    fn has_domain_matchers(&self) -> bool {
+    fn has_destination_matchers(&self) -> bool {
         !self.domains.is_empty()
             || !self.domain_suffixes.is_empty()
             || !self.domain_keywords.is_empty()
+            || !self.geosites.is_empty()
+            || !self.geoips.is_empty()
+            || !self.cidrs.is_empty()
     }
 
     fn gates_pass(&self, query: &Query<'_>) -> bool {
@@ -291,7 +294,9 @@ pub struct Router {
     exact: HashMap<String, usize>,
     suffixes: HashMap<String, usize>,
     keywords: Option<(AhoCorasick, Vec<usize>)>,
+    patterns: Vec<(usize, regex::RegexSet)>,
     final_outbound: String,
+    first_rule_cidr_priority: bool,
     generation: u64,
     hits: Vec<AtomicU64>,
     final_hits: AtomicU64,
@@ -336,15 +341,20 @@ impl Router {
         for (index, rule) in rules.iter().enumerate() {
             expanded.push(expand_rule(index, rule, catalog)?);
         }
-        Self::build(&expanded, final_outbound.into())
+        Self::build(&expanded, final_outbound.into(), catalog)
     }
 
-    fn build(rules: &[Rule], final_outbound: String) -> Result<Self, RouteError> {
+    fn build(
+        rules: &[Rule],
+        final_outbound: String,
+        catalog: &RuleSetCatalog,
+    ) -> Result<Self, RouteError> {
         let mut compiled = Vec::with_capacity(rules.len());
         let mut exact = HashMap::new();
         let mut suffixes = HashMap::new();
         let mut keywords: Vec<String> = Vec::new();
         let mut keyword_rules: Vec<usize> = Vec::new();
+        let mut patterns = Vec::new();
 
         for (index, rule) in rules.iter().enumerate() {
             if rule.outbound.trim().is_empty() {
@@ -360,6 +370,11 @@ impl Router {
                 cidrs.push(parsed);
             }
 
+            for tag in &rule.geosites {
+                if let Some(set) = catalog.get(tag).and_then(|set| set.patterns.as_ref()) {
+                    patterns.push((index, set.0.clone()));
+                }
+            }
             for domain in &rule.domains {
                 exact.entry(domain.to_ascii_lowercase()).or_insert(index);
             }
@@ -398,7 +413,9 @@ impl Router {
             exact,
             suffixes,
             keywords: keyword_index,
+            patterns,
             final_outbound,
+            first_rule_cidr_priority: false,
             generation: 1,
             hits,
             final_hits: AtomicU64::new(0),
@@ -414,6 +431,14 @@ impl Router {
     #[must_use]
     pub fn with_generation(mut self, generation: u64) -> Self {
         self.generation = generation;
+        self
+    }
+
+    /// Give the first rule's matching CIDRs priority over hostname-based rules.
+    /// The caller must put its mandatory destination-address policy first.
+    #[must_use]
+    pub fn with_first_rule_cidr_priority(mut self) -> Self {
+        self.first_rule_cidr_priority = true;
         self
     }
 
@@ -500,6 +525,33 @@ impl Router {
             protocol: query.protocol.map(str::to_string),
         };
 
+        if self.first_rule_cidr_priority {
+            if let Some(rule) = self.rules.first().filter(|rule| {
+                rule.rule.gates_pass(query)
+                    && query
+                        .ip
+                        .is_some_and(|ip| rule.cidrs.iter().any(|cidr| cidr.contains(&ip)))
+            }) {
+                let outbound = rule.rule.outbound.clone();
+                matches.push(TraceMatch {
+                    rule: 0,
+                    outbound: outbound.clone(),
+                    stage: TraceStage::Ip,
+                    result: TraceResult::Hit,
+                });
+                return finish_trace(
+                    self.generation,
+                    flow,
+                    matches,
+                    1,
+                    1,
+                    Some(0),
+                    TraceStage::Ip,
+                    outbound,
+                );
+            }
+        }
+
         if let Some(domain) = query.domain {
             let domain = domain.trim_end_matches('.').to_ascii_lowercase();
             let mut indices: Vec<usize> = Vec::new();
@@ -518,6 +570,11 @@ impl Router {
                 }
             }
 
+            for (index, expressions) in &self.patterns {
+                if expressions.is_match(&domain) {
+                    indices.push(*index);
+                }
+            }
             indices.sort_unstable();
             indices.dedup();
             candidates += indices.len();
@@ -534,29 +591,24 @@ impl Router {
                     continue;
                 }
                 rules_checked += 1;
-                let matched = domain_matches(&compiled.rule, &domain);
+                // Each index above already proves a domain match. The first
+                // candidate passing the remaining gates wins in rule order.
                 matches.push(TraceMatch {
                     rule: index,
                     outbound: compiled.rule.outbound.clone(),
                     stage: TraceStage::Domain,
-                    result: if matched {
-                        TraceResult::Hit
-                    } else {
-                        TraceResult::Miss
-                    },
+                    result: TraceResult::Hit,
                 });
-                if matched {
-                    return finish_trace(
-                        self.generation,
-                        flow,
-                        matches,
-                        candidates,
-                        rules_checked,
-                        Some(index),
-                        TraceStage::Domain,
-                        compiled.rule.outbound.clone(),
-                    );
-                }
+                return finish_trace(
+                    self.generation,
+                    flow,
+                    matches,
+                    candidates,
+                    rules_checked,
+                    Some(index),
+                    TraceStage::Domain,
+                    compiled.rule.outbound.clone(),
+                );
             }
         }
 
@@ -575,7 +627,7 @@ impl Router {
                 rules_checked += 1;
                 let matched = if compiled.cidrs.is_empty() {
                     // A rule with no matchers at all is a catch-all.
-                    !compiled.rule.has_domain_matchers()
+                    !compiled.rule.has_destination_matchers()
                 } else {
                     compiled.cidrs.iter().any(|cidr| cidr.contains(&ip))
                 };
@@ -618,7 +670,7 @@ impl Router {
                     continue;
                 }
                 rules_checked += 1;
-                let matched = compiled.cidrs.is_empty() && !compiled.rule.has_domain_matchers();
+                let matched = !compiled.rule.has_destination_matchers();
                 matches.push(TraceMatch {
                     rule: index,
                     outbound: compiled.rule.outbound.clone(),
@@ -730,25 +782,6 @@ fn parent_suffixes(domain: &str) -> Vec<String> {
         }
     }
     suffixes
-}
-
-fn domain_matches(rule: &Rule, domain: &str) -> bool {
-    if rule
-        .domains
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(domain))
-    {
-        return true;
-    }
-    if rule.domain_suffixes.iter().any(|suffix| {
-        let suffix = suffix.trim_start_matches('.').to_ascii_lowercase();
-        !suffix.is_empty() && (domain == suffix || domain.ends_with(&format!(".{suffix}")))
-    }) {
-        return true;
-    }
-    rule.domain_keywords
-        .iter()
-        .any(|keyword| domain.contains(&keyword.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -914,6 +947,22 @@ mod tests {
         .expect("compiles");
         let query = Query::ip("2001:db8::1".parse().expect("fixture"), 443, Network::Tcp);
         assert_eq!(router.decide(&query).outbound, "direct");
+    }
+
+    #[test]
+    fn a_domain_list_used_as_geoip_does_not_match_unrelated_traffic() {
+        let mut catalog = RuleSetCatalog::new();
+        catalog
+            .insert_domain_list("names", "example.test", "test")
+            .expect("domains");
+        let router = Router::compile_with_catalog(
+            &[Rule::new("direct").with_geoips(&["names"])],
+            "proxy",
+            &catalog,
+        )
+        .expect("compile");
+        let query = Query::ip([192, 0, 2, 1].into(), 443, Network::Tcp);
+        assert_eq!(router.decide(&query).outbound, "proxy");
     }
 
     #[test]

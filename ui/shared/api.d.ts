@@ -486,6 +486,30 @@ export interface components {
             /** @description One line a human can act on. */
             message: string;
         };
+        /** @description Upload and download byte totals for one outcome. */
+        FlowByteTotals: {
+            /**
+             * Format: int64
+             * @description Downloaded bytes.
+             */
+            down?: number;
+            /**
+             * Format: int64
+             * @description Uploaded bytes.
+             */
+            up?: number;
+        };
+        /** @description Session byte totals split by route decision. */
+        FlowSessionBytes: {
+            /** @description Blocked flows always carry zero bytes. */
+            blocked?: components["schemas"]["FlowByteTotals"];
+            /** @description Bytes carried by direct flows. */
+            direct?: components["schemas"]["FlowByteTotals"];
+            /** @description Bytes carried by proxy/tunnel flows. */
+            proxy?: components["schemas"]["FlowByteTotals"];
+            /** @description Bytes whose route decision could not be attributed. */
+            unknown?: components["schemas"]["FlowByteTotals"];
+        };
         /** @description A configuration generation. */
         GenerationView: {
             /**
@@ -940,6 +964,11 @@ export interface components {
          * @enum {string}
          */
         ServerProbeHealth: "unmonitored" | "pending" | "healthy" | "unreachable" | "stale";
+        /**
+         * @description A non-blocking DNS finding from the last connection attempt.
+         * @enum {string}
+         */
+        StartupDnsWarning: "no_usable_answer" | "some_names_unresolved" | "unexpected_address";
         /** @description Current daemon state. */
         StatusResponse: {
             /**
@@ -979,13 +1008,19 @@ export interface components {
             post_quantum?: components["schemas"]["PostQuantumStatus"] | null;
             /** @description Active profile name, when any. */
             profile?: string | null;
+            /** @description The firewall is held for an in-progress or failed profile switch. */
+            profile_switch_guard?: boolean | null;
+            /** @description The daemon intends to resume the interrupted tunnel automatically. */
+            reconnect_pending?: boolean | null;
             /** @description Local resolver identity, when bound. */
             resolver?: string | null;
+            session_bytes_by_decision?: components["schemas"]["FlowSessionBytes"] | null;
             /**
              * Format: int64
              * @description Unix seconds when the current state began.
              */
             since?: number | null;
+            startup_dns_warning?: components["schemas"]["StartupDnsWarning"] | null;
             /** @description Current startup operation, present only while the daemon is starting. */
             startup_stage?: string | null;
             /** @description Lifecycle state: `idle`, `starting`, `active`, `stopping` or `error`. */

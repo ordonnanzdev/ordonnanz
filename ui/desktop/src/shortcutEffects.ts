@@ -8,6 +8,7 @@ export interface ShortcutElementLike {
   disabled?: boolean;
   getAttribute?: (name: string) => string | null;
   hasAttribute?: (name: string) => boolean;
+  matches?: (selector: string) => boolean;
   setAttribute?: (name: string, value: string) => void;
   removeAttribute?: (name: string) => void;
   click?: () => void;
@@ -15,6 +16,7 @@ export interface ShortcutElementLike {
   scrollIntoView?: (options?: { block?: string; inline?: string; behavior?: string }) => void;
   classList?: { add?: (...tokens: string[]) => void; remove?: (...tokens: string[]) => void };
   contains?: (other: unknown) => boolean;
+  getClientRects?: () => { length: number };
   getBoundingClientRect?: () => {
     left: number;
     top: number;
@@ -41,32 +43,36 @@ const defaultDocument = (): ShortcutDocumentLike | null =>
 export const shortcutTargetSelector = (target: string): string =>
   `[${SHORTCUT_TARGET_ATTRIBUTE}="${target.replace(/["\\]/g, "\\$&")}"]`;
 
-export const findShortcutTarget = (
-  target: string,
-  doc: ShortcutDocumentLike | null = defaultDocument(),
-): ShortcutElementLike | null => {
-  if (!doc || typeof doc.querySelector !== "function") return null;
-  try {
-    return doc.querySelector(shortcutTargetSelector(target));
-  } catch {
-    return null;
-  }
+const visibleShortcutElements = (
+  doc: Pick<ShortcutDocumentLike, "querySelector" | "querySelectorAll"> | null,
+  selector: string,
+): ShortcutElementLike[] => {
+  if (!doc) return [];
+  const matches = doc.querySelectorAll?.(selector) ?? [doc.querySelector(selector)];
+  return Array.from(matches).filter((element): element is ShortcutElementLike => {
+    if (!element || element.getClientRects?.().length === 0 || element.matches?.("[inert], [inert] *")) return false;
+    return typeof Element === "undefined" || !(element instanceof Element) ||
+      getComputedStyle(element).visibility === "visible";
+  });
 };
 
 export const findOpenShortcutDialog = (
   doc: ShortcutDocumentLike | null = defaultDocument(),
+): ShortcutElementLike | null => visibleShortcutElements(doc, OPEN_DIALOG_SELECTOR).at(-1) ?? null;
+
+export const findShortcutTarget = (
+  target: string,
+  doc: ShortcutDocumentLike | null = defaultDocument(),
 ): ShortcutElementLike | null => {
-  if (!doc || typeof doc.querySelector !== "function") return null;
-  try {
-    return doc.querySelector(OPEN_DIALOG_SELECTOR);
-  } catch {
-    return null;
-  }
+  const dialog = findOpenShortcutDialog(doc);
+  return visibleShortcutElements(doc, shortcutTargetSelector(target)).find((element) =>
+    (!dialog || dialog === element || dialog.contains?.(element)) &&
+    !element.disabled && !element.matches?.(":disabled") && element.getAttribute?.("aria-disabled") !== "true"
+  ) ?? null;
 };
 
 /**
- * Execute a page shortcut against its target element. When a modal dialog is open, only
- * targets inside that dialog are allowed so page shortcuts never mutate the background.
+ * Execute a page shortcut against a visible, enabled target in the topmost dialog or page.
  */
 export const executeShortcutEffect = (
   action: Pick<ShortcutActionDefinition, "target" | "effect">,
@@ -75,10 +81,6 @@ export const executeShortcutEffect = (
   if (!action.target) return false;
   const element = findShortcutTarget(action.target, doc);
   if (!element) return false;
-  if (element.disabled) return false;
-  if (element.getAttribute?.("aria-disabled") === "true") return false;
-  const dialog = findOpenShortcutDialog(doc);
-  if (dialog && dialog !== element && !dialog.contains?.(element)) return false;
   const effect = action.effect ?? "click";
   if (effect === "focus") {
     element.focus?.({ preventScroll: true });
@@ -98,8 +100,10 @@ export const executeShortcutEffect = (
       typeof element.setAttribute === "function"
     );
   }
-  element.click?.();
-  return typeof element.click === "function";
+  if (!element.click) return false;
+  element.focus?.();
+  element.click();
+  return true;
 };
 
 const ELEMENT_HINT_KEY_POOL =
@@ -182,15 +186,17 @@ export const openElementHints = (doc: HintDocument | null = null): (() => void) 
     ?? targetDocument.body
     ?? null;
   if (!root) return () => undefined;
-  const all = Array.from(
-    targetDocument.querySelectorAll(ELEMENT_HINT_SELECTOR),
-  ) as HintElement[];
+  const all = visibleShortcutElements(targetDocument, ELEMENT_HINT_SELECTOR) as HintElement[];
   const targets = all.filter((element) => {
     if (element.closest?.("[data-shortcut-hints-ignore], [data-shortcut-hints-overlay]")) {
       return false;
     }
     const rect = element.getBoundingClientRect?.();
-    return !rect || rect.width > 0 || rect.height > 0;
+    if (!rect) return true;
+    return rect.width > 0 && rect.height > 0 &&
+      (typeof window === "undefined" || (
+        rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth
+      ));
   });
   if (targets.length === 0) return () => undefined;
   const keys = elementHintKeys(targets.length);
@@ -203,8 +209,11 @@ export const openElementHints = (doc: HintDocument | null = null): (() => void) 
       cleanupCallbacks.pop()?.();
     }
     overlay.remove?.();
-    for (const element of targets) {
+    for (const { element, key, previousShortcut } of entries) {
       element.removeAttribute?.("data-element-hint");
+      if (element.getAttribute?.("aria-keyshortcuts") !== key) continue;
+      if (previousShortcut === null) element.removeAttribute?.("aria-keyshortcuts");
+      else element.setAttribute?.("aria-keyshortcuts", previousShortcut);
     }
   };
   const overlay = targetDocument.createElement("div");
@@ -214,24 +223,26 @@ export const openElementHints = (doc: HintDocument | null = null): (() => void) 
   const status = targetDocument.createElement("div");
   status.className = "element-hints-status";
   status.setAttribute?.("role", "status");
-  status.textContent = `Element shortcuts active for ${targets.length} controls. Press a shown key to use a control, or Escape to cancel.`;
+  status.textContent = `Element shortcuts active for ${keys.length} controls. Press a shown key to use a control, or Escape to cancel.`;
   overlay.appendChild?.(status);
-  const entries = targets.map((element, index) => {
-    const key = keys[index] ?? "";
-    const label = describeElementHintTarget(element);
+  const entries = keys.map((key, index) => {
+    const element = targets[index];
+    const previousShortcut = element.getAttribute?.("aria-keyshortcuts") ?? null;
     const badge = targetDocument.createElement("span");
     badge.className = "element-hint-badge";
     badge.setAttribute?.("aria-hidden", "true");
     badge.textContent = key;
     const rect = element.getBoundingClientRect?.();
-    if (rect && badge.style) {
-      badge.style.left = `${Math.max(4, rect.left + rect.width / 2)}px`;
-      badge.style.top = `${Math.max(4, rect.top)}px`;
+    if (rect && badge.style && typeof window !== "undefined") {
+      const left = Math.max(0, rect.left);
+      const top = Math.max(0, rect.top);
+      badge.style.left = `${(left + Math.min(rect.right, window.innerWidth)) / 2}px`;
+      badge.style.top = `${(top + Math.min(rect.bottom, window.innerHeight)) / 2}px`;
     }
     overlay.appendChild?.(badge);
     element.setAttribute?.("data-element-hint", key);
     element.setAttribute?.("aria-keyshortcuts", key);
-    return { key, label, element };
+    return { key, element, previousShortcut };
   });
   targetDocument.body.appendChild(overlay);
   const onKeyDown = (event: unknown) => {
@@ -267,6 +278,7 @@ export const openElementHints = (doc: HintDocument | null = null): (() => void) 
       element.focus?.({ preventScroll: false });
     } else {
       element.scrollIntoView?.({ block: "nearest" });
+      element.focus?.({ preventScroll: true });
       element.click?.();
     }
   };

@@ -63,7 +63,7 @@ describe("subscriptions panel inside profiles", () => {
     expect(html).toContain("p-1");
     expect(html).toContain("exclude: skip");
     expect(html).toContain("Add subscription");
-    expect(html).toContain("Allow private/loopback destinations");
+    expect(html).toContain("Allow local subscription servers");
     expect(html).toContain("Stored only in owner-only daemon state");
     expect(html).toContain("creates its own group and fetches profiles");
   });

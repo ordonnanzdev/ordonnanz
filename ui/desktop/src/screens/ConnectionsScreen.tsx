@@ -17,6 +17,8 @@ import { Badge, Button, EmptyState, ErrorBanner, KeyValue, Panel, SelectField, T
 import { TruncatedText } from "../components/TruncatedText";
 import { describeFailure } from "./SettingsScreen";
 import { shouldPoll } from "../polling";
+import { currentPlatform, type DesktopPlatform } from "../platform";
+import { connectionRecommendations } from "../connectionRecommendations";
 import {
   describeFlowFilters,
   filterFlows,
@@ -52,34 +54,28 @@ export const OUTCOME_ORDER: OutcomeKey[] = ["direct", "proxy", "blocked", "pendi
 
 interface OutcomeCopy {
   label: string;
-  tone: "success" | "info" | "danger" | "warning" | "neutral";
   explanation: string;
 }
 
 export const OUTCOME_COPY: Record<OutcomeKey, OutcomeCopy> = {
   direct: {
     label: "Direct",
-    tone: "success",
     explanation: "Bypasses the tunnel or proxy outbound and leaves directly.",
   },
   proxy: {
     label: "Proxy",
-    tone: "info",
     explanation: "Routed through the active proxy or tunnel outbound.",
   },
   blocked: {
     label: "Blocked",
-    tone: "danger",
     explanation: "Rejected by a routing rule before any data is forwarded, so bytes stay zero.",
   },
   pending: {
     label: "Pending",
-    tone: "warning",
     explanation: "Waiting for a routing decision; this attempt is not classified yet.",
   },
   unknown: {
     label: "Unknown",
-    tone: "neutral",
     explanation: "Ended before a route decision was observed; the daemon never guesses.",
   },
 };
@@ -235,6 +231,7 @@ export const closeReasonLabel = (connection: ConnectionView): string => {
 };
 
 export interface ConnectionsScreenProps {
+  platform?: DesktopPlatform;
   initialTraffic?: TrafficSnapshot;
   initialConnections?: ConnectionsResponse;
   initialUsage?: TrafficUsageResponse;
@@ -425,6 +422,7 @@ const AppUsageTable = ({ apps }: { apps: AppUsageView[] }) => {
 };
 
 export const ConnectionsScreen = ({
+  platform = currentPlatform(),
   initialTraffic,
   initialConnections,
   initialUsage,
@@ -542,6 +540,11 @@ export const ConnectionsScreen = ({
   const activeCounts = summary?.active ?? fallbackActive;
   const activeFlowCount = connectionsResponse?.total ?? traffic?.active_connections ?? 0;
   const nowSeconds = Math.floor(Date.now() / 1000);
+  const recommendations = connectionRecommendations(
+    paused || stale || error ? [] : [...connections, ...recent],
+    platform,
+    nowSeconds,
+  );
 
   const selectedMonth =
     usage?.months.some((month) => month.month === monthChoice)
@@ -594,55 +597,50 @@ export const ConnectionsScreen = ({
             title="Outcome summary"
             shortcut="connections.outcomes"
             description={<span dir="auto">Live active counts and session totals split by routing decision.</span>}
-            tone="raised"
           >
             {!summary && (
               <p className="ui-field__hint" role="status" dir="auto">
                 This daemon build does not report session outcome summaries; active counts are derived from the live flow list.
               </p>
             )}
-            <div className="connections-outcomes" role="list" aria-label="Routing outcomes">
-              {OUTCOME_ORDER.map((key) => {
-                const copy = OUTCOME_COPY[key];
-                const sessionCount = summary ? summary.session[key] : null;
-                const bytes = sessionBytesForOutcome(summary?.session_bytes, key);
-                return (
-                  <article
-                    key={key}
-                    className={"connection-outcome connection-outcome--" + key}
-                    role="listitem"
-                    aria-label={copy.label + " outcomes"}
-                  >
-                    <header className="connection-outcome__header">
-                      <Badge tone={copy.tone}>{copy.label}</Badge>
-                    </header>
-                    <dl className="connection-outcome__stats">
-                      <div>
-                        <dt>Active now</dt>
-                        <dd dir="ltr">{formatNumber(activeCounts[key])}</dd>
-                      </div>
-                      <div>
-                        <dt>Session flows</dt>
-                        <dd dir="ltr">
-                          {sessionCount === null ? "Not reported" : formatNumber(sessionCount)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>Session bytes</dt>
-                        <dd dir="ltr">
-                          {key === "pending"
-                            ? "Included in Unknown"
-                            : bytes === null
-                              ? "Not reported"
-                              : "↑ " + formatBytes(bytes.up) + " · ↓ " + formatBytes(bytes.down)}
-                        </dd>
-                      </div>
-                    </dl>
-                    <p className="ui-field__hint" dir="auto">{copy.explanation}</p>
-                  </article>
-                );
-              })}
-            </div>
+            <table className="connections-outcomes">
+              <caption className="ui-visually-hidden">Routing outcomes</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Decision</th>
+                  <th scope="col">Active now</th>
+                  <th scope="col">Session flows</th>
+                  <th scope="col">Session bytes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {OUTCOME_ORDER.map((key) => {
+                  const { label, explanation } = OUTCOME_COPY[key];
+                  const sessionCount = summary ? summary.session[key] : null;
+                  const bytes = sessionBytesForOutcome(summary?.session_bytes, key);
+                  return (
+                    <tr key={key}>
+                      <th scope="row">
+                        {label}
+                        <span className="connections-outcomes__note" dir="auto">{explanation}</span>
+                      </th>
+                      <td><bdi>{formatNumber(activeCounts[key])}</bdi></td>
+                      <td>
+                        {sessionCount === null ? "Not reported" : <bdi>{formatNumber(sessionCount)}</bdi>}
+                      </td>
+                      <td>
+                        {key === "pending" ? "Included in Unknown" : bytes === null ? "Not reported" : (
+                          <span className="connections-outcomes__bytes" dir="ltr">
+                            <span><span className="ui-visually-hidden">Uploaded </span><span aria-hidden="true">↑ </span>{formatBytes(bytes.up)}</span>
+                            <span><span className="ui-visually-hidden">Downloaded </span><span aria-hidden="true">↓ </span>{formatBytes(bytes.down)}</span>
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </Panel>
 
           <div className="connections-metrics">
@@ -821,7 +819,7 @@ export const ConnectionsScreen = ({
               <EmptyState
                 title="No connections match the filter"
                 description={<span dir="auto">Active filters: {filterDescription}. Clear the filter or reset to see all active flows.</span>}
-                action={<Button size="sm" shortcut="connections.reset" onClick={resetFilters}>Reset filters</Button>}
+                action={<Button size="sm" onClick={resetFilters}>Reset filters</Button>}
               />
             ) : (
               <>
@@ -853,7 +851,7 @@ export const ConnectionsScreen = ({
               <EmptyState
                 title="No recent flows match the filter"
                 description={<span dir="auto">Active filters: {filterDescription}. Clear the filter or reset to see all recent flows.</span>}
-                action={<Button size="sm" shortcut="connections.reset" onClick={resetFilters}>Reset filters</Button>}
+                action={<Button size="sm" onClick={resetFilters}>Reset filters</Button>}
               />
             ) : (
               <>
@@ -861,6 +859,43 @@ export const ConnectionsScreen = ({
                   Showing {formatNumber(visibleRecent.length)} of {formatNumber(recent.length)} recent flows.
                 </p>
                 <FlowRows flows={visibleRecent} nowSeconds={nowSeconds} includeReason />
+              </>
+            )}
+          </Panel>
+
+          <Panel title="Recommendations" tone="raised">
+            {paused || stale || error ? (
+              <p>{paused ? "Resume" : "Refresh"} Connections to check for recent Direct traffic.</p>
+            ) : (
+              <>
+                {recommendations.verified.length > 0 ? (
+                  <>
+                    <ul className="connection-recommendations">
+                      {recommendations.verified.map(({ service, host, destination, transport }) => (
+                        <li key={service}>
+                          <strong>{service}</strong>
+                          <p>
+                            Recent Direct traffic sent and received data for <bdi>{host || destination}</bdi>
+                            {host && <span> (<bdi>{destination}</bdi>)</span>} over {transport.toUpperCase()}.
+                            {" "}If you choose Direct in Routing Core, limit the rule to this destination and transport.
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="ui-field__hint">
+                      Direct uses your regular connection outside the VPN. Reachability can vary by destination and network.
+                    </p>
+                  </>
+                ) : (
+                  <p>No recent two-way Direct traffic was verified for a recognized torrent app or update destination.</p>
+                )}
+                {recommendations.torrentDetected && (
+                  <p className="ui-field__hint">
+                    Some VPN servers block torrent traffic. Some providers allow it only on designated servers.
+                    To keep your public IP hidden from peers, use a VPN server that allows peer-to-peer traffic.
+                    Peers can see your public IP on Direct.
+                  </p>
+                )}
               </>
             )}
           </Panel>

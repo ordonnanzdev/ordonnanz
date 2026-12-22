@@ -6,6 +6,7 @@ import { useI18n } from "../i18n";
 import {
   profilesApi,
   settingsApi,
+  statusApi,
   type SettingsBackup,
   type SettingsBackupDocument,
   type EncryptedSettingsBackup,
@@ -25,7 +26,7 @@ import {
 } from "../shortcuts";
 import { ShortcutRecorder } from "../components/ShortcutRecorder";
 import type { ProfileView } from "../bridge/types";
-import { nativeChooseWidgetIcon } from "../bridge/client";
+import { nativeChooseWidgetIcon, nativeInstallTunHelper, previousMacVersion } from "../bridge/client";
 import { applyWindowBehavior } from "../lifecycle";
 import { currentPlatform, type DesktopPlatform } from "../platform";
 import { preferencesFromAppearance } from "../themeRuntime";
@@ -98,6 +99,7 @@ export const SETTINGS_SECTION_BUTTONS = [
   { id: "settings-appearance", label: "Appearance" },
   { id: "settings-shortcuts", label: "Shortcuts" },
   { id: "settings-window", label: "Window and tray" },
+  { id: "settings-connection-protection", label: "Connection protection" },
   { id: "settings-language", label: "Language" },
   { id: "settings-native-surfaces", label: "macOS widgets & controls" },
   { id: "settings-linux", label: "Linux desktop" },
@@ -114,7 +116,8 @@ export const settingsSectionsForPlatform = (
   SETTINGS_SECTION_BUTTONS.filter(
     (section) =>
       (section.id !== "settings-native-surfaces" || platform === "macos")
-      && (section.id !== "settings-linux" || platform === "linux"),
+      && (section.id !== "settings-linux" || platform === "linux")
+      && (section.id !== "settings-connection-protection" || platform === "macos" || platform === "linux" || platform === "windows"),
   );
 
 export type BackupSectionKey = (typeof BACKUP_SECTION_KEYS)[number];
@@ -235,12 +238,25 @@ export const SettingsScreen = ({
   const availableBackupSections = backupSectionsForPlatform(platform);
   const tipPages = tipPagesForPlatform(platform);
   const [saved, setSaved] = useState<SettingsDocument | null>(initial?.settings ?? null);
+  const [killSwitchSupported, setKillSwitchSupported] = useState(
+    initial?.capabilities.some(({ key, supported }) => key === "connection.kill_switch" && supported) ?? false,
+  );
   const [draft, setDraft] = useState<SettingsDocument | null>(initial?.settings ?? null);
   const [profiles, setProfiles] = useState<ProfileView[]>([]);
   const [loading, setLoading] = useState(!initial);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [previousVersion, setPreviousVersion] = useState<boolean | null>(null);
+  const [confirmRemoval, setConfirmRemoval] = useState(false);
+  useEffect(() => {
+    if (platform !== "macos") return;
+    let active = true;
+    previousMacVersion(false)
+      .then((exists) => { if (active) setPreviousVersion(exists); })
+      .catch(() => { if (active) setPreviousVersion(null); });
+    return () => { active = false; };
+  }, [platform]);
   const [backupText, setBackupText] = useState("");
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupSections, setBackupSections] = useState<string[]>(() => [
@@ -317,6 +333,7 @@ export const SettingsScreen = ({
       .then((response) => {
         if (!alive) return;
         setSaved(response.settings);
+        setKillSwitchSupported(response.capabilities.some(({ key, supported }) => key === "connection.kill_switch" && supported));
         setDraft(response.settings);
         setLoading(false);
         applyRuntime(response.settings);
@@ -375,6 +392,13 @@ export const SettingsScreen = ({
     setSaving(true);
     setError(null);
     try {
+      if (platform === "macos" && Boolean(saved?.connection.kill_switch) !== Boolean(draft.connection.kill_switch)) {
+        const status = await statusApi.status();
+        if (status.state !== "idle" && status.state !== "error") {
+          throw new Error("Disconnect before changing the kill switch.");
+        }
+        await nativeInstallTunHelper();
+      }
       const response = await settingsApi.update(draft);
       setSaved(response.settings);
       setDraft(response.settings);
@@ -888,7 +912,7 @@ export const SettingsScreen = ({
                 <Panel
                   id="settings-window"
                   title={t("settings.windowTray")}
-                  description="Window and tray behavior when you close, minimize or start the app."
+                  description="Window, tray, and connection recovery preferences."
                 >
           <div className="settings-fields">
             <Switch
@@ -903,11 +927,56 @@ export const SettingsScreen = ({
               label="Start minimized to tray"
               hint="Start without showing the window; open it later from the tray/menu-bar icon."
             />
+            {platform === "macos" && (
+              <SelectField
+                label="Show in Dock"
+                value={draft.window.dock_visibility ?? "always"}
+                onChange={(event) => {
+                  const mode = event.target.value;
+                  update((next) => {
+                    if (mode === "when_visible" || mode === "never") next.window.dock_visibility = mode;
+                    else delete next.window.dock_visibility;
+                  });
+                }}
+                hint="Use the menu bar icon to reopen ordonnanz. Hiding the Dock icon also removes the app from Command-Tab. Turn on Close to tray to keep running when you close the window."
+              >
+                <option value="always">Always</option>
+                <option value="when_visible">Only when the window is visible</option>
+                <option value="never">Never</option>
+              </SelectField>
+            )}
+            <Switch
+              checked={draft.connection.reconnect_on_network_change ?? true}
+              onChange={(checked) => update((next) => {
+                next.connection.reconnect_on_network_change = checked;
+              })}
+              label="Reconnect after a network interruption"
+              hint="With a helper-based TUN connection, the core waits for your network to return and reconnects the selected profile. Disconnect stops retries."
+            />
           </div>
           <p className="ui-field__hint" role="note">
-            Background core behavior and reconnect options are on the Core page so daemon
-            settings live together.
+            You can manage background core behavior and reconnect on app launch on the Core page.
           </p>
+          {platform === "macos" && (
+            <div className="settings-fields">
+              <strong>Previous Mac version</strong>
+              <p className="ui-field__hint">
+                {previousVersion === false ? "No previous version is stored." :
+                  "The installer keeps one archive outside Applications. Deleting it leaves your current app, profiles and connection unchanged."}
+              </p>
+              {previousVersion !== false && (
+                <div className="settings-backup-actions">
+                  {confirmRemoval && <Button size="sm" onClick={() => setConfirmRemoval(false)}>Cancel</Button>}
+                  <Button size="sm" variant="danger" onClick={() => {
+                    if (!confirmRemoval) { setConfirmRemoval(true); return; }
+                    setConfirmRemoval(false);
+                    void previousMacVersion(true).then(setPreviousVersion)
+                      .catch((failure) => setError(describeFailure(failure)));
+                  }}>{confirmRemoval ? "Permanently delete archive" : "Delete previous version"}</Button>
+                </div>
+              )}
+            </div>
+          )}
                 </Panel>
               ),
             },
@@ -976,7 +1045,7 @@ export const SettingsScreen = ({
               value={draft.native_surfaces.refresh_minutes}
               disabled={saving}
               onChange={(event) => update((next) => { next.native_surfaces.refresh_minutes = Number(event.target.value); })}
-              hint="How often the desktop widget refreshes while nothing changes. The app still updates it immediately when the connection changes; macOS may delay refreshes to save power."
+              hint="While connected, ordonnanz samples traffic every second. This interval sets the next automatic widget check. macOS may delay it. Click the circular arrow on the widget to refresh without changing your VPN."
             >
               <option value={5}>Every 5 minutes</option>
               <option value={15}>Every 15 minutes</option>
@@ -1026,6 +1095,40 @@ export const SettingsScreen = ({
               ),
             },
             {
+              id: "settings-connection-protection",
+              label: "Connection protection",
+              content: (
+                <Panel id="settings-connection-protection" title="Connection protection"
+                  description="Protect the system’s internet connection when the VPN is unavailable.">
+                  <Switch
+                    checked={draft.connection.private_direct ?? true}
+                    onChange={(checked) => update((next) => {
+                      next.connection.private_direct = checked;
+                    })}
+                    disabled={saving}
+                    showState
+                    label="Route private networks directly"
+                    hint="Reach local devices and private hostnames outside the VPN. Turn this off to use your own routing rules. Save and reconnect to apply."
+                  />
+                  <Switch
+                    checked={draft.connection.kill_switch ?? false}
+                    onChange={(checked) => update((next) => {
+                      next.connection.kill_switch = checked;
+                    })}
+                    disabled={saving || !killSwitchSupported || (!draft.connection.kill_switch && !["tun", "tun+system-proxy", "tun+local-proxy"].includes(draft.connection.mode))}
+                    showState
+                    label="Kill switch"
+                    hint="Blocks direct internet when the VPN is unavailable or disconnected. Turn it off and save to restore normal access while disconnected."
+                  />
+                  <p className="ui-field__hint">
+                    {killSwitchSupported
+                      ? "Use a helper-based TUN connection. Disconnect before changing protection, then select Save."
+                      : "The running Core needs a compatible TUN helper for this control. Check Core and Permissions."}
+                  </p>
+                </Panel>
+              ),
+            },
+            {
               id: "settings-linux",
               label: "Linux desktop",
               shortcut: "settings.tab.linux",
@@ -1033,7 +1136,7 @@ export const SettingsScreen = ({
                 <Panel
                   id="settings-linux"
                   title={t("settings.linuxDesktop")}
-                  description="Optional compatibility preferences for the Linux desktop. Linux connections normally work without changing anything here."
+                  description="Linux connection protection and desktop compatibility."
                 >
                   <Switch
                     checked={draft.connection.linux_networkmanager_connectivity_workaround}
@@ -1240,18 +1343,18 @@ export const SettingsScreen = ({
                   </p>
                   <div className="settings-backup-actions">
                     <Button
-                      variant="primary"
-                      shortcut="settings.onboarding-start"
-                      onClick={() => onStartOnboarding?.()}
-                    >
-                      {onboardingState === "pending" ? "Start onboarding now" : "Run onboarding again"}
-                    </Button>
-                    <Button
                       variant="ghost"
                       shortcut="settings.onboarding-skip"
                       onClick={skipOnboarding}
                     >
                       Skip onboarding
+                    </Button>
+                    <Button
+                      variant="primary"
+                      shortcut="settings.onboarding-start"
+                      onClick={() => onStartOnboarding?.()}
+                    >
+                      {onboardingState === "pending" ? "Start onboarding now" : "Run onboarding again"}
                     </Button>
                   </div>
                 </Panel>

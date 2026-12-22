@@ -14,6 +14,7 @@ import {
   buildConnectionTestRequest,
   connectionHeadline,
   connectionPhase,
+  reconcileCleanupError,
   preferredConnectionProfile,
 } from "./ConnectionScreen";
 
@@ -47,12 +48,28 @@ const renderInMode = (
 const render = (props: Parameters<typeof ConnectionScreen>[0]) => renderInMode(props, "advanced");
 
 describe("connection control and status experience", () => {
+  it("clears only recovered cleanup errors on a fresh status", () => {
+    const pending = "Tunnel cleanup could not be confirmed. The core will retry automatically.";
+    for (const code of ["ETUNNELCLEANUP", "EBUSY"]) {
+      const error = `${code}: ${pending}`;
+      expect(reconcileCleanupError(error, { ...idle, state: "stopping" })).toBe(error);
+      expect(reconcileCleanupError(error, { ...active, last_exit_reason: pending })).toBe(error);
+      expect(reconcileCleanupError(error, idle)).toBe(error);
+      expect(reconcileCleanupError(error, active)).toBeNull();
+      for (const last_exit_reason of ["down requested", "forced down", "Tunnel cleanup confirmed after automatic recovery"]) {
+        expect(reconcileCleanupError(error, { ...idle, last_exit_reason })).toBeNull();
+      }
+    }
+    expect(reconcileCleanupError("EBUSY: Profile locked", active)).toBe("EBUSY: Profile locked");
+  });
+
   it("maps phases and headlines", () => {
     expect(connectionPhase(idle, null)).toBe("idle");
     expect(connectionPhase(idle, "up")).toBe("starting");
     expect(connectionPhase({ ...idle, state: "starting" }, null)).toBe("starting");
     expect(connectionPhase({ ...idle, state: "starting" }, "down")).toBe("stopping");
     expect(connectionPhase(active, "down")).toBe("stopping");
+    expect(connectionPhase(active, "recover")).toBe("stopping");
     expect(connectionPhase({ ...active, state: "stopping" }, null)).toBe("stopping");
     expect(connectionPhase({ ...idle, state: "error" }, null)).toBe("error");
     expect(connectionHeadline("active")).toBe("Connected");
@@ -93,7 +110,10 @@ describe("connection control and status experience", () => {
       const html = render({ initialStatus, initialProfiles: profiles });
       expect(html.indexOf("Profile test URL")).toBeGreaterThan(html.indexOf('data-shortcut="connection.power"'));
       expect(html).toMatch(/<button(?![^>]*disabled)[^>]*><span>Test URL &amp; ping/);
-      expect(html).toContain("Test through <bdi>work</bdi>");
+      expect(html).toContain("Test <bdi>work</bdi>");
+      if (initialStatus.state === "active") {
+        expect(html).toContain("Choose how to reach the profile server");
+      }
     }
     for (const state of ["starting", "stopping", "idle"]) {
       const html = render({ initialStatus: { ...idle, state }, initialProfiles: state === "idle" ? [] : profiles });
@@ -176,12 +196,40 @@ describe("connection control and status experience", () => {
     expect(html).toContain("Linux helper");
   });
 
+  it("offers Disconnect while waiting to reconnect", () => {
+    const html = render({
+      initialStatus: {
+        ...idle,
+        state: "error",
+        profile: "work",
+        reconnect_pending: true,
+        last_exit_reason: "Waiting for DNS to resolve the VPN server",
+      },
+      initialProfiles: profiles,
+    });
+    expect(html).toContain("Reconnecting automatically");
+    expect(html).toContain("Waiting for DNS to resolve the VPN server");
+    expect(html).toMatch(/data-shortcut="connection.power"><span>Disconnect<\/span><\/button>/);
+    expect(html).toMatch(/<button(?![^>]*disabled)[^>]*><span>Emergency recovery/);
+  });
+
+  it.each(["Macintosh", "Windows NT 10.0", "X11; Linux x86_64"])(
+    "keeps emergency recovery available in each connection phase on %s",
+    (userAgent) => {
+      vi.stubGlobal("navigator", { userAgent });
+      for (const state of ["idle", "starting", "active", "stopping", "error"] as const) {
+        const html = render({ initialStatus: { ...active, state }, initialProfiles: profiles });
+        expect(html).toMatch(/<button(?![^>]*disabled)[^>]*><span>Emergency recovery/);
+      }
+    },
+  );
+
   it("shows real startup work and elapsed time without claiming the profile is active", () => {
     for (const [startup_stage, label] of [
       ["server", "Resolving the VPN server"],
       ["routes", "Installing tunnel routes"],
       ["resolver", "Starting the local DNS resolver"],
-      ["readiness", "Checking the VPN server and DNS"],
+      ["readiness", "Checking the VPN connection"],
       ["dns_reply", "Waiting for a DNS answer"],
       ["server_reply", "Waiting for the VPN server"],
       ["invariants", "Checking tunnel safeguards"],
@@ -356,9 +404,11 @@ describe("connection control and status experience", () => {
   it("shows live traffic metrics in Basic UI mode while active", () => {
     const html = renderInMode(
       {
-        initialStatus: active,
-        initialTraffic: {
-          proxy: { up: 256, down: 2048 }, direct: { up: 512, down: 1024 }, blocked: { up: 0, down: 0 },
+        initialStatus: {
+          ...active,
+          session_bytes_by_decision: {
+            proxy: { up: 256, down: 2048 }, direct: { up: 512, down: 1024 }, blocked: { up: 0, down: 0 },
+          },
         },
         initialProfiles: profiles,
         initialProxy: {
@@ -377,6 +427,46 @@ describe("connection control and status experience", () => {
     expect(html).not.toContain("Quick actions");
     expect(html).toContain("Refresh");
     expect(html).not.toContain("Backend readiness");
+  });
+
+  it("keeps Connected visible alongside startup DNS warnings", () => {
+    const unresolved = renderInMode(
+      { initialStatus: { ...active, startup_dns_warning: "no_usable_answer" } }, "basic",
+    );
+    expect(unresolved).toContain(">Connected<");
+    expect(unresolved).toContain("DNS warning");
+    expect(unresolved).toContain("Websites may fail to open by name");
+
+    const partial = render({
+      initialStatus: { ...active, startup_dns_warning: "some_names_unresolved" },
+    });
+    expect(partial).toContain(">Connected<");
+    expect(partial).toContain("Your provider may filter those names");
+
+    const suspicious = render({
+      initialStatus: { ...active, startup_dns_warning: "unexpected_address" },
+    });
+    expect(suspicious).toContain("filtering or a modified DNS response");
+    expect(render({ initialStatus: { ...idle, startup_dns_warning: "unexpected_address" } }))
+      .not.toContain("DNS warning");
+  });
+
+  it("keeps the most recent session's traffic visible after disconnect, including zero bytes", () => {
+    const html = render({
+      initialStatus: {
+        ...idle,
+        bytes_up: 192,
+        bytes_down: 768,
+        session_bytes_by_decision: {
+          proxy: { up: 192, down: 768 }, direct: { up: 0, down: 0 }, blocked: { up: 0, down: 0 },
+        },
+      },
+    });
+    const proxy = html.match(/<section[^>]*aria-label="Traffic Proxy"[^>]*>.*?<\/section>/)?.[0];
+    const direct = html.match(/<section[^>]*aria-label="Traffic Direct"[^>]*>.*?<\/section>/)?.[0];
+    expect(proxy).toContain("192 B");
+    expect(proxy).toContain("768 B");
+    expect(direct?.match(/>0 B</g)).toHaveLength(2);
   });
 
   it("preselects the remembered last connected profile when idle", () => {

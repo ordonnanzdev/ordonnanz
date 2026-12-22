@@ -116,12 +116,12 @@ describe("routing field hints and draft syntax checks", () => {
     expect(suggestRoutingFieldValues("ip_cidr", "10.")).toEqual(["10.0.0.0/8"]);
     expect(suggestRoutingFieldValues("ip_cidr", "192")).toContain("192.168.0.0/16");
     const geoipSuggestions = suggestRoutingFieldValues("geoip", "i");
-    expect(geoipSuggestions[0]).toBe("ir");
+    expect(geoipSuggestions[0]).toBe("geoip-ir");
     expect(geoipSuggestions).toContain("geoip-ir");
     expect(suggestRoutingFieldValues("geoip", "priv")).toContain("private");
     expect(suggestRoutingFieldValues("geoip", "microsoft")[0]).toBe("geoip-microsoft");
     expect(suggestRoutingFieldValues("geosite", "ads")).toEqual(
-      expect.arrayContaining(["category-ads-all", "category-ads", "geosite-category-ads-all"]),
+      expect.arrayContaining(["geosite-ads", "geosite-category-ads", "geosite-category-ads-all"]),
     );
     expect(suggestRoutingFieldValues("geosite", "microsoft")[0]).toBe("geosite-microsoft");
     expect(suggestRoutingFieldValues("geosite", "microsoft")).toEqual(
@@ -143,6 +143,25 @@ describe("routing field hints and draft syntax checks", () => {
     expect(ROUTING_FIELD_SUGGESTIONS.ip_cidr).toContain("10.0.0.0/8");
     expect(existingRoutingFieldValues(config, "domain_suffix")).toEqual([".ir", ".local"]);
     expect(existingRoutingFieldValues(config, "geosite")).toEqual(["category-ads-all"]);
+  });
+
+  it("accepts the managed Bypass Iran Geosite tag in the second rule", () => {
+    const bypassDraft = (hostedTag: string): JsonObject => ({
+      ...config,
+      route: {
+        rules: [
+          { outbound: "direct", domain_suffix: [".local"] },
+          { outbound: "direct", geosite: ["geosite-ir", hostedTag] },
+        ],
+        final: "proxy",
+      },
+    });
+    const checksum = "0123456789abcdef".repeat(4);
+    expect(validateRoutingConfigDraft(bypassDraft(`geosite-ir-hosted-${checksum}`))).toEqual([]);
+    for (const invalidChecksum of [checksum.slice(1), `${checksum.slice(1)}g`]) {
+      expect(validateRoutingConfigDraft(bypassDraft(`geosite-ir-hosted-${invalidChecksum}`)))
+        .toEqual([expect.objectContaining({ pointer: "/route/rules/1/geosite/1", severity: "error" })]);
+    }
   });
 
   it("reports clean documents and actionable draft syntax issues", () => {

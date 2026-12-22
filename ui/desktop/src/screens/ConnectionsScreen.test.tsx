@@ -3,7 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../theme";
-import type { ConnectionsResponse, TrafficSnapshot, TrafficUsageResponse } from "../daemonApi";
+import type { ConnectionView, ConnectionsResponse, TrafficSnapshot, TrafficUsageResponse } from "../daemonApi";
+import { connectionRecommendations } from "../connectionRecommendations";
+import type { DesktopPlatform } from "../platform";
 import {
   ConnectionsScreen,
   appDisplayName,
@@ -129,6 +131,91 @@ const render = (element: ReactElement) =>
     </ThemeProvider>,
   );
 
+const observedTorrent: ConnectionView = {
+  ...richConnections.connections[0],
+  destination: "192.0.2.10:51413",
+  domain: null,
+  app: { name: "qBittorrent", executable_path: "C:\\Apps\\qBittorrent.exe" },
+};
+
+describe("Connections recommendations", () => {
+  it("shows a verified torrent destination at the bottom, regardless of flow filters", () => {
+    const html = render(
+      <ConnectionsScreen
+        initialTraffic={richTraffic}
+        initialConnections={{ ...richConnections, connections: [], recent: [{
+          ...observedTorrent, state: "closed", closed_at: nowSeconds - 20, close_reason: "eof",
+        }] }}
+        initialQuery="unrelated search"
+      />,
+    );
+    const panel = html.slice(html.lastIndexOf("<section"));
+    expect(panel).toContain("Recommendations");
+    expect(panel).toContain("<strong>Torrent app traffic</strong>");
+    expect(panel).toContain("192.0.2.10:51413");
+    expect(panel).toContain("Peers can see your public IP on Direct.");
+  });
+
+  it.each<Partial<ConnectionView>>([
+    { decision: "proxy" },
+    { decision: "block" },
+    { bytes_down: 0 },
+    { bytes_down: undefined },
+    { state: undefined, close_reason: "eof" },
+    { bytes_up: 0 },
+    { started_at: nowSeconds - 301 },
+    { state: "closed", close_reason: "error" },
+    { attribution: "unknown" },
+  ])("holds back Direct advice without qualifying evidence (%o)", (change) => {
+    const evidence = { ...observedTorrent, ...change };
+    const otherTraffic = richConnections.connections[0];
+    expect(connectionRecommendations([evidence, otherTraffic], "windows", nowSeconds).verified).toEqual([]);
+  });
+
+  it("warns about VPN torrent restrictions when only proxied traffic is observed", () => {
+    const html = render(
+      <ConnectionsScreen
+        initialTraffic={richTraffic}
+        initialConnections={{ ...richConnections, connections: [{ ...observedTorrent, decision: "proxy" }] }}
+      />,
+    );
+    expect(html).toContain("Some VPN servers block torrent traffic.");
+    expect(html).not.toContain("<strong>Torrent app traffic</strong>");
+  });
+
+  it.each([
+    ["windows", "Download.WindowsUpdate.Com.", "Windows Update"],
+    ["macos", "swcdn.apple.com", "macOS Software Update"],
+    ["linux", "security.ubuntu.com", "Ubuntu package updates"],
+    ["linux", "deb.debian.org", "Debian package updates"],
+    ["linux", "geo.mirror.pkgbuild.com", "Arch Linux package updates"],
+  ] satisfies [DesktopPlatform, string, string][])("scopes %s update advice for %s to the matching OS", (platform, domain, service) => {
+    const flow = { ...richConnections.connections[0], domain };
+    for (const host of ["windows", "macos", "linux", "other"] as const) {
+      const { verified } = connectionRecommendations([flow], host, nowSeconds);
+      expect(verified.map((entry) => entry.service)).toEqual(host === platform ? [service] : []);
+    }
+    expect(connectionRecommendations([{ ...flow, bytes_down: 0 }], platform, nowSeconds).verified).toEqual([]);
+  });
+
+  it("ignores domains that only resemble an update host", () => {
+    const flow = { ...richConnections.connections[0], domain: "fakewindowsupdate.com" };
+    expect(connectionRecommendations([flow], "windows", nowSeconds).verified).toEqual([]);
+  });
+
+  it.each([{ initialStale: true }, { initialPaused: true }])("hides recommendations while the snapshot is frozen (%o)", (props) => {
+    const html = render(
+      <ConnectionsScreen
+        {...props}
+        initialTraffic={richTraffic}
+        initialConnections={{ ...richConnections, connections: [observedTorrent] }}
+      />,
+    );
+    expect(html).not.toContain("<strong>Torrent app traffic</strong>");
+    expect(html).toContain("Connections to check for recent Direct traffic.");
+  });
+});
+
 describe("connections and traffic monitoring", () => {
   it("computes traffic rates and filters flows", () => {
     expect(computeTrafficRates(null, { at: 10, bytes_up: 10, bytes_down: 10, active_connections: 0 })).toEqual({ upBps: 0, downBps: 0 });
@@ -237,12 +324,12 @@ describe("connections and traffic monitoring", () => {
       />,
     );
     expect(html).toContain("Outcome summary");
-    expect(html).toContain("aria-label=\"Routing outcomes\"");
-    expect(html).toContain("aria-label=\"Direct outcomes\"");
-    expect(html).toContain("aria-label=\"Proxy outcomes\"");
-    expect(html).toContain("aria-label=\"Blocked outcomes\"");
-    expect(html).toContain("aria-label=\"Pending outcomes\"");
-    expect(html).toContain("aria-label=\"Unknown outcomes\"");
+    const outcomeTable = html.match(/<table class="connections-outcomes">.*?<\/table>/)?.[0];
+    expect(outcomeTable).toContain(">Routing outcomes</caption>");
+    for (const decision of ["Direct", "Proxy", "Blocked", "Pending", "Unknown"]) {
+      expect(outcomeTable).toContain(`<th scope="row">${decision}`);
+    }
+    expect(outcomeTable).not.toContain("ui-tone--");
     expect(html).toContain("Active now");
     expect(html).toContain("Session flows");
     expect(html).toContain("Session bytes");
@@ -397,6 +484,7 @@ describe("connections and traffic monitoring", () => {
     expect(noMatch).toContain("No connections match the filter");
     expect(noMatch).toContain("No recent flows match the filter");
     expect(noMatch).toContain("Active filters: udp blocked");
+    expect(noMatch.match(/data-shortcut="connections\.reset"/g)).toHaveLength(1);
   });
 
   it("keeps RTL direction, table captions, focusable controls and LTR endpoints accessible", () => {
@@ -415,7 +503,7 @@ describe("connections and traffic monitoring", () => {
     expect(html).toContain("lang=\"fa\"");
     expect(html).toContain("اتصال‌های فعال");
     expect(html).toContain("role=\"note\"");
-    expect(html).toContain("aria-label=\"Routing outcomes\"");
+    expect(html).toContain("<caption class=\"ui-visually-hidden\">Routing outcomes</caption>");
     expect(html).toContain("<caption class=\"ui-visually-hidden\">Live connections (active flows)</caption>");
     expect(html).toContain("<caption class=\"ui-visually-hidden\">Recent closed and blocked flows</caption>");
     expect(html).toContain("<caption class=\"ui-visually-hidden\">Applications this session</caption>");

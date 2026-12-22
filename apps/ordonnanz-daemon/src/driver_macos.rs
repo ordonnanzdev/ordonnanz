@@ -33,7 +33,8 @@ use ordonnanz_platform::macos::{
 use crate::UpArgs;
 use crate::driver_session::{
     RunningTunnel as SharedRunningTunnel, SessionDns, SessionOptions, SessionPlatform,
-    SessionProbeMode, start_session as start_shared_session, transport_permit_rules,
+    SessionProbeMode, TunnelCleanupPending, start_session as start_shared_session,
+    transport_permit_rules,
 };
 use crate::tun_routing::DirectEgress;
 
@@ -59,6 +60,8 @@ pub type RunningTunnel = SharedRunningTunnel<MacosSession>;
 pub(crate) struct HelperLink {
     stream: UnixStream,
     snapshot: u64,
+    // If PF rejects a revoke, keep that port reserved until helper teardown clears the anchor.
+    reserved_test_ports: Vec<std::os::fd::OwnedFd>,
 }
 
 impl HelperLink {
@@ -82,7 +85,84 @@ struct MacosDirectEgress {
     helper: Arc<Mutex<HelperLink>>,
 }
 
+/// Keep the bound port reserved until the matching PF rule has been removed.
+pub(crate) struct TestSocketPermit {
+    helper: Arc<Mutex<HelperLink>>,
+    socket: Option<std::os::fd::OwnedFd>,
+    source_port: u16,
+    destination: SocketAddr,
+    udp: bool,
+}
+
+impl Drop for TestSocketPermit {
+    fn drop(&mut self) {
+        let helper = self.helper.clone();
+        let socket = self.socket.take();
+        let request = Request::SetTestSocketPermit {
+            source_port: self.source_port,
+            destination: self.destination,
+            udp: self.udp,
+            enabled: false,
+        };
+        tokio::task::spawn_blocking(move || {
+            if let Ok(mut helper) = helper.lock() {
+                for _ in 0..2 {
+                    if matches!(
+                        helper.request(request.clone()),
+                        Ok((
+                            Reply {
+                                response: Response::Ok,
+                                ..
+                            },
+                            _
+                        ))
+                    ) {
+                        return;
+                    }
+                }
+                helper.reserved_test_ports.extend(socket);
+                eprintln!(
+                    "ordonnanzd: test port remains reserved until the helper clears the firewall"
+                );
+            }
+        });
+    }
+}
+
 impl DirectEgress for MacosDirectEgress {
+    fn allow_test_socket(
+        &self,
+        socket: std::os::fd::OwnedFd,
+        source_port: u16,
+        destination: SocketAddr,
+        udp: bool,
+    ) -> std::io::Result<TestSocketPermit> {
+        let mut helper = self
+            .helper
+            .lock()
+            .map_err(|_| std::io::Error::other("helper lock is poisoned"))?;
+        let (reply, _) = helper
+            .request(Request::SetTestSocketPermit {
+                source_port,
+                destination,
+                udp,
+                enabled: true,
+            })
+            .map_err(std::io::Error::other)?;
+        if reply.response != Response::Ok {
+            return Err(std::io::Error::other(
+                "The helper could not permit the direct test socket.",
+            ));
+        }
+        Ok(TestSocketPermit {
+            helper: self.helper.clone(),
+            socket: Some(socket),
+            source_port,
+            destination,
+            udp,
+        })
+    }
+
     fn allow_direct(&self, destination: SocketAddr) -> Result<(), OutboundError> {
         let mut link = self.helper.lock().map_err(|_| {
             OutboundError::Io(std::io::Error::other("helper connection lock is poisoned"))
@@ -161,6 +241,17 @@ pub(crate) struct MacosSession {
 
 impl SessionPlatform for MacosSession {
     type Device = UtunDevice;
+
+    fn set_profile_switch_guard(&self, enabled: bool) -> Result<()> {
+        let helper = self
+            .helper
+            .as_ref()
+            .context("the tunnel helper session is unavailable")?;
+        let mut link = helper
+            .lock()
+            .map_err(|_| anyhow::anyhow!("helper lock is poisoned"))?;
+        expect_ok(&link.request(Request::SetProfileSwitchGuard { enabled })?.0)
+    }
 
     fn profile_mark() -> Option<u32> {
         None
@@ -242,7 +333,7 @@ impl SessionPlatform for MacosSession {
     fn connect_with_transport_permits(
         &mut self,
         args: &UpArgs,
-        _options: &SessionOptions,
+        options: &SessionOptions,
         permits: &BTreeSet<SocketAddr>,
         redirect_port: Option<u16>,
         direct_dns: &[SocketAddr],
@@ -257,11 +348,11 @@ impl SessionPlatform for MacosSession {
             args,
             permits,
             redirect_port,
-            direct_dns,
+            if options.kill_switch { &[] } else { direct_dns },
         ) {
             Ok(tun) => tun,
             Err(error) => {
-                teardown(&mut stream, &mut snapshot);
+                shutdown_helper(&mut stream, &mut snapshot).context(TunnelCleanupPending)?;
                 if let Some(denied) = error.downcast_ref::<HelperDenied>() {
                     return Err(anyhow::anyhow!(
                         "{denied} (hint: authorize the privileged helper)"
@@ -270,7 +361,11 @@ impl SessionPlatform for MacosSession {
                 return Err(error);
             }
         };
-        self.helper = Some(Arc::new(Mutex::new(HelperLink { stream, snapshot })));
+        self.helper = Some(Arc::new(Mutex::new(HelperLink {
+            stream,
+            snapshot,
+            reserved_test_ports: Vec::new(),
+        })));
         Ok(tun)
     }
 
@@ -299,6 +394,14 @@ impl SessionPlatform for MacosSession {
     }
 
     fn fault(&self) -> Option<String> {
+        if self
+            .helper
+            .as_ref()
+            .and_then(|helper| helper.try_lock().ok())
+            .is_some_and(|link| helper_client::peer_closed(&link.stream))
+        {
+            return Some("macOS TUN helper disconnected".into());
+        }
         let current = default_route_snapshot().ok()?;
         if current != self.initial_network {
             return Some(format!(
@@ -311,11 +414,20 @@ impl SessionPlatform for MacosSession {
     }
 
     fn teardown(&mut self) {
-        if let Some(helper) = self.helper.take()
-            && let Ok(mut link) = helper.lock()
-        {
-            let _ = link.request(Request::Shutdown);
-        }
+        let _ = self.teardown_checked();
+    }
+
+    fn teardown_checked(&mut self) -> Result<()> {
+        let Some(helper) = self.helper.take() else {
+            return Ok(());
+        };
+        let mut link = helper
+            .lock()
+            .map_err(|_| anyhow::anyhow!("helper lock is poisoned"))?;
+        let HelperLink {
+            stream, snapshot, ..
+        } = &mut *link;
+        shutdown_helper(stream, snapshot)
     }
 }
 
@@ -327,6 +439,78 @@ impl SessionPlatform for MacosSession {
 /// fails, or the tunnel runtime cannot be started; partial state is torn down.
 pub(crate) fn start_session(args: &UpArgs, options: SessionOptions) -> Result<RunningTunnel> {
     start_shared_session::<MacosSession>(args, options)
+}
+
+pub(crate) fn set_kill_switch(args: &UpArgs, enabled: bool) -> Result<()> {
+    let socket = args.helper_socket.to_string_lossy();
+    let mut stream = helper_client::connect(&socket)?;
+    let mut snapshot = 1;
+    let request = if enabled {
+        Request::HoldKillSwitch {
+            bootstrap_dns: Vec::new(),
+        }
+    } else {
+        Request::ReleaseKillSwitch
+    };
+    expect_ok(&request_on_stream(&mut stream, &mut snapshot, request)?.0)
+}
+
+pub(crate) fn with_guarded_endpoint_dns<T>(
+    args: &UpArgs,
+    resolve: impl FnOnce(&mut dyn FnMut(&OutboundConfig) -> Result<SocketAddr>) -> Result<T>,
+    stop: Option<&tokio::sync::watch::Receiver<()>>,
+) -> Result<T> {
+    let mut stream = helper_client::connect(&args.helper_socket.to_string_lossy())?;
+    let mut snapshot = 1;
+    expect_ok(
+        &request_on_stream(
+            &mut stream,
+            &mut snapshot,
+            Request::HoldKillSwitch {
+                bootstrap_dns: Vec::new(),
+            },
+        )?
+        .0,
+    )?;
+    let permit = |source_port, destination, enabled| {
+        expect_ok(
+            &request_on_stream(
+                &mut stream,
+                &mut snapshot,
+                Request::SetTestSocketPermit {
+                    source_port,
+                    destination,
+                    udp: true,
+                    enabled,
+                },
+            )?
+            .0,
+        )
+    };
+    crate::driver_session::with_scoped_endpoint_dns(
+        resolve,
+        stop,
+        default_route_interface,
+        system_dns_servers,
+        |socket, physical, address| {
+            bind_socket_to_interface(socket.as_raw_fd(), physical, address.is_ipv6())
+        },
+        permit,
+    )
+}
+
+pub(crate) fn set_idle_profile_switch_guard(args: &UpArgs, enabled: bool) -> Result<()> {
+    let socket = args.helper_socket.to_string_lossy();
+    let mut stream = helper_client::connect(&socket)?;
+    let mut snapshot = 1;
+    expect_ok(
+        &request_on_stream(
+            &mut stream,
+            &mut snapshot,
+            Request::SetProfileSwitchGuard { enabled },
+        )?
+        .0,
+    )
 }
 
 fn bring_up(
@@ -455,8 +639,22 @@ fn expect_ok(reply: &Reply) -> Result<()> {
     }
 }
 
-fn teardown(stream: &mut UnixStream, snapshot: &mut u64) {
-    let _ = request_on_stream(stream, snapshot, Request::Shutdown);
+fn shutdown_helper(stream: &mut UnixStream, snapshot: &mut u64) -> Result<()> {
+    // The helper replies only after DNS restoration, route removal and PF cleanup.
+    // Keep the write bounded separately and leave time for the desktop's 30s request.
+    stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let (reply, _) = request_on_stream(stream, snapshot, Request::Shutdown)?;
+    if reply.snapshot != *snapshot {
+        bail!("helper shutdown acknowledgement belongs to another request");
+    }
+    expect_ok(&reply)
+}
+
+pub(crate) fn repair_interrupted_session(args: &UpArgs) -> Result<()> {
+    let mut stream = helper_client::connect(&args.helper_socket.to_string_lossy())?;
+    let mut snapshot = 1;
+    shutdown_helper(&mut stream, &mut snapshot)
 }
 
 #[cfg(test)]
@@ -465,6 +663,34 @@ mod tests {
     use ordonnanz_ipc::{RejectReason, decode, encode_reply};
     use std::io::{Read, Write};
     use std::thread;
+
+    #[test]
+    fn shutdown_waits_for_slow_cleanup_and_requires_the_matching_reply() {
+        for (delay, offset) in [(3200, 0), (0, 1)] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let worker = thread::spawn(move || {
+                let (body, _) = helper_client::receive_message(&server).unwrap().unwrap();
+                let request = decode(&body, 0).unwrap();
+                assert!(matches!(request.request, Request::Shutdown));
+                thread::sleep(Duration::from_millis(delay));
+                let reply =
+                    encode_reply(&Reply::new(request.snapshot + offset, Response::Ok)).unwrap();
+                helper_client::send_reply(&mut server, &reply, None).unwrap();
+            });
+            let mut snapshot = 4;
+            let result = shutdown_helper(&mut client, &mut snapshot);
+            worker.join().unwrap();
+            assert_eq!(result.is_ok(), offset == 0);
+        }
+    }
+
+    #[test]
+    fn helper_disconnect_is_detected_without_waiting_for_a_request() {
+        let (stream, peer) = UnixStream::pair().expect("helper socket pair");
+        assert!(!helper_client::peer_closed(&stream));
+        drop(peer);
+        assert!(helper_client::peer_closed(&stream));
+    }
 
     #[test]
     fn request_rebases_after_a_stale_helper_snapshot_reply() {

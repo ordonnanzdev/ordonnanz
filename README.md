@@ -15,9 +15,29 @@ interop runs remain environment/credential gated and are tracked in `docs/book`.
 The build plan is `examples/specs/full-core-spec/85-implementation-blueprint.md`; the
 phase order is `84-roadmap.md` and the atomic tasks are `87-task-catalog.md`.
 
+## Desktop setup
+
+Choose a package on [Downloads](https://ordonnanzdev.github.io/download) and
+[verify it before installing](docs/book/src/install.md). On Linux, run
+`python3 packaging/linux/install.py --detect` from this checkout to identify
+the package type offline. On [first launch](docs/book/src/first-session.md),
+check which apps the suggested mode covers before accepting it. Setup leaves
+the VPN disconnected.
+
+Already running a desktop TUN? Check [Live Update](docs/book/src/desktop-distribution.md#live-update)
+before opening a downloaded installer. A manual install cannot start the handoff.
+
+For slow requests after connecting, check [connection reuse](docs/book/src/desktop.md#reusing-tunnel-connections)
+and [service timings](docs/book/src/troubleshooting.md#slow-first-request-or-repeated-tls-setup).
+[Optimizer](docs/book/src/gaming.md) explains how to compare one download endpoint
+without changing the game's route.
+
+[Supported games](docs/book/src/gaming.md#supported-games) and [supported applications](docs/book/src/gaming.md#supported-applications) show the catalogue and [icon sources](docs/book/src/gaming.md#icon-sources).
+See [browser detection lists](docs/book/src/gaming.md#browser-detection-lists)
+to interpret GeoSite matches and GeoIP estimates.
+
 ## Workspace checkout
 
-For desktop installers, see [Downloads](https://ordonnanzdev.github.io/download).
 Clone the workspace with its documentation, website and editor integrations. The
 workspace contains the Rust core, apps, build tools and packaging.
 

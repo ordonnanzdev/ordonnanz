@@ -63,6 +63,22 @@ pub trait WfpBackend: Send {
         recorded_bypass_prefixes: &[String],
     ) -> io::Result<()>;
 
+    /// Reconcile the previous tunnel while keeping the disconnected guard in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the backend cannot perform the guarded replacement.
+    fn retain_idle_guard(
+        &mut self,
+        _recorded_permits: &[SocketAddr],
+        _recorded_bypass_prefixes: &[String],
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "persistent WFP guard unavailable",
+        ))
+    }
+
     /// Whether this backend currently believes the guard is installed.
     fn is_active(&self) -> bool;
 }
@@ -131,19 +147,21 @@ mod native {
     use windows_sys::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid;
     use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
-        FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16,
-        FWP_UINT32, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
-        FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_ACTION0_0,
+        FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+        FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
+        FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
+        FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
+        FWP_VALUE0_0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_APP_ID,
         FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_LOCAL_PORT,
         FWPM_CONDITION_IP_NEXTHOP_INTERFACE, FWPM_CONDITION_IP_PROTOCOL,
         FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
         FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, FWPM_FILTER_FLAG_PERSISTENT,
         FWPM_FILTER0, FWPM_FILTER0_0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SUBLAYER_FLAG_PERSISTENT,
-        FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0,
-        FwpmFreeMemory0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FwpmSubLayerGetByKey0,
-        FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0,
+        FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0,
+        FwpmFilterAdd0, FwpmFilterDeleteByKey0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0,
+        FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FwpmSubLayerGetByKey0, FwpmTransactionAbort0,
+        FwpmTransactionBegin0, FwpmTransactionCommit0,
     };
     use windows_sys::core::{GUID, PWSTR};
 
@@ -233,7 +251,14 @@ mod native {
     }
 
     fn open_engine() -> io::Result<EngineHandle> {
-        let session = FWPM_SESSION0::default();
+        open_session(0)
+    }
+
+    fn open_session(flags: u32) -> io::Result<EngineHandle> {
+        let session = FWPM_SESSION0 {
+            flags,
+            ..Default::default()
+        };
         let mut engine: HANDLE = ptr::null_mut();
         // SAFETY: null server name, WinNT auth, no auth identity, a valid session pointer and a
         // writable handle out pointer are passed to FwpmEngineOpen0.
@@ -455,6 +480,7 @@ mod native {
         Uint16(u16),
         Uint64(u64),
         FlagsUint32(u32),
+        AppId(*mut FWP_BYTE_BLOB),
         V4 { addr: u32, mask: u32 },
         V6 { addr: [u8; 16], prefix_length: u8 },
     }
@@ -475,11 +501,37 @@ mod native {
         flags: u32,
         specs: &[ConditionSpec],
     ) -> io::Result<()> {
+        add_filter_with_lifetime(
+            engine,
+            key,
+            name,
+            layer,
+            action,
+            weight,
+            FWPM_FILTER_FLAG_PERSISTENT | flags,
+            specs,
+        )
+    }
+
+    fn add_filter_with_lifetime(
+        engine: HANDLE,
+        key: GUID,
+        name: &str,
+        layer: GUID,
+        action: u32,
+        weight: u8,
+        flags: u32,
+        specs: &[ConditionSpec],
+    ) -> io::Result<()> {
         let wide_name = wide(&format!("ordonnanz: {name}"));
         let mut keep_alive: Vec<Box<dyn std::any::Any>> = Vec::new();
         let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(specs.len());
         for spec in specs {
             let (kind, value) = match &spec.value {
+                ConditionValue::AppId(blob) => (
+                    FWP_BYTE_BLOB_TYPE,
+                    FWP_CONDITION_VALUE0_0 { byteBlob: *blob },
+                ),
                 ConditionValue::Uint8(value) => {
                     (FWP_UINT8, FWP_CONDITION_VALUE0_0 { uint8: *value })
                 }
@@ -546,7 +598,7 @@ mod native {
                 name: wide_name.as_ptr() as PWSTR,
                 description: ptr::null_mut(),
             },
-            flags: FWPM_FILTER_FLAG_PERSISTENT | flags,
+            flags,
             providerKey: ptr::null_mut(),
             providerData: Default::default(),
             layerKey: layer,
@@ -604,7 +656,15 @@ mod native {
     }
 
     fn add_permit_filters(engine: HANDLE, socket: SocketAddr, protocol: u8) -> io::Result<()> {
-        let key = permit_key(socket, protocol);
+        add_endpoint_permit(engine, socket, protocol, None)
+    }
+
+    fn add_endpoint_permit(
+        engine: HANDLE,
+        socket: SocketAddr,
+        protocol: u8,
+        scope: Option<(u16, *mut FWP_BYTE_BLOB)>,
+    ) -> io::Result<()> {
         let (layer, address_spec, address_name) = match socket.ip() {
             IpAddr::V4(ip) => (
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -631,7 +691,7 @@ mod native {
                 "IPv6",
             ),
         };
-        let specs = [
+        let mut specs = vec![
             address_spec,
             ConditionSpec {
                 field: FWPM_CONDITION_IP_PROTOCOL,
@@ -644,16 +704,79 @@ mod native {
                 value: ConditionValue::Uint16(socket.port()),
             },
         ];
-        add_filter(
+        if let Some((port, app_id)) = scope {
+            specs.push(ConditionSpec {
+                field: FWPM_CONDITION_ALE_APP_ID,
+                match_type: FWP_MATCH_EQUAL,
+                value: ConditionValue::AppId(app_id),
+            });
+            specs.push(ConditionSpec {
+                field: FWPM_CONDITION_IP_LOCAL_PORT,
+                match_type: FWP_MATCH_EQUAL,
+                value: ConditionValue::Uint16(port),
+            });
+        }
+        let (key, flags) = if scope.is_some() {
+            (GUID::from_u128(0), FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT)
+        } else {
+            (
+                permit_key(socket, protocol),
+                FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+            )
+        };
+        add_filter_with_lifetime(
             engine,
             key,
-            &format!("permit {protocol} {} {address_name}", socket),
+            &format!("permit endpoint {protocol} {address_name}"),
             layer,
             FWP_ACTION_PERMIT,
             WEIGHT_PERMIT,
-            FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+            flags,
             &specs,
         )
+    }
+
+    /// Temporary permit limited to one local port, remote endpoint and transport.
+    /// Dropping this value closes its dynamic WFP session and removes the filter.
+    pub struct WfpSocketPermit {
+        _engine: EngineHandle,
+    }
+
+    // SAFETY: the owned RPC handle is used only to close its session when dropped.
+    unsafe impl Send for WfpSocketPermit {}
+
+    impl WfpSocketPermit {
+        /// Permit a bound TCP or UDP socket for as long as this value is held.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if WFP refuses the dynamic filter.
+        pub fn install(
+            image: &OsStr,
+            source_port: u16,
+            destination: SocketAddr,
+            udp: bool,
+        ) -> io::Result<Self> {
+            let engine = open_session(FWPM_SESSION_FLAG_DYNAMIC)?;
+            let path: Vec<u16> = image.encode_wide().chain(std::iter::once(0)).collect();
+            let mut app_id = ptr::null_mut();
+            // SAFETY: the path is NUL terminated, and app_id is a writable out pointer.
+            let status = unsafe { FwpmGetAppIdFromFileName0(path.as_ptr(), &mut app_id) };
+            if status != 0 || app_id.is_null() {
+                return Err(fwpm_error("FwpmGetAppIdFromFileName0", status));
+            }
+            let result = add_endpoint_permit(
+                engine.0,
+                destination,
+                if udp { 17 } else { 6 },
+                Some((source_port, app_id)),
+            );
+            // SAFETY: FwpmGetAppIdFromFileName0 allocated this blob; FwpmFilterAdd0
+            // copies the filter conditions before returning.
+            unsafe { FwpmFreeMemory0((&mut app_id as *mut *mut FWP_BYTE_BLOB).cast()) };
+            result?;
+            Ok(Self { _engine: engine })
+        }
     }
 
     /// Native persistent WFP backend for the Windows helper.
@@ -671,13 +794,12 @@ mod native {
         pub fn new() -> Self {
             Self::default()
         }
-    }
-
-    impl WfpBackend for NativeWfpBackend {
-        fn ensure_guard(&mut self, tun_alias: Option<&str>) -> io::Result<()> {
-            if self.active {
-                return Ok(());
-            }
+        fn replace_guard(
+            &mut self,
+            tun_alias: Option<&str>,
+            stale_permits: &[SocketAddr],
+            stale_prefixes: &[String],
+        ) -> io::Result<()> {
             let tun_luid = match tun_alias {
                 Some(alias) => Some(interface_luid(alias)?),
                 None => None,
@@ -686,6 +808,14 @@ mod native {
             begin_transaction(engine.0)?;
             let outcome = (|| -> io::Result<()> {
                 ensure_sublayer(engine.0)?;
+                for permit in stale_permits {
+                    for key in permit_filter_keys(*permit) {
+                        delete_filter_key(engine.0, &key)?;
+                    }
+                }
+                for prefix in stale_prefixes {
+                    delete_filter_key(engine.0, &bypass_key(prefix))?;
+                }
                 for key in FIXED_FILTER_KEYS {
                     delete_filter_key(engine.0, &key)?;
                 }
@@ -817,6 +947,23 @@ mod native {
                     Err(error)
                 }
             }
+        }
+    }
+
+    impl WfpBackend for NativeWfpBackend {
+        fn ensure_guard(&mut self, tun_alias: Option<&str>) -> io::Result<()> {
+            if self.active {
+                return Ok(());
+            }
+            self.replace_guard(tun_alias, &[], &[])
+        }
+
+        fn retain_idle_guard(
+            &mut self,
+            recorded_permits: &[SocketAddr],
+            recorded_bypass_prefixes: &[String],
+        ) -> io::Result<()> {
+            self.replace_guard(None, recorded_permits, recorded_bypass_prefixes)
         }
 
         fn replace_permits(&mut self, permits: &[SocketAddr]) -> io::Result<()> {
@@ -1089,4 +1236,4 @@ mod native {
 }
 
 #[cfg(target_os = "windows")]
-pub use native::NativeWfpBackend;
+pub use native::{NativeWfpBackend, WfpSocketPermit};

@@ -93,6 +93,7 @@ async fn pinned_reference_accepts_both_static_key_types_and_relays_data() {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             let outbound = VlessOutboundConfig {
+                udp_mode: Default::default(),
                 server: endpoint.ip().to_string(),
                 port: endpoint.port(),
                 uuid: uuid.into(),

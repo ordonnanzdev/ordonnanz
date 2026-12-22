@@ -6,3 +6,18 @@
 
 export const shouldPoll = (): boolean =>
   typeof document === "undefined" || document.visibilityState !== "hidden";
+
+/** Retry startup reads while the background core is attaching. Never replay actions. */
+export async function readOnReopen<T>(read: () => Promise<T>, current: () => boolean): Promise<T> {
+  const deadline = Date.now() + 5000;
+  for (const delay of [200, 500, 1000, 2000]) {
+    try {
+      return await read();
+    } catch (error) {
+      if (!current() || Date.now() + delay > deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (!current()) throw error;
+    }
+  }
+  return read();
+}

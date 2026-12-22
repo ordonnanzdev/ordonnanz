@@ -4,6 +4,12 @@ set -eu
 [ "$3" = / ] || exit 0
 uid=$(/usr/bin/stat -f %u /dev/console)
 [ "$uid" -ge 501 ] || exit 0
+# Refresh the console user's registration even when the tunnel helper is already running.
+widget=/Applications/ordonnanz.app/Contents/PlugIns/OrdonnanzWidgets.appex
+if [ -d "$widget" ]; then
+    /bin/launchctl asuser "$uid" /usr/bin/sudo -n -u "#$uid" -H /usr/bin/pluginkit -a "$widget" \
+        || echo 'Widget registration deferred until the next app launch' >&2
+fi
 case " $(/usr/bin/id -G "$uid") " in
     *" 80 "*) ;;
     *) exit 0 ;;

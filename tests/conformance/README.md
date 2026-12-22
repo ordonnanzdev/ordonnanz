@@ -28,3 +28,14 @@ markers; `cargo xtask release --dry-run` also scans `target/release` when presen
 harness tests prove a synthetic oracle process plus clean/dirty release trees. The
 `conformance` feature enables CI-only configured-oracle checks and `live` enables the
 ignored live interop tests that arrive with M-10.
+
+With `XRAY_BIN` and `SINGBOX_BIN` set to binaries built from the manifest commits,
+run the VLESS Vision XUDP cases on the host being verified:
+
+```sh
+cargo xtask test -p ordonnanz-server --test vless_xudp_reference -- --ignored --test-threads=1
+```
+
+Each test runs its server on loopback with a temporary configuration, authenticates
+it using the fixture certificate, and checks echo replies for the first and subsequent
+datagrams on one association.

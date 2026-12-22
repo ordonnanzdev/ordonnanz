@@ -6,6 +6,7 @@
 pub mod crypto;
 pub mod error;
 pub mod ids;
+pub mod priority;
 pub mod target;
 pub mod time;
 pub mod vless_encryption;

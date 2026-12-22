@@ -149,6 +149,30 @@ struct RuleSetIndexEntry {
     binary: bool,
 }
 
+/// Read only selected service entries. Broken optional hints must not disable unrelated services.
+pub(crate) fn optimizer_sets(directory: &Path, include: impl Fn(&str) -> bool) -> RuleSetCatalog {
+    let mut catalog = RuleSetCatalog::new();
+    let Ok(bytes) = std::fs::read(directory.join("index.json")) else {
+        return catalog;
+    };
+    let Ok(index) = serde_json::from_slice::<RuleSetIndex>(&bytes) else {
+        return catalog;
+    };
+    for entry in index.entries {
+        if !include(&entry.tag) {
+            continue;
+        }
+        let path = directory.join(cache_file_name(&entry.tag, entry.binary));
+        if !path.metadata().is_ok_and(|m| m.len() <= 2 * 1024 * 1024) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(path) {
+            let _ = parse_rule_set(&mut catalog, &entry.tag, &bytes, "service cache");
+        }
+    }
+    catalog
+}
+
 fn cache_file_name(tag: &str, binary: bool) -> String {
     let mut name = String::with_capacity(tag.len() * 2 + 4);
     for byte in tag.as_bytes() {
@@ -279,7 +303,11 @@ pub(crate) fn ensure_standard_rule_sets(
     let mut catalog = load_rule_sets(directory)?;
     let missing: Vec<String> = wanted
         .into_iter()
-        .filter(|tag| catalog.get(tag).is_none())
+        .filter(|tag| {
+            catalog.get(tag).is_none()
+                && !is_private_set(tag)
+                && !tag.starts_with(IRAN_HOSTED_PREFIX)
+        })
         .collect();
     if missing.is_empty() {
         return Ok(Vec::new());
@@ -888,9 +916,7 @@ fn convert_rules(
             let set = catalog
                 .get(tag)
                 .ok_or_else(|| format!("rule-set `{token}` has no parsed entries"))?;
-            if !(set.domains.is_empty() && set.suffixes.is_empty() && set.keywords.is_empty())
-                && !route_rule.geosite.contains(tag)
-            {
+            if set.has_domains() && !route_rule.geosite.contains(tag) {
                 route_rule.geosite.push(tag.clone());
             }
             if !set.cidrs.is_empty() && !route_rule.geoip.contains(tag) {
@@ -1000,6 +1026,239 @@ fn string_list(value: Option<&Value>, field: &str) -> Result<Vec<String>, String
     }
 }
 
+const IRAN_RELEASE: &str =
+    "https://github.com/bootmortis/iran-hosted-domains/releases/latest/download";
+const IRAN_ASSET: &str = "clash_rules_other.txt";
+const IRAN_HOSTED_PREFIX: &str = "geosite-ir-hosted-";
+
+/// Identify an applied direct Iran rule, including older preset configurations.
+pub(crate) fn is_iran_bypass_rule(rule: &RouteRule) -> bool {
+    rule.outbound.as_deref() == Some(DIRECT_OUTBOUND)
+        && rule
+            .geosite
+            .iter()
+            .any(|tag| tag == "geosite-ir" || tag.starts_with(IRAN_HOSTED_PREFIX))
+}
+
+/// Country selected by a direct routing preset, using the order of its rules.
+pub(crate) fn bypass_country(rules: &[RouteRule]) -> Option<&'static str> {
+    rules
+        .iter()
+        .filter(|rule| rule.outbound.as_deref() == Some(DIRECT_OUTBOUND))
+        .find_map(|rule| {
+            if is_iran_bypass_rule(rule) {
+                return Some("IR");
+            }
+            rule.geosite
+                .iter()
+                .chain(&rule.geoip)
+                .find_map(|tag| match tag.as_str() {
+                    "geoip-ir" => Some("IR"),
+                    "geosite-cn" | "geoip-cn" => Some("CN"),
+                    "geosite-ru" | "geoip-ru" => Some("RU"),
+                    _ => None,
+                })
+        })
+}
+
+/// Match the supplemental list or an older direct Iran rule in an applied bypass.
+pub(crate) fn iran_bypass_rule(rules: &mut [RouteRule]) -> Option<&mut RouteRule> {
+    rules.iter_mut().find(|rule| is_iran_bypass_rule(rule))
+}
+
+/// Check the latest published checksum and cache a validated list only when it changes.
+pub(crate) fn iran_hosted_domains(
+    directory: &Path,
+    require_hybrid: bool,
+) -> Result<BypassRuleSetView, String> {
+    let policy = FetchPolicy {
+        allow_private: false,
+        require_hybrid,
+    };
+    let checksum = fetch_iran_asset(&format!("{IRAN_ASSET}.sha256"), policy)?;
+    let checksum = std::str::from_utf8(&checksum)
+        .ok()
+        .and_then(|text| text.split_whitespace().next())
+        .filter(|text| text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or("invalid hosted-domain release checksum")?
+        .to_ascii_lowercase();
+    let tag = format!("{IRAN_HOSTED_PREFIX}{checksum}");
+    let file = directory.join(cache_file_name(&tag, false));
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let bytes = fetch_iran_asset(IRAN_ASSET, policy)?;
+            let digest: String =
+                ordonnanz_core::crypto::hash(ordonnanz_core::crypto::HashAlgorithm::Sha256, &bytes)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+            if digest != checksum {
+                return Err("hosted-domain release checksum mismatch".into());
+            }
+            bytes
+        }
+        Err(_) => return Err("cannot read hosted-domain cache".into()),
+    };
+    let suffixes = hosted_domain_suffixes(&bytes)?;
+    if !file.exists() {
+        std::fs::create_dir_all(directory).map_err(|_| "cannot create rule-set cache")?;
+        let temp = file.with_extension("hosted-tmp");
+        std::fs::write(&temp, &bytes).map_err(|_| "cannot write hosted-domain cache")?;
+        std::fs::rename(temp, file).map_err(|_| "cannot publish hosted-domain cache")?;
+    }
+    Ok(BypassRuleSetView {
+        tag,
+        source: format!("{IRAN_RELEASE}/{IRAN_ASSET}"),
+        domains: 0,
+        suffixes: suffixes.len(),
+        keywords: 0,
+        cidrs: 0,
+    })
+}
+
+fn hosted_domain_suffixes(bytes: &[u8]) -> Result<Vec<&str>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "invalid hosted-domain file encoding")?;
+    let suffixes: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            line.strip_prefix("+.")
+                .filter(|domain| {
+                    domain.contains('.')
+                        && domain.len() <= 253
+                        && domain.split('.').all(|label| {
+                            !label.is_empty()
+                                && label.len() <= 63
+                                && label.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                                })
+                        })
+                })
+                .ok_or_else(|| "invalid hosted-domain entry".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    if suffixes.is_empty() {
+        return Err("empty hosted-domain release".into());
+    }
+    Ok(suffixes)
+}
+
+fn fetch_iran_asset(asset: &str, policy: FetchPolicy) -> Result<Vec<u8>, String> {
+    let mut url = reqwest::Url::parse(&format!("{IRAN_RELEASE}/{asset}"))
+        .map_err(|_| "invalid hosted-domain release URL")?;
+    for _ in 0..4 {
+        match fetch_reply(url.as_str(), policy, &mut |_, _| {})? {
+            FetchReply::Body(bytes) => return Ok(bytes),
+            FetchReply::Redirect(location) => {
+                url = url
+                    .join(&location)
+                    .map_err(|_| "invalid hosted-domain redirect")?;
+                if url.scheme() != "https"
+                    || url.port_or_known_default() != Some(443)
+                    || !matches!(
+                        url.host_str(),
+                        Some(
+                            "github.com"
+                                | "release-assets.githubusercontent.com"
+                                | "objects.githubusercontent.com"
+                        )
+                    )
+                {
+                    return Err("unexpected hosted-domain redirect destination".into());
+                }
+            }
+        }
+    }
+    Err("too many hosted-domain redirects".into())
+}
+
+/// Add a referenced hosted-domain version to the runtime catalog.
+pub(crate) fn load_hosted_set(
+    catalog: &mut RuleSetCatalog,
+    directory: &Path,
+    tag: &str,
+) -> Result<(), String> {
+    let Some(checksum) = tag.strip_prefix(IRAN_HOSTED_PREFIX) else {
+        return Ok(());
+    };
+    if checksum.len() != 64 || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("invalid hosted-domain rule-set tag".into());
+    }
+    let bytes = std::fs::read(directory.join(cache_file_name(tag, false)))
+        .map_err(|_| "hosted-domain cache is unavailable")?;
+    let list: String = hosted_domain_suffixes(&bytes)?
+        .iter()
+        .map(|domain| format!("domain:{domain}\n"))
+        .collect();
+    catalog
+        .insert_domain_list(tag, &list, "hosted-domain cache")
+        .map_err(|error| error.to_string())
+}
+
+/// Replace the managed hosted-domain reference on a direct Iran rule.
+pub(crate) fn set_iran_hosted_tag(rule: &mut RouteRule, tag: &str) -> bool {
+    if rule.geosite.iter().any(|current| current == tag) {
+        return false;
+    }
+    rule.geosite
+        .retain(|current| !current.starts_with(IRAN_HOSTED_PREFIX));
+    rule.geosite.push(tag.to_string());
+    true
+}
+
+/// The cached geo rule names for private destinations are built into the daemon.
+pub(crate) fn is_private_set(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "private" | "geoip-private" | "geosite-private"
+    )
+}
+
+/// Private networks and local domain suffixes remain usable without a rule-set download.
+pub(crate) fn add_private_sets(
+    catalog: &mut RuleSetCatalog,
+) -> Result<(), ordonnanz_route::RuleSetError> {
+    let domains = "lan\nlocal\nlocaldomain\nlocalhost\nhome\nhome.arpa\ninternal\n";
+    let cidrs = private_cidrs().join("\n");
+    for tag in ["private", "geosite-private"] {
+        catalog.insert_domain_list(tag, domains, "built-in private domains")?;
+    }
+    for tag in ["private", "geoip-private"] {
+        catalog.insert_cidr_list(tag, &cidrs, "built-in private networks")?;
+    }
+    Ok(())
+}
+
+/// Apply the default policy above the profile's ordered routing rules.
+pub(crate) fn apply_private_direct(
+    route: &mut ordonnanz_config::RouteConfig,
+    enabled: bool,
+    overlay: bool,
+) {
+    if overlay {
+        // Older presets materialized their automatic private-IP matcher as a CIDR rule.
+        let legacy = RouteRule {
+            outbound: Some(DIRECT_OUTBOUND.to_string()),
+            ip_cidr: private_cidrs(),
+            ..RouteRule::default()
+        };
+        route.rules.retain(|rule| *rule != legacy);
+    }
+    if enabled {
+        route.rules.insert(
+            0,
+            RouteRule {
+                outbound: Some(DIRECT_OUTBOUND.to_string()),
+                geosite: vec!["private".to_string()],
+                geoip: vec!["private".to_string()],
+                ..RouteRule::default()
+            },
+        );
+    }
+}
+
 fn private_cidrs() -> Vec<String> {
     [
         "10.0.0.0/8",
@@ -1031,6 +1290,22 @@ fn fetch_bytes_with_progress(
     policy: FetchPolicy,
     on_chunk: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
+    match fetch_reply(url, policy, on_chunk)? {
+        FetchReply::Body(bytes) => Ok(bytes),
+        FetchReply::Redirect(_) => Err("unexpected bypass source redirect".into()),
+    }
+}
+
+enum FetchReply {
+    Body(Vec<u8>),
+    Redirect(String),
+}
+
+fn fetch_reply(
+    url: &str,
+    policy: FetchPolicy,
+    on_chunk: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<FetchReply, String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "invalid source URL".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("bypass source URL scheme must be http or https".to_string());
@@ -1104,6 +1379,12 @@ fn fetch_bytes_with_progress(
         if is_https {
             tls.report("bypass source");
         }
+        if response.status().is_redirection() {
+            return response.headers().get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(|location| FetchReply::Redirect(location.to_string()))
+                .ok_or_else(|| "bypass source redirect has no destination".into());
+        }
         if !response.status().is_success() {
             return Err(format!(
                 "bypass source answered HTTP {}",
@@ -1145,7 +1426,7 @@ fn fetch_bytes_with_progress(
                 None => break,
             }
         }
-        Ok(bytes)
+        Ok(FetchReply::Body(bytes))
     })
 }
 
@@ -1153,6 +1434,38 @@ fn fetch_bytes_with_progress(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hosted_domains_match_suffixes_without_matching_lookalikes() {
+        let directory = tempfile::tempdir().expect("temporary cache");
+        let tag = format!("{IRAN_HOSTED_PREFIX}{}", "a".repeat(64));
+        std::fs::write(
+            directory.path().join(cache_file_name(&tag, false)),
+            b"# Release fixture\n+.hosted.example\n",
+        )
+        .expect("cached asset");
+        let mut catalog = RuleSetCatalog::new();
+        load_hosted_set(&mut catalog, directory.path(), &tag).expect("loads supplemental list");
+        let router = ordonnanz_route::Router::compile_with_catalog(
+            &[ordonnanz_route::Rule {
+                geosites: vec![tag],
+                ..ordonnanz_route::Rule::new("direct")
+            }],
+            "proxy",
+            &catalog,
+        )
+        .expect("compiles supplemental rule");
+        for (domain, expected) in [
+            ("hosted.example", "direct"),
+            ("cdn.hosted.example", "direct"),
+            ("fakehosted.example", "proxy"),
+            ("hosted.example.other", "proxy"),
+        ] {
+            let query = ordonnanz_route::Query::domain(domain, 443, ordonnanz_route::Network::Tcp);
+            assert_eq!(router.decide(&query).outbound, expected);
+        }
+        assert!(hosted_domain_suffixes(b"+.*.example\n").is_err());
+    }
 
     #[test]
     fn catalog_copy_stays_neutral() {

@@ -6,6 +6,9 @@
 //! at startup, including rebuilding the active runtime from its profile file. Profile names
 //! and outbound tags are logged; credentials never are.
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) mod service_tests;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
@@ -20,6 +23,7 @@ use ordonnanz_client_core::connector::{OutboundConfig, connect_outbound, connect
 use ordonnanz_client_core::dns_server::{
     OutboundDnsUpstream, SplitDnsUpstream, probe_encrypted_dns_endpoint,
 };
+use ordonnanz_client_core::outbound::{OutboundError, OutboundIo, secure_https_stream_with_policy};
 
 use ordonnanz_client_core::probes::stun_binding_through_outbound;
 use ordonnanz_client_core::subscriptions::{
@@ -43,12 +47,12 @@ use ordonnanz_control::daemon::{
     ImportFromClientRequest, ImportFromClientResponse, ImportRequest, ImportResponse,
     ImportSourcesResponse, LogClearResponse, LogEntry, LossView, NetworkMapResponse,
     OutboundTestRequest, OutboundTestResponse, OutboundTlsStatus, ProbeRequest, ProbeResponse,
-    ProfileGroupRequest, ProfileGroupView, ProfileGroupsResponse, ProfileLinkPreview, ProfileView,
-    ProxyStatusResponse, RouteResolveQuery, RouteResolveResponse, RouteTraceMatchView,
-    RouteTraceResponse, RoutingConfigResponse, RoutingLogEntry, SecurityTipUpdate,
-    ServiceResultView, SettingsBackup, SettingsCapabilitiesResponse, SettingsDocument,
-    SettingsResponse, StatusResponse, SubscriptionCancelResponse, SubscriptionFilters,
-    SubscriptionListResponse, SubscriptionUpdateResponse, SubscriptionView,
+    ProfileGroupRequest, ProfileGroupView, ProfileGroupsResponse, ProfileLinkPreview,
+    ProfileTestPath, ProfileView, ProxyStatusResponse, RouteResolveQuery, RouteResolveResponse,
+    RouteTraceMatchView, RouteTraceResponse, RoutingConfigResponse, RoutingLogEntry,
+    SecurityTipUpdate, ServiceResultView, SettingsBackup, SettingsCapabilitiesResponse,
+    SettingsDocument, SettingsResponse, StatusResponse, SubscriptionCancelResponse,
+    SubscriptionFilters, SubscriptionListResponse, SubscriptionUpdateResponse, SubscriptionView,
     SystemMonitoringResponse, TestJobView, TestListResponse, TestRequest, TestResultView,
     TlsKeyExchangeStatus, TrafficSnapshot, TrafficUsageResponse, UpRequest, UpdateProfileRequest,
     UpdateSubscriptionRequest, serve_control_socket,
@@ -62,7 +66,7 @@ use ordonnanz_dns::{
 };
 use ordonnanz_observe::{Event, EventLog, FlowSpan, MetricSample, MetricsRegistry};
 use ordonnanz_route::{Network, Query, TraceResult, TraceStage};
-use ordonnanz_transport::tls::TlsKeyExchange;
+use ordonnanz_transport::tls::{TlsError, TlsKeyExchange};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -70,6 +74,7 @@ use crate::local_proxy::{LocalProxyHandle, routed_dialer, start_local_proxy_with
 use crate::profile::{
     DaemonProfile, load_profile, load_profile_with_options_and_dns, resolve_outbound_server,
 };
+use crate::profile_test_path::{TestEgress, TestRelay};
 use crate::reload::runtime_from_parts;
 use crate::routing_log::{MAX_ROUTING_LOG_ENTRIES, RoutingLogSink, RoutingLogStore};
 use crate::subscription_feed::{
@@ -131,7 +136,9 @@ type PlatformTunnel = crate::driver_windows::RunningTunnel;
 struct PlatformTunnel;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 impl PlatformTunnel {
-    fn stop(self) {}
+    fn stop_checked(self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Keep control-plane and local-proxy dials on Linux TUN out of the tunnel's policy route.
@@ -153,6 +160,13 @@ fn mark_tunnel_outbound(outbound: &mut OutboundConfig, tunnel_started: bool) {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn reconnect_wait_error(error: &anyhow::Error) -> Option<DaemonError> {
+    error
+        .is::<crate::driver_session::ReconnectNetworkPending>()
+        .then(|| DaemonError::new("ENETWAIT", error.to_string(), None, 3))
+}
+
 fn start_platform_tunnel(
     args: &UpArgs,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -161,6 +175,9 @@ fn start_platform_tunnel(
     #[cfg(target_os = "linux")]
     {
         crate::driver::start_session(args, options).map_err(|error| {
+            if let Some(waiting) = reconnect_wait_error(&error) {
+                return waiting;
+            }
             DaemonError::new(
                 "ETUNNEL",
                 redact(&format!("{error:#}")),
@@ -172,6 +189,12 @@ fn start_platform_tunnel(
     #[cfg(target_os = "macos")]
     {
         crate::driver_macos::start_session(args, options).map_err(|error| {
+            if error.is::<crate::driver_session::TunnelCleanupPending>() {
+                return pending_tunnel_cleanup();
+            }
+            if let Some(waiting) = reconnect_wait_error(&error) {
+                return waiting;
+            }
             let message = redact(&format!("{error:#}"));
             let hint = macos_tunnel_error_hint(&message);
             DaemonError::new("ETUNNEL", message, Some(hint), 3)
@@ -180,6 +203,9 @@ fn start_platform_tunnel(
     #[cfg(target_os = "windows")]
     {
         crate::driver_windows::start_session(args, options).map_err(|error| {
+            if let Some(waiting) = reconnect_wait_error(&error) {
+                return waiting;
+            }
             let message = redact(&format!("{error:#}"));
             let hint = windows_tunnel_error_hint(&message);
             DaemonError::new("ETUNNEL", message, Some(hint), 3)
@@ -222,6 +248,10 @@ fn macos_tunnel_error_hint(message: &str) -> &'static str {
         "the privileged utun helper is not running; reconnect so the desktop app can start it"
     } else if lower.contains("cannot resolve") {
         "the server name could not be resolved; check internet/DNS and the profile server address"
+    } else if lower.contains("tunnel dns check failed") {
+        "check the profile DNS resolver under Routing Core → DNS"
+    } else if lower.contains("vpn server connection timed out") {
+        "the VPN endpoint did not answer on the current network"
     } else if lower.contains("no default route") || lower.contains("default route") {
         "no active network path; check Wi-Fi or Ethernet and reconnect"
     } else if lower.contains("pfctl") || lower.contains("pf ") || lower.contains("firewall") {
@@ -350,9 +380,16 @@ impl OsProxy {
 }
 
 struct ControlState {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pending_domains: crate::tun_routing::downloads::Advisor,
+    optimizer_profile: ordonnanz_control::daemon::OptimizerProfile,
+    game_preferences: BTreeMap<String, ordonnanz_control::daemon::GamePreference>,
     cleanup_pending: bool,
+    profile_switch_guard: bool,
+    switch_endpoints: BTreeMap<(String, u16), std::net::SocketAddr>,
     attempt: u64,
     startup_stage: &'static str,
+    startup_stage_started: Instant,
     status: StatusResponse,
     runtime: Option<Arc<Runtime>>,
     dns: Option<PipelineConfig>,
@@ -394,6 +431,7 @@ impl ControlState {
 struct TestJob {
     id: u64,
     request: TestRequest,
+    connection_attempt: Option<u64>,
     status: String,
     created_at: i64,
     started_at: Option<i64>,
@@ -420,6 +458,12 @@ struct SubscriptionMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedState {
+    #[serde(default)]
+    optimizer_profile: ordonnanz_control::daemon::OptimizerProfile,
+    #[serde(default)]
+    game_preferences: BTreeMap<String, ordonnanz_control::daemon::GamePreference>,
+    #[serde(default)]
+    profile_switch_guard: bool,
     #[serde(default)]
     cleanup_pending: bool,
     schema: u32,
@@ -456,10 +500,30 @@ struct PersistedState {
     traffic: PersistedTraffic,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 5;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn reconnect_route_available() -> bool {
+    #[cfg(target_os = "macos")]
+    return ordonnanz_platform::macos::default_route_snapshot()
+        .is_ok_and(|route| route.is_available());
+    #[cfg(target_os = "windows")]
+    return ordonnanz_platform::windows::default_route_interface().is_ok();
+    #[cfg(target_os = "linux")]
+    {
+        use ordonnanz_client_core::platform::Family;
+        use ordonnanz_platform::linux::network::LinuxNetwork;
+        let network = LinuxNetwork::new();
+        [Family::V4, Family::V6].into_iter().any(|family| {
+            network
+                .default_route(family)
+                .is_ok_and(|route| route.is_some())
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Debug, Clone)]
 struct PendingReconnect {
     profile: String,
@@ -467,9 +531,12 @@ struct PendingReconnect {
     attempts: u32,
     next_attempt: Instant,
     waiting_offline: bool,
+    network_failures: u32,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    endpoints: Option<crate::driver_session::ReconnectEndpoints>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Debug, Default)]
 struct ReconnectControl {
     pending: Option<PendingReconnect>,
@@ -477,7 +544,7 @@ struct ReconnectControl {
     probe_failures: u32,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn reconnect_backoff(attempts: u32) -> Duration {
     Duration::from_secs(match attempts {
         0 | 1 => 1,
@@ -488,7 +555,7 @@ fn reconnect_backoff(attempts: u32) -> Duration {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn connection_failure_detail(error: &DaemonError) -> String {
     match error.hint.as_deref() {
         Some(hint) => format!("{} — {hint}", error.message),
@@ -518,7 +585,8 @@ pub(crate) struct ControlBackend {
     admission: Arc<Mutex<()>>,
     stop_attempt: tokio::sync::watch::Sender<()>,
     lifecycle: Arc<Mutex<()>>,
-    #[cfg(target_os = "macos")]
+    hosted_domains: Arc<Mutex<()>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     reconnect: Arc<Mutex<ReconnectControl>>,
 }
 
@@ -531,6 +599,9 @@ struct PreparedUp {
     runtime: Runtime,
     previous_state: String,
     post_quantum_warnings: std::collections::BTreeSet<&'static str>,
+    switch_endpoints: Option<BTreeMap<(String, u16), std::net::SocketAddr>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    reconnect_endpoints: Option<crate::driver_session::ReconnectEndpoints>,
 }
 
 struct PreparedBypassRuntime {
@@ -545,6 +616,13 @@ pub(crate) struct NeSessionSpec {
     pub outbound: OutboundConfig,
     pub netstack: ordonnanz_client_core::netstack::NetstackConfig,
     pub server_ip: String,
+}
+
+/// Only successful DNS answers carry scheduling observations.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct NeDnsReply {
+    pub(crate) response: Vec<u8>,
+    pub(crate) observation: Option<(String, ordonnanz_dns::Resolution)>,
 }
 
 // Keep the owned session intact for guarded disconnect and restart recovery.
@@ -612,9 +690,16 @@ impl ControlBackend {
                             restored_traffic.lifetime_bytes_down = persisted.status.bytes_down;
                         }
                         state = ControlState {
+                            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                            pending_domains: Default::default(),
+                            optimizer_profile: persisted.optimizer_profile,
+                            game_preferences: persisted.game_preferences,
                             cleanup_pending: persisted.cleanup_pending,
+                            profile_switch_guard: persisted.profile_switch_guard,
+                            switch_endpoints: BTreeMap::new(),
                             attempt: 0,
                             startup_stage: "preparing",
+                            startup_stage_started: Instant::now(),
                             status: persisted.status,
                             runtime: None,
                             dns: None,
@@ -731,7 +816,17 @@ impl ControlBackend {
             let _ = metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
         }
 
-        if matches!(state.status.state.as_str(), "starting" | "stopping") || state.cleanup_pending {
+        let interrupted_macos_tun = cfg!(target_os = "macos")
+            && tunnel_template.is_some()
+            && state.status.state == "active"
+            && matches!(
+                state.settings.connection.mode.as_str(),
+                "tun" | "tun+system-proxy" | "tun+local-proxy"
+            );
+        if matches!(state.status.state.as_str(), "starting" | "stopping")
+            || state.cleanup_pending
+            || interrupted_macos_tun
+        {
             let cleanup = cleanup_interrupted_session(
                 &state.settings,
                 tunnel_template.as_ref(),
@@ -744,6 +839,10 @@ impl ControlBackend {
                     "idle",
                     "Connection interrupted by core restart. Check network settings before reconnecting.",
                 )
+            } else if cfg!(target_os = "macos") && state.status.state == "stopping" {
+                ("stopping", TUNNEL_CLEANUP_PENDING)
+            } else if cfg!(target_os = "macos") {
+                ("error", TUNNEL_CLEANUP_PENDING)
             } else {
                 ("error", CLEANUP_PENDING)
             };
@@ -783,6 +882,7 @@ impl ControlBackend {
                             (
                                 &state.dns_preferences,
                                 state.settings.requires_hybrid_key_exchange(),
+                                state.settings.connection.private_direct.unwrap_or(true),
                             ),
                         ),
                         None => Err(anyhow::anyhow!("profile `{name}` file is missing")),
@@ -933,6 +1033,9 @@ impl ControlBackend {
             Some(Arc::clone(&routing_logs)),
             Some(traffic.decision_sink()),
         ));
+        traces.set_optimizer_profile(state.optimizer_profile);
+        let _ = traces.load_geo(state_dir.clone(), None, false);
+        traces.set_game_preferences(&state.game_preferences);
         traces.install_attribution(Arc::new(ordonnanz_platform::attribution::default_resolver()));
         let backend = Self {
             profiles_dir,
@@ -953,11 +1056,30 @@ impl ControlBackend {
             admission: Arc::new(Mutex::new(())),
             stop_attempt: tokio::sync::watch::channel(()).0,
             lifecycle: Arc::new(Mutex::new(())),
-            #[cfg(target_os = "macos")]
+            hosted_domains: Arc::new(Mutex::new(())),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             reconnect: Arc::new(Mutex::new(ReconnectControl::default())),
         };
         {
-            let guard = backend.lock();
+            let mut guard = backend.lock();
+            if guard.profile_switch_guard {
+                if let Err(error) = backend.set_idle_profile_switch_guard(true) {
+                    guard.status.state = "error".into();
+                    guard.status.last_exit_reason = Some(error.message.clone());
+                    push_log(&mut guard, "error", error.message);
+                }
+            } else if cfg!(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            )) && guard.settings.connection.kill_switch
+            {
+                if let Err(error) = backend.set_network_guard(true) {
+                    guard.status.state = "error".into();
+                    guard.status.last_exit_reason = Some(error.message.clone());
+                    push_log(&mut guard, "error", error.message);
+                }
+            }
             backend.persist(&guard)?;
         }
         Ok(backend)
@@ -970,7 +1092,7 @@ impl ControlBackend {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn lock_reconnect(&self) -> MutexGuard<'_, ReconnectControl> {
         match self.reconnect.lock() {
             Ok(guard) => guard,
@@ -978,17 +1100,20 @@ impl ControlBackend {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn clear_reconnect_intent(&self) {
         *self.lock_reconnect() = ReconnectControl::default();
     }
 
-    #[cfg(target_os = "macos")]
-    fn begin_auto_reconnect(&self, profile: &str, reason: &str) {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn begin_auto_reconnect(&self, profile: &str, reason: &str, attempt: u64) {
         let _lifecycle = self.lifecycle_lock();
-        let (os_proxy, tunnel, proxy) = {
+        let (os_proxy, tunnel, proxy, interrupted_attempt, pending) = {
             let mut state = self.lock();
-            if state.status.state != "active" || state.status.profile.as_deref() != Some(profile) {
+            if state.attempt != attempt
+                || state.status.state != "active"
+                || state.status.profile.as_deref() != Some(profile)
+            {
                 return;
             }
             let from = state.status.state.clone();
@@ -1004,7 +1129,42 @@ impl ControlBackend {
             state.status.since = Some(now_seconds());
             state.status.resolver = None;
             state.status.generation = 0;
-            state.status.last_exit_reason = Some(format!("{reason}; reconnecting automatically"));
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            let endpoints = state
+                .runtime
+                .as_ref()
+                .filter(|_| state.settings.connection.kill_switch)
+                .map(|runtime| {
+                    let snapshot = runtime.snapshot();
+                    snapshot
+                        .outbounds()
+                        .filter_map(|(tag, config)| {
+                            let pinned = snapshot.outbound(tag)?;
+                            let address = std::net::SocketAddr::new(
+                                pinned.server().parse().ok()?,
+                                pinned.port(),
+                            );
+                            Some(((config.server().to_owned(), config.port()), address))
+                        })
+                        .collect()
+                });
+            let pending = PendingReconnect {
+                profile: profile.to_owned(),
+                reason: reason.to_owned(),
+                attempts: 0,
+                next_attempt: Instant::now(),
+                waiting_offline: false,
+                network_failures: 0,
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                endpoints,
+            };
+            let reconnect = state.settings.connection.reconnect_on_network_change;
+            let detail = if reconnect {
+                format!("{reason}; reconnecting automatically")
+            } else {
+                format!("{reason}; automatic network reconnect is off")
+            };
+            state.status.last_exit_reason = Some(detail.clone());
             state.runtime = None;
             state.dns = None;
             state.outbound = None;
@@ -1013,31 +1173,29 @@ impl ControlBackend {
             push_log(
                 &mut state,
                 "warn",
-                format!("connection interrupted: {reason}; reconnecting automatically"),
+                format!("connection interrupted: {detail}"),
             );
             self.routing_logs.record(
                 "warn",
                 "router",
-                format!("router: connection interrupted ({reason}); reconnecting"),
+                format!("router: connection interrupted ({detail})"),
             );
             push_event(
                 &mut state,
-                "reconnect",
+                if reconnect {
+                    "reconnect"
+                } else {
+                    "network_change"
+                },
                 format!("profile={profile} reason={reason}"),
             );
-            record_state_event(
-                &mut state,
-                revision,
-                &from,
-                "error",
-                format!("reconnecting: {reason}"),
-            );
+            record_state_event(&mut state, revision, &from, "error", detail);
             let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
             let _ = self.persist(&state);
-            (os_proxy, tunnel, proxy)
+            (os_proxy, tunnel, proxy, state.attempt, pending)
         };
         if let Some(tunnel) = tunnel {
-            tunnel.stop();
+            let _ = self.stop_platform_tunnel(tunnel);
         }
         if let Some(os_proxy) = os_proxy {
             os_proxy.disable();
@@ -1045,25 +1203,60 @@ impl ControlBackend {
         if let Some(proxy) = proxy {
             proxy.stop();
         }
+        let state = self.lock();
+        if state.attempt != interrupted_attempt
+            || state.status.state != "error"
+            || !state.settings.connection.reconnect_on_network_change
+        {
+            return;
+        }
         *self.lock_reconnect() = ReconnectControl {
-            pending: Some(PendingReconnect {
-                profile: profile.to_string(),
-                reason: reason.to_string(),
-                attempts: 0,
-                next_attempt: Instant::now(),
-                waiting_offline: false,
-            }),
+            pending: Some(pending),
             ..ReconnectControl::default()
         };
     }
 
-    #[cfg(target_os = "macos")]
-    fn reconnect_failed(&self, pending: &PendingReconnect, error: &DaemonError) {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn reconnect_failed(&self, pending: &PendingReconnect, attempt: u64, error: &DaemonError) {
+        if error.code == "ECANCELLED" {
+            return;
+        }
+        let mut state = self.lock();
+        let mut control = self.lock_reconnect();
+        let Some(current) = control.pending.as_mut().filter(|current| {
+            current.profile == pending.profile && current.attempts == pending.attempts
+        }) else {
+            return;
+        };
+        if state.attempt != attempt
+            || !matches!(state.status.state.as_str(), "error" | "starting")
+            || state.status.profile.as_deref() != Some(pending.profile.as_str())
+        {
+            return;
+        }
+        if error.code == "ENETWAIT" {
+            current.network_failures = current.network_failures.saturating_add(1);
+            let delay = reconnect_backoff(current.network_failures);
+            current.next_attempt = Instant::now() + delay;
+            advance_startup_stage(&mut state, "waiting_for_network");
+            state.status.state = "error".to_string();
+            state.status.last_exit_reason = Some(format!(
+                "{}; checking again in {}s",
+                error.message,
+                delay.as_secs()
+            ));
+            if current.network_failures == 1 {
+                push_log(&mut state, "info", error.message.clone());
+                push_event(&mut state, "reconnect_waiting", error.message.clone());
+            }
+            let _ = self.persist(&state);
+            return;
+        }
         let attempts = pending.attempts.saturating_add(1);
         let delay = reconnect_backoff(attempts);
         let exhausted = attempts >= MAX_AUTO_RECONNECT_ATTEMPTS;
         let detail = connection_failure_detail(error);
-        let mut state = self.lock();
+        advance_startup_stage(&mut state, "failed");
         state.status.state = "error".to_string();
         state.status.profile = Some(pending.profile.clone());
         state.status.since = Some(now_seconds());
@@ -1091,42 +1284,44 @@ impl ControlBackend {
             ),
         );
         let _ = self.persist(&state);
-        drop(state);
-        let mut control = self.lock_reconnect();
         if exhausted {
             control.pending = None;
-        } else if let Some(current) = control.pending.as_mut()
-            && current.profile == pending.profile
-            && current.attempts == pending.attempts
-        {
+        } else {
             current.attempts = attempts;
             current.next_attempt = Instant::now() + delay;
             current.waiting_offline = false;
+            current.network_failures = 0;
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn health_tick(&self) {
+        #[cfg(target_os = "macos")]
+        if self.retry_macos_tunnel_cleanup() {
+            return;
+        }
         let active = {
             let state = self.lock();
             if state.status.state == "active" {
                 state.status.profile.clone().and_then(|profile| {
                     state.tunnel.as_ref().map(|tunnel| {
-                        let quic = state
-                            .outbound
-                            .as_ref()
-                            .filter(|config| config.uses_quic())
-                            .cloned();
-                        (profile, tunnel.fault(), tunnel.permit_server(), quic)
+                        let outbound = state.outbound.clone();
+                        (
+                            profile,
+                            tunnel.fault(),
+                            tunnel.permit_server(),
+                            outbound,
+                            state.attempt,
+                        )
                     })
                 })
             } else {
                 None
             }
         };
-        if let Some((profile, fault, server, quic)) = active {
+        if let Some((profile, fault, server, outbound, attempt)) = active {
             if let Some(reason) = fault {
-                self.begin_auto_reconnect(&profile, &reason);
+                self.begin_auto_reconnect(&profile, &reason, attempt);
                 return;
             }
             let now = Instant::now();
@@ -1143,22 +1338,21 @@ impl ControlBackend {
             };
             if probe_due {
                 let timeout = Duration::from_millis(1500);
-                let reachable = if let Some(quic) = quic {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .is_ok_and(|runtime| {
-                            runtime
-                                .block_on(crate::driver_session::check_transport_endpoint(
-                                    server,
-                                    Some(&quic),
-                                    timeout,
-                                ))
-                                .is_ok()
-                        })
-                } else {
-                    std::net::TcpStream::connect_timeout(&server, timeout).is_ok()
-                };
+                let reachable = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .is_ok_and(|runtime| {
+                        runtime
+                            .block_on(crate::driver_session::check_transport_endpoint(
+                                server,
+                                outbound.as_ref(),
+                                timeout,
+                            ))
+                            .is_ok()
+                    });
+                if self.lock().attempt != attempt {
+                    return;
+                }
                 if reachable {
                     let previous = {
                         let mut control = self.lock_reconnect();
@@ -1181,6 +1375,7 @@ impl ControlBackend {
                         self.begin_auto_reconnect(
                             &profile,
                             "VPN server unreachable after a network change",
+                            attempt,
                         );
                         return;
                     }
@@ -1197,15 +1392,33 @@ impl ControlBackend {
             }
             return;
         }
-        let Some(pending) = self.lock_reconnect().pending.clone() else {
-            return;
+        let (pending, waiting_attempt) = {
+            let mut state = self.lock();
+            let mut control = self.lock_reconnect();
+            if !state.settings.connection.reconnect_on_network_change {
+                if control.pending.take().is_some() && state.status.state == "error" {
+                    state.status.last_exit_reason =
+                        Some("Automatic network reconnect is off".to_owned());
+                    let _ = self.persist(&state);
+                }
+                return;
+            }
+            let Some(pending) = control.pending.clone() else {
+                return;
+            };
+            if state.status.state != "error"
+                || state.status.profile.as_deref() != Some(pending.profile.as_str())
+            {
+                return;
+            }
+            (pending, state.attempt)
         };
         let now = Instant::now();
         if now < pending.next_attempt {
             return;
         }
-        let route = ordonnanz_platform::macos::default_route_snapshot().unwrap_or_default();
-        if !route.is_available() {
+        let network_available = reconnect_route_available();
+        if !network_available {
             let first_wait = {
                 let mut control = self.lock_reconnect();
                 match control.pending.as_mut() {
@@ -1223,7 +1436,7 @@ impl ControlBackend {
             };
             if first_wait {
                 let mut state = self.lock();
-                if state.status.state == "error" {
+                if state.attempt == waiting_attempt && state.status.state == "error" {
                     state.status.last_exit_reason = Some(format!(
                         "network offline (no default route); waiting to reconnect — {}",
                         pending.reason
@@ -1255,6 +1468,7 @@ impl ControlBackend {
                             && current.attempts == pending.attempts =>
                     {
                         current.waiting_offline = false;
+                        current.network_failures = 0;
                         true
                     }
                     _ => false,
@@ -1264,19 +1478,21 @@ impl ControlBackend {
                 return;
             }
             let mut state = self.lock();
+            if state.attempt != waiting_attempt || state.status.state != "error" {
+                return;
+            }
             push_log(
                 &mut state,
                 "info",
                 format!(
-                    "network route restored ({}); reconnecting profile `{}`",
-                    route.summary(),
+                    "network route restored; reconnecting profile `{}`",
                     pending.profile
                 ),
             );
             push_event(
                 &mut state,
                 "network_restored",
-                format!("profile={} route={}", pending.profile, route.summary()),
+                format!("profile={} default route restored", pending.profile),
             );
             let _ = self.persist(&state);
         }
@@ -1286,7 +1502,7 @@ impl ControlBackend {
         }) {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.reconnect_failed(&pending, &error);
+                self.reconnect_failed(&pending, waiting_attempt, &error);
                 return;
             }
         };
@@ -1296,8 +1512,10 @@ impl ControlBackend {
         let still_pending = {
             let state = self.lock();
             let control = self.lock_reconnect();
-            (state.status.state == "error"
-                && state.status.profile.as_deref() == Some(pending.profile.as_str()))
+            state.settings.connection.reconnect_on_network_change
+                && (state.attempt == waiting_attempt
+                    && state.status.state == "error"
+                    && state.status.profile.as_deref() == Some(pending.profile.as_str()))
                 && control.pending.as_ref().is_some_and(|current| {
                     current.profile == pending.profile && current.attempts == pending.attempts
                 })
@@ -1308,15 +1526,33 @@ impl ControlBackend {
         let attempt = match self.mark_starting(&pending.profile) {
             Ok((_, attempt)) => attempt,
             Err(error) => {
-                self.reconnect_failed(&pending, &error);
+                self.reconnect_failed(&pending, waiting_attempt, &error);
                 return;
             }
         };
         drop(admission);
-        match self.activate_prepared(prepared, attempt) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        let mut prepared = PreparedUp {
+            reconnect_endpoints: pending.endpoints.clone(),
+            ..prepared
+        };
+        if let Err(error) = self.prepare_protected_switch(&mut prepared) {
+            self.reconnect_failed(&pending, attempt, &error);
+            return;
+        }
+        match self.activate_prepared(prepared, attempt, true) {
             Ok(_) => {
-                *self.lock_reconnect() = ReconnectControl::default();
                 let mut state = self.lock();
+                let mut control = self.lock_reconnect();
+                if state.attempt != attempt
+                    || state.status.state != "active"
+                    || !control.pending.as_ref().is_some_and(|current| {
+                        current.profile == pending.profile && current.attempts == pending.attempts
+                    })
+                {
+                    return;
+                }
+                *control = ReconnectControl::default();
                 push_log(
                     &mut state,
                     "info",
@@ -1337,12 +1573,21 @@ impl ControlBackend {
                 );
                 let _ = self.persist(&state);
             }
-            Err(error) => self.reconnect_failed(&pending, &error),
+            Err(error) => self.reconnect_failed(&pending, attempt, &error),
         }
     }
 
     fn live_status(&self, state: &ControlState) -> StatusResponse {
-        let status = self.status_snapshot(state);
+        #[allow(unused_mut)]
+        let mut status = self.status_snapshot(state);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            status.reconnect_pending = (matches!(status.state.as_str(), "error" | "starting")
+                && state.settings.connection.reconnect_on_network_change
+                && self.lock_reconnect().pending.is_some())
+            .then_some(true);
+        }
+
         #[cfg(target_os = "windows")]
         let status = windows_packet_status(
             status,
@@ -1356,14 +1601,31 @@ impl ControlBackend {
 
     fn status_snapshot(&self, state: &ControlState) -> StatusResponse {
         let mut status = state.status.clone();
-        let (session_up, session_down) = self.traffic.session_snapshot();
+        let routes = self.traffic.session_bytes_by_decision();
         let (lifetime_up, lifetime_down) = self.traffic.snapshot();
-        status.bytes_up = session_up;
-        status.bytes_down = session_down;
+        (status.bytes_up, status.bytes_down) =
+            [routes.direct, routes.proxy, routes.blocked, routes.unknown]
+                .iter()
+                .fold((0_u64, 0_u64), |(up, down), bucket| {
+                    (
+                        up.saturating_add(bucket.up),
+                        down.saturating_add(bucket.down),
+                    )
+                });
+        status.session_bytes_by_decision = Some(routes);
         status.lifetime_bytes_up = lifetime_up;
         status.lifetime_bytes_down = lifetime_down;
         status.startup_stage =
             (status.state == "starting").then(|| state.startup_stage.to_string());
+        status.profile_switch_guard = state.profile_switch_guard.then_some(true);
+        status.startup_dns_warning = None;
+        #[cfg(target_os = "macos")]
+        if status.state == "active" {
+            status.startup_dns_warning = state
+                .tunnel
+                .as_ref()
+                .and_then(PlatformTunnel::startup_dns_warning);
+        }
         status.active_connections = self.traces.active_count();
         status.tls_negotiations.clear();
         status.post_quantum = None;
@@ -1397,8 +1659,8 @@ impl ControlBackend {
 
     fn report_startup(&self, attempt: u64, stage: &'static str) {
         let mut state = self.lock();
-        if state.attempt == attempt && state.status.state == "starting" {
-            state.startup_stage = stage;
+        if state.attempt == attempt {
+            advance_startup_stage(&mut state, stage);
         }
     }
 
@@ -1407,6 +1669,364 @@ impl ControlBackend {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    fn set_network_guard(&self, enabled: bool) -> Result<(), DaemonError> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let args = self.tunnel_template.as_ref().ok_or_else(|| {
+                DaemonError::config("The TUN helper is required to change the kill switch")
+            })?;
+            #[cfg(target_os = "linux")]
+            let result = if enabled {
+                crate::driver::hold_kill_switch(args)
+            } else {
+                crate::driver::release_kill_switch(args)
+            };
+            #[cfg(target_os = "macos")]
+            let result = crate::driver_macos::set_kill_switch(args, enabled);
+            #[cfg(target_os = "windows")]
+            let result = crate::driver_windows::set_kill_switch(args, enabled);
+            result.map_err(|error| {
+                DaemonError::new(
+                    "EKILLSWITCH",
+                    format!(
+                        "Could not {} the kill switch: {}",
+                        if enabled { "enable" } else { "release" },
+                        redact(&format!("{error:#}"))
+                    ),
+                    Some("Check that the TUN helper is running and try again"),
+                    3,
+                )
+            })?;
+        }
+        let _ = enabled;
+        Ok(())
+    }
+
+    fn set_idle_profile_switch_guard(&self, enabled: bool) -> Result<(), DaemonError> {
+        let args = self.tunnel_template.as_ref().ok_or_else(|| {
+            DaemonError::config("The TUN helper is required to change profile switch protection")
+        })?;
+        #[cfg(target_os = "linux")]
+        let result = crate::driver::set_idle_profile_switch_guard(args, enabled);
+        #[cfg(target_os = "macos")]
+        let result = crate::driver_macos::set_idle_profile_switch_guard(args, enabled);
+        #[cfg(target_os = "windows")]
+        let result = crate::driver_windows::set_idle_profile_switch_guard(args, enabled);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let result = {
+            let _ = (args, enabled);
+            Err(anyhow::anyhow!("Profile switch protection is unavailable"))
+        };
+        result.map_err(|error| Self::profile_switch_guard_error(&error))
+    }
+
+    fn profile_switch_guard_error(error: &anyhow::Error) -> DaemonError {
+        DaemonError::new(
+            "ESWITCHGUARD",
+            format!(
+                "Could not change profile switch protection: {}",
+                redact(&format!("{error:#}"))
+            ),
+            Some("Check the network helper and select Disconnect to release a held block."),
+            3,
+        )
+    }
+
+    fn prepare_protected_switch(&self, prepared: &mut PreparedUp) -> Result<(), DaemonError> {
+        let (has_tunnel, guarded, saved) = {
+            let state = self.lock();
+            (
+                state.tunnel.is_some(),
+                state.profile_switch_guard,
+                state.switch_endpoints.clone(),
+            )
+        };
+        if !has_tunnel && !guarded {
+            return Ok(());
+        }
+        let snapshot = prepared.runtime.snapshot();
+        let mut endpoints = BTreeMap::new();
+        for (_, config) in snapshot.outbounds() {
+            let key = (config.server().to_owned(), config.port());
+            if endpoints.contains_key(&key) {
+                continue;
+            }
+            let address = if let Some(address) = guarded.then(|| saved.get(&key)).flatten() {
+                *address
+            } else if has_tunnel {
+                // Resolve with the previous tunnel intact. The helper does not open a
+                // physical DNS exception for a profile replacement.
+                resolve_outbound_server(config).map_err(|error| {
+                    DaemonError::config(format!(
+                        "Cannot resolve the next VPN server while connected: {}",
+                        redact(&format!("{error:#}"))
+                    ))
+                })?
+            } else if let Some(address) = saved.get(&key) {
+                *address
+            } else if let Ok(ip) = config
+                .server()
+                .trim()
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+            {
+                std::net::SocketAddr::new(ip, config.port())
+            } else {
+                return Err(DaemonError::invalid(
+                    "The profile switch is still blocking the internet. Retry the same profile or select Disconnect to restore direct access.",
+                ));
+            };
+            endpoints.insert(key, address);
+        }
+        prepared.switch_endpoints = Some(endpoints);
+        Ok(())
+    }
+
+    fn validate_network_guard_change(
+        &self,
+        state: &ControlState,
+        next: &SettingsDocument,
+    ) -> Result<(), DaemonError> {
+        if state.profile_switch_guard
+            && (state.settings.connection.mode != next.connection.mode
+                || state.settings.connection.kill_switch != next.connection.kill_switch)
+        {
+            return Err(DaemonError::invalid(
+                "Disconnect to finish the protected profile switch before changing connection protection.",
+            ));
+        }
+        if next.connection.kill_switch
+            && (!cfg!(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            )) || self.tunnel_template.is_none()
+                || !mode_uses_tun(&next.connection.mode)
+                || next.connection.mode == "native")
+        {
+            return Err(DaemonError::config(
+                "The kill switch requires helper-based TUN on macOS, Windows or Linux",
+            ));
+        }
+        if state.settings.connection.kill_switch != next.connection.kill_switch {
+            if state.tunnel.is_some() || !matches!(state.status.state.as_str(), "idle" | "error") {
+                return Err(DaemonError::invalid(
+                    "Disconnect before changing the kill switch",
+                ));
+            }
+            self.set_network_guard(next.connection.kill_switch)?;
+        }
+        Ok(())
+    }
+
+    fn persist_settings_update(
+        &self,
+        state: &mut ControlState,
+        previous: &SettingsDocument,
+    ) -> Result<(), DaemonError> {
+        if let Err(error) = self.persist(state) {
+            if state.settings.connection.kill_switch != previous.connection.kill_switch {
+                self.set_network_guard(previous.connection.kill_switch)?;
+                state.settings = previous.clone();
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn stop_connection(&self, request: DownRequest) -> Result<StatusResponse, DaemonError> {
+        self.stop_connection_inner(request, false)
+    }
+
+    fn stop_connection_inner(
+        &self,
+        request: DownRequest,
+        retry_pending: bool,
+    ) -> Result<StatusResponse, DaemonError> {
+        let _admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if retry_pending {
+            let state = self.lock();
+            if !state.cleanup_pending || state.status.state != "stopping" {
+                return Ok(self.status_snapshot(&state));
+            }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.clear_reconnect_intent();
+        {
+            let mut state = self.lock();
+            state.attempt = state.attempt.wrapping_add(1);
+            self.traces.clear_game_pause();
+            if state.status.state == "starting" {
+                advance_startup_stage(&mut state, "cancelled");
+                state.status.state = "stopping".into();
+            }
+        }
+        self.stop_attempt.send_replace(());
+        self.signal_ne_shutdown();
+        let _lifecycle = self.lifecycle_lock();
+        let pending_settings = {
+            let state = self.lock();
+            state.cleanup_pending.then(|| state.settings.clone())
+        };
+        if let Some(settings) = pending_settings {
+            cleanup_interrupted_session(
+                &settings,
+                self.tunnel_template.as_ref(),
+                self.manage_os_proxy,
+                &self.state_dir,
+            )?;
+            self.lock().cleanup_pending = false;
+        }
+        let (from, revision, os_proxy, tunnel, proxy) = {
+            let mut state = self.lock();
+            let from = state.status.state.clone();
+            let revision = state
+                .profiles
+                .current_pointer()
+                .map_or(0, |pointer| pointer.revision);
+            state.status.state = "stopping".to_string();
+            let _ = self.persist(&state);
+            (
+                from,
+                revision,
+                state.os_proxy.take(),
+                state.tunnel.take(),
+                state.local_proxy.take(),
+            )
+        };
+        let cleanup = tunnel
+            .map(|tunnel| self.stop_platform_tunnel(tunnel))
+            .transpose();
+        if let Some(os_proxy) = os_proxy {
+            os_proxy.disable();
+        }
+        if let Some(proxy) = proxy {
+            proxy.stop();
+        }
+        if let Err(error) = cleanup {
+            self.traffic.deactivate_profile();
+            return Err(error);
+        }
+        let (permanent_guard, switch_guard) = {
+            let state = self.lock();
+            (
+                state.settings.connection.kill_switch,
+                state.profile_switch_guard,
+            )
+        };
+        let guard_result = if permanent_guard {
+            self.set_network_guard(true)
+        } else if switch_guard {
+            self.set_idle_profile_switch_guard(false)
+        } else {
+            Ok(())
+        };
+        self.traffic.deactivate_profile();
+        let mut state = self.lock();
+        state.runtime = None;
+        state.dns = None;
+        state.outbound = None;
+        state.profiles.deactivate();
+        state.status.state = "idle".to_string();
+        state.status.profile = None;
+        state.status.since = None;
+        state.status.resolver = None;
+        state.status.generation = 0;
+        let reason = if retry_pending {
+            "Tunnel cleanup confirmed after automatic recovery"
+        } else if request.force == Some(true) {
+            "forced down"
+        } else {
+            "down requested"
+        };
+        if let Err(error) = guard_result {
+            state.status.state = "error".into();
+            state.status.last_exit_reason = Some(error.message.clone());
+            push_log(&mut state, "error", error.message.clone());
+            self.persist(&state)?;
+            return Err(error);
+        }
+        state.profile_switch_guard = false;
+        state.switch_endpoints.clear();
+        state.status.last_exit_reason = Some(reason.to_string());
+        push_log(&mut state, "info", reason);
+        self.routing_logs.record(
+            "info",
+            "router",
+            format!("router: session stopped ({reason})"),
+        );
+        push_event(&mut state, "down", reason);
+        record_state_event(&mut state, revision, &from, "idle", reason.to_string());
+        let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
+        self.persist(&state)?;
+        Ok(self.status_snapshot(&state))
+    }
+
+    fn stop_platform_tunnel(&self, tunnel: PlatformTunnel) -> Result<(), DaemonError> {
+        tunnel
+            .stop_checked()
+            .map_err(|_| self.record_tunnel_cleanup_pending())
+    }
+
+    fn record_tunnel_cleanup_pending(&self) -> DaemonError {
+        let error = pending_tunnel_cleanup();
+        let mut state = self.lock();
+        if !state.cleanup_pending {
+            state.cleanup_pending = true;
+            state.status.last_exit_reason = Some(error.message.clone());
+            push_log(&mut state, "warn", error.message.clone());
+            let _ = self.persist(&state);
+        }
+        error
+    }
+
+    #[cfg(target_os = "macos")]
+    fn retry_macos_tunnel_cleanup(&self) -> bool {
+        {
+            let state = self.lock();
+            if !state.cleanup_pending {
+                return false;
+            }
+            if state.status.state == "stopping" {
+                drop(state);
+                let _ = self.stop_connection_inner(DownRequest { force: None }, true);
+                return true;
+            }
+        }
+        let (Ok(_admission), Ok(_lifecycle)) =
+            (self.admission.try_lock(), self.lifecycle.try_lock())
+        else {
+            return true;
+        };
+        let settings = {
+            let state = self.lock();
+            if !state.cleanup_pending {
+                return false;
+            }
+            state.settings.clone()
+        };
+        let recovered = cleanup_interrupted_session(
+            &settings,
+            self.tunnel_template.as_ref(),
+            self.manage_os_proxy,
+            &self.state_dir,
+        );
+        if recovered.is_ok() {
+            let mut state = self.lock();
+            state.cleanup_pending = false;
+            let reason = "Tunnel cleanup confirmed after automatic recovery";
+            if state.status.last_exit_reason.as_deref() == Some(TUNNEL_CLEANUP_PENDING) {
+                state.status.last_exit_reason = Some(reason.into());
+            }
+            push_log(&mut state, "info", reason);
+            let _ = self.persist(&state);
+        }
+        true
     }
 
     fn prepare_up(&self, request: &UpRequest) -> Result<PreparedUp, DaemonError> {
@@ -1420,6 +2040,7 @@ impl ControlBackend {
             proxy_only,
             routed_tunnel,
             require_hybrid,
+            private_direct,
         ) = {
             let state = self.lock();
             let name =
@@ -1468,6 +2089,7 @@ impl ControlBackend {
                     && mode != "native"
                     && self.tunnel_template.is_some(),
                 state.settings.requires_hybrid_key_exchange(),
+                state.settings.connection.private_direct.unwrap_or(true),
             )
         };
         let rule_sets_dir = self.state_dir.join("rule-sets");
@@ -1478,6 +2100,7 @@ impl ControlBackend {
                     redact(&error.message)
                 ))
             })?;
+        let _ = self.traces.load_geo(self.state_dir.clone(), None, false);
         let profile = load_profile_with_options_and_dns(
             &path,
             None,
@@ -1485,6 +2108,7 @@ impl ControlBackend {
             Some(&rule_sets_dir),
             &dns_preferences,
             require_hybrid,
+            private_direct,
         )
         .map_err(|error| {
             DaemonError::config(format!(
@@ -1537,6 +2161,9 @@ impl ControlBackend {
             runtime,
             previous_state,
             post_quantum_warnings,
+            switch_endpoints: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            reconnect_endpoints: None,
         })
     }
 
@@ -1544,6 +2171,7 @@ impl ControlBackend {
         let mut state = self.lock();
         let previous = state.status.clone();
         state.startup_stage = "preparing";
+        state.startup_stage_started = Instant::now();
         state.status.state = "starting".to_string();
         state.status.profile = Some(name.to_string());
         state.status.since = Some(now_seconds());
@@ -1555,6 +2183,7 @@ impl ControlBackend {
             return Err(error);
         }
         state.attempt = state.attempt.wrapping_add(1);
+        self.traces.clear_game_pause();
         self.traffic.start_session();
         self.routing_logs.clear();
         self.routing_logs.record(
@@ -1582,12 +2211,20 @@ impl ControlBackend {
         state.dns = None;
         state.outbound = None;
         state.profiles.deactivate();
+        advance_startup_stage(&mut state, "failed");
         state.status.state = "error".to_string();
         state.status.profile = Some(name.to_string());
         state.status.since = Some(now_seconds());
         state.status.resolver = None;
         state.status.generation = 0;
-        state.status.last_exit_reason = Some(error.message.clone());
+        state.status.last_exit_reason = Some(if state.profile_switch_guard {
+            format!(
+                "{} · Profile switch protection is held. Retry or select Disconnect to release it.",
+                error.message
+            )
+        } else {
+            error.message.clone()
+        });
         push_log(&mut state, "error", log_message);
         push_event(&mut state, event_kind, format!("profile={name}"));
         if let Err(persist_error) = self.persist(&state) {
@@ -1600,6 +2237,7 @@ impl ControlBackend {
         &self,
         prepared: PreparedUp,
         attempt: u64,
+        automatic_reconnect: bool,
     ) -> Result<StatusResponse, DaemonError> {
         let _lifecycle = self.lifecycle_lock();
         let stop = self.stop_attempt.subscribe();
@@ -1616,6 +2254,9 @@ impl ControlBackend {
             runtime,
             previous_state,
             post_quantum_warnings,
+            switch_endpoints,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            reconnect_endpoints,
         } = prepared;
         let runtime = Arc::new(runtime);
         let generation = runtime.generation();
@@ -1624,7 +2265,39 @@ impl ControlBackend {
         } else {
             format!("outbound {outbound_tag}")
         };
-        let (old_os, old_tunnel, old_proxy, settings, bypass_route, dns_preferences) = {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(endpoints) = &switch_endpoints {
+            let mut state = self.lock();
+            state.switch_endpoints = endpoints.clone();
+            if !state.profile_switch_guard && state.tunnel.is_some() {
+                state.profile_switch_guard = true;
+                advance_startup_stage(&mut state, "switch_guard");
+                if let Err(error) = self.persist(&state) {
+                    state.profile_switch_guard = false;
+                    drop(state);
+                    return Err(self.fail_activation(
+                        &name,
+                        error,
+                        "Could not record profile switch protection".into(),
+                        "up_failed",
+                    ));
+                }
+            }
+            if let Some(tunnel) = &state.tunnel {
+                if let Err(error) = tunnel.set_profile_switch_guard(true) {
+                    let error = Self::profile_switch_guard_error(&error);
+                    drop(state);
+                    return Err(self.fail_activation(
+                        &name,
+                        error,
+                        "Could not arm profile switch protection".into(),
+                        "up_failed",
+                    ));
+                }
+            }
+        }
+
+        let (old_os, old_tunnel, old_proxy, settings, bypass_route, dns_preferences, switch_guard) = {
             let mut state = self.lock();
             (
                 state.os_proxy.take(),
@@ -1633,16 +2306,25 @@ impl ControlBackend {
                 state.settings.clone(),
                 state.bypass_route.clone(),
                 state.dns_preferences.clone(),
+                state.profile_switch_guard,
             )
         };
         if let Some(old_os) = old_os {
             old_os.disable();
         }
-        if let Some(old_tunnel) = old_tunnel {
-            old_tunnel.stop();
-        }
+        let cleanup = old_tunnel
+            .map(|tunnel| self.stop_platform_tunnel(tunnel))
+            .transpose();
         if let Some(old_proxy) = old_proxy {
             old_proxy.stop();
+        }
+        if let Err(error) = cleanup {
+            return Err(self.fail_activation(
+                &name,
+                error,
+                TUNNEL_CLEANUP_PENDING.into(),
+                "up_failed",
+            ));
         }
         self.traffic.activate_profile(&name);
 
@@ -1665,6 +2347,14 @@ impl ControlBackend {
                         observer: Some(self.flow_observer()),
                         prepared: Some(crate::driver_session::PreparedSession {
                             report: Box::new(move |stage| progress.report_startup(attempt, stage)),
+                            automatic_reconnect,
+                            switch_endpoints,
+                            #[cfg(any(
+                                target_os = "linux",
+                                target_os = "macos",
+                                target_os = "windows"
+                            ))]
+                            reconnect_endpoints,
                             #[cfg(target_os = "macos")]
                             dns_timeout: Duration::from_secs(u64::from(
                                 settings.connection.macos_tun_dns_timeout_secs,
@@ -1677,6 +2367,7 @@ impl ControlBackend {
                         route_overlay: bypass_route,
                         rule_sets_dir: Some(self.state_dir.join("rule-sets")),
                         report_proxy_readback: false,
+                        private_direct: settings.connection.private_direct.unwrap_or(true),
                         linux_networkmanager_connectivity_workaround: settings
                             .connection
                             .linux_networkmanager_connectivity_workaround,
@@ -1690,11 +2381,31 @@ impl ControlBackend {
                             .windows_bypass_prefixes
                             .clone(),
                         strict_route: settings.connection.strict_route,
+                        #[cfg(target_os = "linux")]
+                        kill_switch: settings.connection.kill_switch || switch_guard,
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        kill_switch: settings.connection.kill_switch,
                         stop: Some(stop),
                     },
                 ) {
                     Ok(tunnel) => Some(tunnel),
+                    Err(error) if error.code == "ETUNNELCLEANUP" => {
+                        self.record_tunnel_cleanup_pending();
+                        if self.lock().attempt != attempt {
+                            return Err(cancelled());
+                        }
+                        return Err(self.fail_activation(
+                            &name,
+                            error,
+                            TUNNEL_CLEANUP_PENDING.into(),
+                            "up_failed",
+                        ));
+                    }
                     Err(_) if self.lock().attempt != attempt => return Err(cancelled()),
+                    Err(error) if error.code == "ENETWAIT" => {
+                        self.traffic.deactivate_profile();
+                        return Err(error);
+                    }
                     Err(error) => {
                         let log = format!("profile `{name}` failed to start: {}", error.message);
                         return Err(self.fail_activation(&name, error, log, "up_failed"));
@@ -1708,7 +2419,7 @@ impl ControlBackend {
         };
         if self.lock().attempt != attempt {
             if let Some(tunnel) = tunnel {
-                tunnel.stop();
+                let _ = self.stop_platform_tunnel(tunnel);
             }
             return Err(cancelled());
         }
@@ -1738,7 +2449,7 @@ impl ControlBackend {
             Ok(proxy) => proxy,
             Err(error) => {
                 if let Some(tunnel) = tunnel {
-                    tunnel.stop();
+                    let _ = self.stop_platform_tunnel(tunnel);
                 }
                 let log = format!(
                     "local proxy failed to start for `{name}`: {}",
@@ -1753,7 +2464,7 @@ impl ControlBackend {
                 proxy.stop();
             }
             if let Some(tunnel) = tunnel {
-                tunnel.stop();
+                let _ = self.stop_platform_tunnel(tunnel);
             }
             return Err(cancelled());
         }
@@ -1768,7 +2479,7 @@ impl ControlBackend {
                 Err(error) => {
                     drop(proxy);
                     if let Some(tunnel) = tunnel {
-                        tunnel.stop();
+                        let _ = self.stop_platform_tunnel(tunnel);
                     }
                     let log = format!(
                         "OS system proxy failed to start for `{name}`: {}",
@@ -1788,7 +2499,7 @@ impl ControlBackend {
                 os_proxy.disable();
             }
             if let Some(tunnel) = tunnel {
-                tunnel.stop();
+                let _ = self.stop_platform_tunnel(tunnel);
             }
             if let Some(proxy) = proxy {
                 proxy.stop();
@@ -1804,7 +2515,7 @@ impl ControlBackend {
                     os_proxy.disable();
                 }
                 if let Some(tunnel) = tunnel {
-                    tunnel.stop();
+                    let _ = self.stop_platform_tunnel(tunnel);
                 }
                 drop(proxy);
                 let daemon_error = DaemonError::config(format!(
@@ -1815,12 +2526,53 @@ impl ControlBackend {
             }
         };
 
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if switch_guard {
+            let finished = if cfg!(target_os = "linux") && settings.connection.kill_switch {
+                Ok(())
+            } else {
+                tunnel
+                    .as_ref()
+                    .context("the new tunnel is unavailable")
+                    .and_then(|tunnel| tunnel.set_profile_switch_guard(false))
+            };
+            if let Err(error) = finished {
+                drop(state);
+                if let Some(os_proxy) = os_proxy {
+                    os_proxy.disable();
+                }
+                if let Some(tunnel) = tunnel {
+                    let _ = self.stop_platform_tunnel(tunnel);
+                }
+                if let Some(proxy) = proxy {
+                    proxy.stop();
+                }
+                return Err(self.fail_activation(
+                    &name,
+                    Self::profile_switch_guard_error(&error),
+                    "Could not finish profile switch protection".into(),
+                    "up_failed",
+                ));
+            }
+            state.profile_switch_guard = false;
+            state.switch_endpoints.clear();
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(active) = tunnel.as_ref() {
+            let pending = std::mem::take(&mut state.pending_domains);
+            if !state.settings.connection.kill_switch {
+                active
+                    .domain_routes()
+                    .activate(&pending, runtime.snapshot().generation());
+            }
+        }
         state.tunnel = tunnel;
         state.local_proxy = proxy;
         state.os_proxy = os_proxy;
         state.runtime = Some(Arc::clone(&runtime));
         state.dns = Some(dns_config);
         state.outbound = Some(effective_outbound);
+        advance_startup_stage(&mut state, "active");
         state.status.state = "active".to_string();
         state.status.profile = Some(name.clone());
         state.status.since = Some(now_seconds());
@@ -1905,7 +2657,10 @@ impl ControlBackend {
     fn persist(&self, state: &ControlState) -> Result<(), DaemonError> {
         self.sync_metrics(state);
         let persisted = PersistedState {
+            optimizer_profile: state.optimizer_profile,
+            game_preferences: state.game_preferences.clone(),
             cleanup_pending: state.cleanup_pending,
+            profile_switch_guard: state.profile_switch_guard,
             schema: STATE_SCHEMA,
             status: self.status_snapshot(state),
             profiles: state.profiles.clone(),
@@ -2001,10 +2756,21 @@ fn new_metrics() -> MetricsRegistry {
 }
 
 const CLEANUP_PENDING: &str = "Interrupted connection cleanup failed. Check the helper and network permissions, then retry Emergency recovery.";
+const TUNNEL_CLEANUP_PENDING: &str =
+    "Tunnel cleanup could not be confirmed. The core will retry automatically.";
+
+fn pending_tunnel_cleanup() -> DaemonError {
+    DaemonError::new("ETUNNELCLEANUP", TUNNEL_CLEANUP_PENDING, None, 1)
+}
 
 fn ensure_cleanup_complete(state: &ControlState) -> Result<(), DaemonError> {
     if state.cleanup_pending {
-        return Err(DaemonError::new("EBUSY", CLEANUP_PENDING, None, 1));
+        let message = if cfg!(target_os = "macos") {
+            TUNNEL_CLEANUP_PENDING
+        } else {
+            CLEANUP_PENDING
+        };
+        return Err(DaemonError::new("EBUSY", message, None, 1));
     }
     Ok(())
 }
@@ -2041,6 +2807,16 @@ fn cleanup_interrupted_session(
         }
     }
     #[cfg(target_os = "macos")]
+    if matches!(
+        settings.connection.mode.as_str(),
+        "tun" | "tun+system-proxy" | "tun+local-proxy"
+    ) {
+        if let Some(args) = template {
+            crate::driver_macos::repair_interrupted_session(args)
+                .map_err(|_| pending_tunnel_cleanup())?;
+        }
+    }
+    #[cfg(target_os = "macos")]
     if manage_os_proxy && mode_uses_os_proxy(&settings.connection.mode) {
         ordonnanz_platform::macos::MacosSystemProxy::new()
             .clear_matching("127.0.0.1", settings.connection.proxy_port)
@@ -2052,9 +2828,16 @@ fn cleanup_interrupted_session(
 
 fn fresh_state() -> ControlState {
     ControlState {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        pending_domains: Default::default(),
+        optimizer_profile: Default::default(),
+        game_preferences: BTreeMap::new(),
         cleanup_pending: false,
+        profile_switch_guard: false,
+        switch_endpoints: BTreeMap::new(),
         attempt: 0,
         startup_stage: "preparing",
+        startup_stage_started: Instant::now(),
         status: StatusResponse {
             state: "idle".to_string(),
             ..StatusResponse::default()
@@ -2182,7 +2965,7 @@ fn recover_runtime(
     store: &mut ProfileStore,
     bypass_route: Option<&RouteConfig>,
     rule_sets_dir: &Path,
-    dns_policy: (&DnsPreferences, bool),
+    dns_policy: (&DnsPreferences, bool, bool),
 ) -> Result<(Runtime, PipelineConfig, OutboundConfig)> {
     let profile = load_profile_with_options_and_dns(
         path,
@@ -2191,6 +2974,7 @@ fn recover_runtime(
         Some(rule_sets_dir),
         dns_policy.0,
         dns_policy.1,
+        dns_policy.2,
     )?;
     let DaemonProfile {
         outbound,
@@ -2355,7 +3139,7 @@ fn dns_route_stage_label(stage: TraceStage) -> &'static str {
     }
 }
 
-fn dns_resolver_options(udp_available: bool) -> Vec<DnsResolverOptionView> {
+fn dns_resolver_options(udp_available: bool, bypass_iran: bool) -> Vec<DnsResolverOptionView> {
     let mut options = Vec::with_capacity(REMOTE_DNS_PRESETS.len() + LOCAL_DNS_PRESETS.len() + 2);
     for preset in &REMOTE_DNS_PRESETS {
         let available = preset.protocol != "udp" || udp_available;
@@ -2367,7 +3151,7 @@ fn dns_resolver_options(udp_available: bool) -> Vec<DnsResolverOptionView> {
             protocol: preset.protocol.to_string(),
             available,
             note: (!available).then(|| {
-                "The active profile carries TCP only (for example VLESS Vision); choose a DoH/DoT resolver or Automatic."
+                "The active profile cannot carry UDP DNS; choose a DoH/DoT resolver or Automatic."
                     .to_string()
             }),
         });
@@ -2379,6 +3163,48 @@ fn dns_resolver_options(udp_available: bool) -> Vec<DnsResolverOptionView> {
             scope: "local".to_string(),
             address: preset.address.to_string(),
             protocol: preset.protocol.to_string(),
+            available: true,
+            note: None,
+        });
+    }
+    for resolver in crate::resolver_catalog::RESOLVERS.iter() {
+        let local = resolver.country == "IR";
+        if local && !bypass_iran {
+            continue;
+        }
+        let scope = if local { "local" } else { "remote" };
+        for &ip in &resolver.addresses {
+            let address = format!("udp://{}", std::net::SocketAddr::new(ip, 53));
+            if options
+                .iter()
+                .any(|option| option.scope == scope && option.address == address)
+            {
+                continue;
+            }
+            options.push(DnsResolverOptionView {
+                id: address.clone(),
+                label: format!("{} ({ip})", resolver.name),
+                scope: scope.to_string(),
+                address,
+                protocol: "udp".to_string(),
+                available: local || udp_available,
+                note: (!local && !udp_available).then(|| {
+                    "This profile needs an encrypted DNS resolver or Automatic.".to_string()
+                }),
+            });
+        }
+    }
+    for (name, host) in [
+        ("UncensoredDNS Anycast", "anycast.uncensoreddns.org"),
+        ("UncensoredDNS Denmark", "unicast.uncensoreddns.org"),
+    ] {
+        let address = format!("https://{host}/dns-query");
+        options.push(DnsResolverOptionView {
+            id: address.clone(),
+            label: format!("{name} DoH"),
+            scope: "remote".to_string(),
+            address,
+            protocol: "doh".to_string(),
             available: true,
             note: None,
         });
@@ -2397,8 +3223,8 @@ fn dns_resolver_options(udp_available: bool) -> Vec<DnsResolverOptionView> {
     options
 }
 
-fn dns_server_views(dns: &PipelineConfig) -> Vec<DnsServerView> {
-    dns.servers
+fn dns_server_views(servers: &[Server]) -> Vec<DnsServerView> {
+    servers
         .iter()
         .map(|server| DnsServerView {
             tag: server.tag.clone(),
@@ -2408,8 +3234,8 @@ fn dns_server_views(dns: &PipelineConfig) -> Vec<DnsServerView> {
         .collect()
 }
 
-fn dns_rule_views(dns: &PipelineConfig) -> Vec<DnsRuleView> {
-    dns.rules
+fn dns_rule_views(rules: &[ordonnanz_dns::Rule]) -> Vec<DnsRuleView> {
+    rules
         .iter()
         .map(|rule| DnsRuleView {
             server: rule.server.clone(),
@@ -2419,26 +3245,23 @@ fn dns_rule_views(dns: &PipelineConfig) -> Vec<DnsRuleView> {
         .collect()
 }
 
-fn dns_local_server_tag(dns: &PipelineConfig) -> Option<String> {
-    dns.servers
+fn dns_local_server_tag(servers: &[Server]) -> Option<String> {
+    servers
         .iter()
         .find(|server| server_path_label(server, RouteDisposition::Proxy) == "local")
         .map(|server| server.tag.clone())
 }
 
-fn dns_remote_server_tag(dns: &PipelineConfig) -> Option<String> {
+fn dns_remote_server_tag(servers: &[Server], final_server: Option<&str>) -> Option<String> {
     let tunnel = |server: &&Server| server_path_label(server, RouteDisposition::Proxy) == "tunnel";
-    if let Some(final_server) = dns.final_server.as_deref() {
-        if let Some(server) = dns.servers.iter().find(|server| server.tag == final_server) {
+    if let Some(final_server) = final_server {
+        if let Some(server) = servers.iter().find(|server| server.tag == final_server) {
             if tunnel(&server) {
                 return Some(final_server.to_string());
             }
         }
     }
-    dns.servers
-        .iter()
-        .find(tunnel)
-        .map(|server| server.tag.clone())
+    servers.iter().find(tunnel).map(|server| server.tag.clone())
 }
 
 fn query_local_dns_servers() -> Vec<std::net::SocketAddr> {
@@ -2498,6 +3321,22 @@ fn push_log(state: &mut ControlState, level: &str, message: impl Into<String>) {
     if state.logs.len() > MAX_LOG_ENTRIES {
         state.logs.remove(0);
     }
+}
+
+fn advance_startup_stage(state: &mut ControlState, next: &'static str) {
+    if state.status.state != "starting" || state.startup_stage == next {
+        return;
+    }
+    let now = Instant::now();
+    let elapsed = now.duration_since(state.startup_stage_started).as_millis();
+    let stage = state.startup_stage;
+    push_log(
+        state,
+        "info",
+        format!("connection startup: {stage} took {elapsed} ms, next={next}"),
+    );
+    state.startup_stage = next;
+    state.startup_stage_started = now;
 }
 
 fn push_event(state: &mut ControlState, kind: &str, detail: impl Into<String>) {
@@ -3420,6 +4259,9 @@ fn tun_config(settings: &SettingsDocument) -> ordonnanz_client_core::netstack::N
         tcp_buffer: usize::from(connection.tun_tcp_buffer_kib) * 1024,
         tcp_queue_chunks: usize::from(connection.tun_tcp_queue_chunks),
         poll_interval_ms: u64::from(connection.tun_poll_interval_ms),
+        adaptive_jitter: connection.tun_adaptive_jitter,
+        stream_buffer_mib: usize::from(connection.tun_stream_buffer_mib),
+        priority: connection.tun_priority,
         ..Default::default()
     }
 }
@@ -3439,6 +4281,16 @@ fn validate_tun_resources(settings: &SettingsDocument) -> Result<(), DaemonError
     if !matches!(connection.tun_tcp_queue_chunks, 4 | 8 | 16 | 32) {
         return Err(DaemonError::invalid(
             "settings.connection.tun_tcp_queue_chunks must be 4, 8, 16 or 32",
+        ));
+    }
+    if !connection.tun_priority.is_valid() {
+        return Err(DaemonError::invalid(
+            "settings.connection.tun_priority.normal_interval must be 1, 2 or 4",
+        ));
+    }
+    if !matches!(connection.tun_stream_buffer_mib, 0 | 1 | 4 | 8 | 16) {
+        return Err(DaemonError::invalid(
+            "settings.connection.tun_stream_buffer_mib must be 0, 1, 4, 8 or 16",
         ));
     }
     if !matches!(connection.tun_poll_interval_ms, 5 | 10 | 20) {
@@ -4060,6 +4912,11 @@ fn settings_capabilities(
             },
         },
         CapabilityView {
+            key: "connection.kill_switch".to_string(),
+            supported: cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")) && tun_helper_available,
+            detail: "Blocks direct internet when helper-based TUN is disconnected or unavailable.".into(),
+        },
+        CapabilityView {
             key: "connection.native_vpn".to_string(),
             supported: cfg!(target_os = "macos") && ne_ipc_available,
             detail: if cfg!(target_os = "macos") && ne_ipc_available {
@@ -4207,6 +5064,7 @@ fn validate_test_request(
         kind.as_str(),
         "url"
             | "latency"
+            | "gaming_latency"
             | "ping"
             | "exit_ip"
             | "speed"
@@ -4219,7 +5077,7 @@ fn validate_test_request(
             | "compound"
     ) {
         return Err(DaemonError::invalid(
-            "test kind must be url, latency, ping, exit_ip, speed, tcp_download, tcp_upload, udp_download, udp_upload, dns, services or compound",
+            "test kind must be url, latency, gaming_latency, ping, exit_ip, speed, tcp_download, tcp_upload, udp_download, udp_upload, dns, services or compound",
         ));
     }
     let timeout_secs = request
@@ -4230,7 +5088,10 @@ fn validate_test_request(
             "test timeout_secs must be between 1 and 120",
         ));
     }
-    let url = if matches!(kind.as_str(), "url" | "latency" | "ping" | "compound") {
+    let url = if matches!(
+        kind.as_str(),
+        "url" | "latency" | "gaming_latency" | "ping" | "compound"
+    ) {
         let raw = request
             .url
             .clone()
@@ -4263,6 +5124,14 @@ fn validate_test_request(
     } else {
         request.url.as_deref().map(validate_test_url).transpose()?
     };
+    if kind == "gaming_latency"
+        && !ordonnanz_gaming::catalog::TITLES.iter().any(|t| {
+            !t.service.is_empty()
+                && url.as_deref() == Some(format!("https://{}/", t.service).as_str())
+        })
+    {
+        return Err(DaemonError::invalid("Select a supported gaming service"));
+    }
     let services = if matches!(kind.as_str(), "services" | "compound") {
         let source = if request.services.is_empty() {
             settings.testing.service_checks.clone()
@@ -4311,8 +5180,14 @@ fn validate_test_request(
             ));
         }
     }
+    if request.network_path.is_some() && request.profile.is_none() {
+        return Err(DaemonError::invalid(
+            "Select a profile to choose a test network path.",
+        ));
+    }
     Ok(TestRequest {
         profile: request.profile,
+        network_path: request.network_path,
         kind,
         url,
         timeout_secs: Some(timeout_secs),
@@ -4417,8 +5292,31 @@ impl TestOutcome {
     }
 }
 
-async fn perform_url_test(url: &str, outbound: Option<&OutboundConfig>) -> TestOutcome {
-    perform_http_test(url, "GET", outbound).await
+fn profile_dial_detail(error: &OutboundError) -> &'static str {
+    match error {
+        OutboundError::Tls(TlsError::UnsupportedCertificateKey) => {
+            "The profile server presented an unsupported certificate key type. Check the server name and ask the provider which certificate the server presents."
+        }
+        OutboundError::Tls(TlsError::UnsupportedFingerprint(_)) => {
+            "The profile uses an unsupported TLS fingerprint. Choose one supported by this build and your provider."
+        }
+        OutboundError::Tls(TlsError::HybridKeyExchangeRequired) => {
+            "The profile server did not negotiate the required hybrid TLS key exchange."
+        }
+        OutboundError::Tls(TlsError::Certificate(_)) => {
+            "Could not verify the profile server's TLS certificate. Check the server name and configured certificate or authentication settings."
+        }
+        OutboundError::Tls(TlsError::Reality(_)) | OutboundError::Reality(_) => {
+            "Could not authenticate the profile server with REALITY. Check the server name and REALITY settings."
+        }
+        OutboundError::Tls(_) => {
+            "TLS handshake with the profile server failed. Check the server and TLS settings."
+        }
+        OutboundError::Resolve(..) => {
+            "Could not resolve the profile server address. Check the configured hostname and network."
+        }
+        _ => "Profile dial failed. Check the server and profile settings.",
+    }
 }
 
 /// Send a health probe through the supplied connector and report only success or failure.
@@ -4427,13 +5325,18 @@ pub(crate) async fn probe_outbound_http(
     method: &str,
     outbound: &OutboundConfig,
 ) -> bool {
-    perform_http_test(url, method, Some(outbound)).await.status == "pass"
+    let mut stage = "preparing the health probe";
+    perform_http_test(url, method, Some(outbound), &mut stage)
+        .await
+        .status
+        == "pass"
 }
 
 async fn perform_http_test(
     url: &str,
     method: &str,
     outbound: Option<&OutboundConfig>,
+    stage: &mut &'static str,
 ) -> TestOutcome {
     let Some(outbound) = outbound else {
         return TestOutcome::unknown(
@@ -4458,12 +5361,26 @@ async fn perform_http_test(
     };
     let port = parsed.port_or_known_default().unwrap_or(80);
     let started = Instant::now();
-    let Ok(mut io) = connect_outbound(outbound, Target::new(target_host, port)).await else {
-        return TestOutcome::unknown(
-            "Profile dial failed. Check the server and profile settings.".into(),
-        );
+    *stage = "opening the profile connection";
+    let https = parsed.scheme() == "https";
+    let require_hybrid = outbound
+        .tls()
+        .is_some_and(|tls| tls.require_hybrid_key_exchange);
+    let dial = async {
+        let result = connect_outbound(outbound, Target::new(target_host, port)).await;
+        (result, elapsed_ms(started))
     };
-    let connect_ms = elapsed_ms(started);
+    let ((result, connect_ms), prepared) = tokio::join!(dial, async {
+        if https {
+            ordonnanz_client_core::outbound::prepare_https_policy(require_hybrid).await
+        } else {
+            Ok(())
+        }
+    });
+    let mut io = match result {
+        Ok(io) => io,
+        Err(error) => return TestOutcome::unknown(profile_dial_detail(&error).into()),
+    };
     let failure = |reason: &str| {
         TestOutcome::fail(
             TestResultView {
@@ -4475,10 +5392,11 @@ async fn perform_http_test(
         )
     };
     let mut https_detail = String::new();
-    if parsed.scheme() == "https" {
-        let require_hybrid = outbound
-            .tls()
-            .is_some_and(|tls| tls.require_hybrid_key_exchange);
+    if https {
+        *stage = "establishing HTTPS to the test site";
+        if prepared.is_err() {
+            return failure("HTTPS trust configuration unavailable");
+        }
         match ordonnanz_client_core::outbound::secure_https_stream_with_policy(
             io,
             host,
@@ -4496,6 +5414,13 @@ async fn perform_http_test(
             Err(_) => return failure("HTTPS handshake or certificate verification failed"),
         }
     }
+    // Plain HTTP has no TLS interval. Use the same timestamp for the end of
+    // setup and the start of the response so the stages always sum to total.
+    let ready_ms = if https {
+        elapsed_ms(started)
+    } else {
+        connect_ms
+    };
     let authority = match parsed.port() {
         Some(port) => format!("{authority}:{port}"),
         None => authority.to_owned(),
@@ -4508,10 +5433,12 @@ async fn perform_http_test(
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: ordonnanz-test/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
+    *stage = "sending the HTTP request";
     if io.write_all(request.as_bytes()).await.is_err() || io.flush().await.is_err() {
         return failure("Could not send the HTTP request");
     }
     // Stop at the final response headers. A large or streaming body must not inflate latency.
+    *stage = "waiting for HTTP response headers";
     let mut head = Vec::new();
     let mut buffer = [0_u8; 2048];
     let mut received = 0;
@@ -4548,6 +5475,8 @@ async fn perform_http_test(
     let latency_ms = elapsed_ms(started);
     let result = TestResultView {
         connect_ms: Some(connect_ms),
+        tls_ms: https.then(|| ready_ms.saturating_sub(connect_ms)),
+        response_ms: Some(latency_ms.saturating_sub(ready_ms)),
         latency_ms: Some(latency_ms),
         status_code: Some(status),
         detail: format!(
@@ -4563,11 +5492,10 @@ async fn perform_http_test(
     }
 }
 
-const DEFAULT_TCP_DOWNLOAD_URL: &str = "http://speed.cloudflare.com/__down?bytes=4000000";
-const DEFAULT_TCP_UPLOAD_URL: &str = "http://speed.cloudflare.com/__up";
-const TCP_DOWNLOAD_LIMIT_BYTES: usize = 16 * 1024 * 1024;
-const TCP_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
-const UDP_ECHO_PACKETS: usize = 64;
+const DEFAULT_TCP_DOWNLOAD_URL: &str = "https://speed.cloudflare.com/__down?bytes=4096";
+const DEFAULT_TCP_UPLOAD_URL: &str = "https://speed.cloudflare.com/__up";
+const TCP_SPEED_SAMPLE_BYTES: usize = 4096;
+const UDP_SPEED_PROBES: u8 = 3;
 const UDP_ECHO_PAYLOAD_BYTES: usize = 1024;
 
 fn host_from_text(host: &str) -> Result<Host, String> {
@@ -4583,14 +5511,48 @@ fn host_from_text(host: &str) -> Result<Host, String> {
     }
 }
 
-fn parse_http_target(url: &str) -> Result<(Host, u16, String, String, String), String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| "invalid test URL".to_string())?;
+async fn open_tcp_speed_stream(
+    url: &str,
+    outbound: &OutboundConfig,
+    stage: &mut &'static str,
+) -> Result<(Box<dyn OutboundIo>, String, String), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid speed test URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("Use an HTTP or HTTPS speed test URL without credentials".into());
+    }
     let host = parsed
         .host_str()
-        .ok_or_else(|| "test URL has no host".to_string())?
-        .to_string();
+        .ok_or_else(|| "Speed test URL has no host".to_string())?;
+    let tls_host = host.trim_start_matches('[').trim_end_matches(']');
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let target_host = host_from_text(&host)?;
+    let target_host = host_from_text(tls_host)?;
+    *stage = "opening the profile connection";
+    let mut io = connect_outbound(outbound, Target::new(target_host, port))
+        .await
+        .map_err(|error| profile_dial_detail(&error).to_string())?;
+    if parsed.scheme() == "https" {
+        *stage = "establishing HTTPS to the speed test site";
+        let require_hybrid = outbound
+            .tls()
+            .is_some_and(|tls| tls.require_hybrid_key_exchange);
+        (io, _) = secure_https_stream_with_policy(io, tls_host, require_hybrid)
+            .await
+            .map_err(|_| {
+                if require_hybrid {
+                    "Speed test HTTPS handshake failed with hybrid key exchange required"
+                } else {
+                    "Speed test HTTPS handshake or certificate verification failed"
+                }
+                .to_string()
+            })?;
+    }
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
     let mut path = parsed.path().to_string();
     if path.is_empty() {
         path.push('/');
@@ -4599,7 +5561,7 @@ fn parse_http_target(url: &str) -> Result<(Host, u16, String, String, String), S
         path.push('?');
         path.push_str(query);
     }
-    Ok((target_host, port, host, path, parsed.scheme().to_string()))
+    Ok((io, authority, path))
 }
 
 fn format_mbps(bytes: u64, elapsed: Duration) -> String {
@@ -4663,48 +5625,30 @@ async fn perform_ping_test(url: &str, outbound: Option<&OutboundConfig>) -> Test
                 ..TestResultView::default()
             })
         }
-        Err(error) => {
-            TestOutcome::unknown(format!("TCP ping failed: {}", redact(&error.to_string())))
-        }
+        Err(error) => TestOutcome::unknown(profile_dial_detail(&error).into()),
     }
 }
 
 async fn perform_tcp_download_test(
     request: &TestRequest,
     outbound: Option<&OutboundConfig>,
+    stage: &mut &'static str,
 ) -> TestOutcome {
     let Some(outbound) = outbound else {
         return TestOutcome::unknown(
             "no active tunnel outbound; connect a profile first".to_string(),
         );
     };
-    let url = request
-        .url
-        .as_deref()
-        .unwrap_or(DEFAULT_TCP_DOWNLOAD_URL)
-        .to_string();
-    let (target_host, port, host, path, scheme) = match parse_http_target(&url) {
+    let url = request.url.as_deref().unwrap_or(DEFAULT_TCP_DOWNLOAD_URL);
+    let (mut io, host, path) = match open_tcp_speed_stream(url, outbound, stage).await {
         Ok(parsed) => parsed,
         Err(error) => return TestOutcome::unknown(error),
-    };
-    if scheme != "http" {
-        return TestOutcome::unknown(
-            "TCP download speed uses plain http:// speed endpoints".to_string(),
-        );
-    }
-    let mut io = match connect_outbound(outbound, Target::new(target_host, port)).await {
-        Ok(io) => io,
-        Err(error) => {
-            return TestOutcome::unknown(format!(
-                "tunnel dial failed: {}",
-                redact(&error.to_string())
-            ));
-        }
     };
     let request_bytes = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ordonnanz-test/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
     let started = Instant::now();
+    *stage = "sending the download request";
     if let Err(error) = io.write_all(request_bytes.as_bytes()).await {
         return TestOutcome::unknown(format!(
             "tunnel write failed: {}",
@@ -4718,10 +5662,11 @@ async fn perform_tcp_download_test(
         ));
     }
     let mut response = Vec::new();
-    let mut buffer = [0_u8; 16 * 1024];
+    let mut buffer = [0_u8; TCP_SPEED_SAMPLE_BYTES];
     let mut header_end: Option<usize> = None;
-    let mut head_text = String::new();
+    let mut status = None;
     let mut content_length: Option<usize> = None;
+    *stage = "waiting for download response headers";
     loop {
         match io.read(&mut buffer).await {
             Ok(0) => break,
@@ -4732,19 +5677,36 @@ async fn perform_tcp_download_test(
                         response.windows(4).position(|window| window == b"\r\n\r\n")
                     {
                         header_end = Some(position + 4);
-                        head_text = String::from_utf8_lossy(&response[..position]).into_owned();
-                        content_length = header_content_length(&head_text);
+                        let head = String::from_utf8_lossy(&response[..position]);
+                        let Some(code) = parse_http_status(&head) else {
+                            return TestOutcome::unknown(
+                                "Download endpoint returned an invalid HTTP response".into(),
+                            );
+                        };
+                        if !(200..300).contains(&code) {
+                            return TestOutcome::fail(
+                                TestResultView {
+                                    status_code: Some(code),
+                                    detail: format!("Download endpoint answered HTTP {code}"),
+                                    ..TestResultView::default()
+                                },
+                                format!("Download endpoint answered HTTP {code}"),
+                            );
+                        }
+                        status = Some(code);
+                        content_length = header_content_length(&head);
+                        *stage = "receiving the download body";
                     }
                 }
                 if let Some(end) = header_end {
                     if content_length.is_some_and(|length| response.len() - end >= length) {
                         break;
                     }
-                    if response.len() - end >= TCP_DOWNLOAD_LIMIT_BYTES {
+                    if response.len() - end >= TCP_SPEED_SAMPLE_BYTES {
                         break;
                     }
                 }
-                if response.len() > TCP_DOWNLOAD_LIMIT_BYTES + 64 * 1024 {
+                if header_end.is_none() && response.len() > 64 * 1024 {
                     break;
                 }
             }
@@ -4760,21 +5722,17 @@ async fn perform_tcp_download_test(
     let Some(end) = header_end else {
         return TestOutcome::unknown("download endpoint returned no HTTP headers".to_string());
     };
-    let Some(status) = parse_http_status(&head_text) else {
-        return TestOutcome::unknown(
-            "download endpoint returned an invalid HTTP response".to_string(),
-        );
+    let Some(status) = status else {
+        return TestOutcome::unknown("Download endpoint returned no HTTP status".into());
     };
-    let downloaded = response.len().saturating_sub(end) as u64;
-    if !(200..400).contains(&status) {
-        return TestOutcome::fail(
-            TestResultView {
-                status_code: Some(status),
-                detail: format!("Download endpoint answered HTTP {status}"),
-                ..TestResultView::default()
-            },
-            format!("download endpoint answered HTTP {status}"),
-        );
+    let expected = content_length
+        .unwrap_or(TCP_SPEED_SAMPLE_BYTES)
+        .min(TCP_SPEED_SAMPLE_BYTES);
+    let downloaded = (response.len() - end).min(expected);
+    if content_length.is_some() && downloaded < expected {
+        return TestOutcome::unknown(format!(
+            "Download ended after {downloaded} of {expected} expected bytes."
+        ));
     }
     if downloaded == 0 {
         return TestOutcome::fail(
@@ -4786,13 +5744,14 @@ async fn perform_tcp_download_test(
             "download endpoint returned an empty body".to_string(),
         );
     }
+    let downloaded = downloaded as u64;
     let bps = ((downloaded as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
     TestOutcome::pass(TestResultView {
         status_code: Some(status),
         download_bps: Some(bps),
         latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
         detail: format!(
-            "TCP download {} in {} ms ({})",
+            "TCP download sample: {} in {} ms ({})",
             format_transfer_bytes(downloaded),
             elapsed.as_millis(),
             format_mbps(downloaded, elapsed)
@@ -4804,56 +5763,36 @@ async fn perform_tcp_download_test(
 async fn perform_tcp_upload_test(
     request: &TestRequest,
     outbound: Option<&OutboundConfig>,
+    stage: &mut &'static str,
 ) -> TestOutcome {
     let Some(outbound) = outbound else {
         return TestOutcome::unknown(
             "no active tunnel outbound; connect a profile first".to_string(),
         );
     };
-    let url = request
-        .url
-        .as_deref()
-        .unwrap_or(DEFAULT_TCP_UPLOAD_URL)
-        .to_string();
-    let (target_host, port, host, path, scheme) = match parse_http_target(&url) {
+    let url = request.url.as_deref().unwrap_or(DEFAULT_TCP_UPLOAD_URL);
+    let (mut io, host, path) = match open_tcp_speed_stream(url, outbound, stage).await {
         Ok(parsed) => parsed,
         Err(error) => return TestOutcome::unknown(error),
     };
-    if scheme != "http" {
-        return TestOutcome::unknown(
-            "TCP upload speed uses plain http:// speed endpoints".to_string(),
-        );
-    }
-    let mut io = match connect_outbound(outbound, Target::new(target_host, port)).await {
-        Ok(io) => io,
-        Err(error) => {
-            return TestOutcome::unknown(format!(
-                "tunnel dial failed: {}",
-                redact(&error.to_string())
-            ));
-        }
-    };
     let headers = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ordonnanz-test/0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {TCP_UPLOAD_BYTES}\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ordonnanz-test/0.1\r\nContent-Type: application/octet-stream\r\nContent-Length: {TCP_SPEED_SAMPLE_BYTES}\r\nConnection: close\r\n\r\n"
     );
-    let chunk = vec![0_u8; 64 * 1024];
+    let sample = [0_u8; TCP_SPEED_SAMPLE_BYTES];
     let started = Instant::now();
+    *stage = "sending the upload request";
     if let Err(error) = io.write_all(headers.as_bytes()).await {
         return TestOutcome::unknown(format!(
             "tunnel write failed: {}",
             redact(&error.to_string())
         ));
     }
-    let mut remaining = TCP_UPLOAD_BYTES;
-    while remaining > 0 {
-        let take = remaining.min(chunk.len());
-        if let Err(error) = io.write_all(&chunk[..take]).await {
-            return TestOutcome::unknown(format!(
-                "tunnel write failed: {}",
-                redact(&error.to_string())
-            ));
-        }
-        remaining -= take;
+    *stage = "sending the upload body";
+    if let Err(error) = io.write_all(&sample).await {
+        return TestOutcome::unknown(format!(
+            "tunnel write failed: {}",
+            redact(&error.to_string())
+        ));
     }
     if let Err(error) = io.flush().await {
         return TestOutcome::unknown(format!(
@@ -4862,6 +5801,7 @@ async fn perform_tcp_upload_test(
         ));
     }
     let mut response_head = Vec::new();
+    *stage = "waiting for upload response headers";
     let mut buffer = [0_u8; 4096];
     loop {
         match io.read(&mut buffer).await {
@@ -4884,11 +5824,14 @@ async fn perform_tcp_upload_test(
         }
     }
     let elapsed = started.elapsed();
+    if !response_head.windows(4).any(|window| window == b"\r\n\r\n") {
+        return TestOutcome::unknown("Upload endpoint returned no complete HTTP headers".into());
+    }
     let head_text = String::from_utf8_lossy(&response_head);
     let Some(status) = parse_http_status(&head_text) else {
         return TestOutcome::unknown("upload endpoint returned no valid HTTP response".to_string());
     };
-    if !(200..400).contains(&status) {
+    if !(200..300).contains(&status) {
         return TestOutcome::fail(
             TestResultView {
                 status_code: Some(status),
@@ -4898,14 +5841,14 @@ async fn perform_tcp_upload_test(
             format!("upload endpoint answered HTTP {status}"),
         );
     }
-    let uploaded = TCP_UPLOAD_BYTES as u64;
+    let uploaded = TCP_SPEED_SAMPLE_BYTES as u64;
     let bps = ((uploaded as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
     TestOutcome::pass(TestResultView {
         status_code: Some(status),
         upload_bps: Some(bps),
         latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
         detail: format!(
-            "TCP upload {} in {} ms ({})",
+            "TCP upload sample: {} in {} ms ({})",
             format_transfer_bytes(uploaded),
             elapsed.as_millis(),
             format_mbps(uploaded, elapsed)
@@ -4933,6 +5876,7 @@ fn parse_udp_echo_target(url: &str) -> Result<(Host, u16), String> {
 const DEFAULT_UDP_STUN_HOST: &str = "stun.l.google.com";
 const DEFAULT_UDP_STUN_PORT: u16 = 19_302;
 const DEFAULT_UDP_STUN_PAYLOAD_BYTES: usize = 1024;
+const UDP_SPEED_REPLY_WINDOW: Duration = Duration::from_secs(2);
 
 fn stun_speed_request(index: u16, payload_bytes: usize) -> Vec<u8> {
     let value_len = payload_bytes.saturating_sub(24).max(4);
@@ -4965,6 +5909,7 @@ async fn perform_udp_speed_test(
     request: &TestRequest,
     outbound: Option<&OutboundConfig>,
     upload: bool,
+    stage: &mut &'static str,
 ) -> TestOutcome {
     let Some(outbound) = outbound else {
         return TestOutcome::unknown(
@@ -4983,6 +5928,7 @@ async fn perform_udp_speed_test(
             DEFAULT_UDP_STUN_PORT,
         )
     };
+    *stage = "opening the profile UDP association";
     let mut client = match connect_outbound_udp(outbound, Target::new(host, port)).await {
         Ok(client) => client,
         Err(error) => {
@@ -4992,141 +5938,75 @@ async fn perform_udp_speed_test(
             ));
         }
     };
-    if custom_url.is_none() {
-        let started = Instant::now();
-        if upload {
-            let mut sent = 0_u64;
-            for index in 0..UDP_ECHO_PACKETS {
-                let payload = stun_speed_request(index as u16, DEFAULT_UDP_STUN_PAYLOAD_BYTES);
-                sent = sent.saturating_add(payload.len() as u64);
-                if let Err(error) = client.send(&payload).await {
-                    return TestOutcome::unknown(format!(
-                        "UDP STUN send failed: {}",
-                        redact(&error.to_string())
-                    ));
-                }
-            }
-            let elapsed = started.elapsed();
-            if let Err(error) = client.recv().await {
-                return TestOutcome::unknown(format!(
-                    "UDP STUN response failed: {}",
-                    redact(&error.to_string())
-                ));
-            }
-            let bps = ((sent as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
-            return TestOutcome::pass(TestResultView {
-                upload_bps: Some(bps),
-                latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
-                detail: format!(
-                    "UDP STUN upload {} in {} ms ({}) via {DEFAULT_UDP_STUN_HOST}:{DEFAULT_UDP_STUN_PORT}",
-                    format_transfer_bytes(sent),
-                    elapsed.as_millis(),
-                    format_mbps(sent, elapsed)
-                ),
-                ..TestResultView::default()
-            });
-        }
-        for index in 0..UDP_ECHO_PACKETS {
-            let payload = stun_speed_request(index as u16, DEFAULT_UDP_STUN_PAYLOAD_BYTES);
-            if let Err(error) = client.send(&payload).await {
-                return TestOutcome::unknown(format!(
-                    "UDP STUN send failed: {}",
-                    redact(&error.to_string())
-                ));
-            }
-        }
-        let mut received = 0_u64;
-        for _ in 0..UDP_ECHO_PACKETS {
-            match client.recv().await {
-                Ok(reply) => received = received.saturating_add(reply.len() as u64),
-                Err(error) => {
-                    return TestOutcome::unknown(format!(
-                        "UDP STUN receive failed: {}",
-                        redact(&error.to_string())
-                    ));
-                }
-            }
-        }
-        let elapsed = started.elapsed();
-        if received == 0 {
-            return TestOutcome::unknown("UDP STUN endpoint returned no responses".to_string());
-        }
-        let bps = ((received as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
-        return TestOutcome::pass(TestResultView {
-            download_bps: Some(bps),
-            latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
-            detail: format!(
-                "UDP STUN round-trip {} in {} ms ({}) via {DEFAULT_UDP_STUN_HOST}:{DEFAULT_UDP_STUN_PORT}",
-                format_transfer_bytes(received),
-                elapsed.as_millis(),
-                format_mbps(received, elapsed)
-            ),
-            ..TestResultView::default()
-        });
-    }
-    let payload = [0x5a_u8; UDP_ECHO_PAYLOAD_BYTES];
+    let protocol = if custom_url.is_some() { "echo" } else { "STUN" };
+    *stage = "sending UDP probes";
     let started = Instant::now();
-    if upload {
-        for _ in 0..UDP_ECHO_PACKETS {
-            if let Err(error) = client.send(&payload).await {
-                return TestOutcome::unknown(format!(
-                    "UDP echo send failed: {}",
-                    redact(&error.to_string())
-                ));
-            }
+    let mut probes = Vec::new();
+    for index in 0..UDP_SPEED_PROBES {
+        let payload = if custom_url.is_some() {
+            let mut payload = vec![0x5a; UDP_ECHO_PAYLOAD_BYTES];
+            payload[0] = index;
+            payload
+        } else {
+            stun_speed_request(u16::from(index), DEFAULT_UDP_STUN_PAYLOAD_BYTES)
+        };
+        if let Err(error) = client.send(&payload).await {
+            return TestOutcome::unknown(format!(
+                "UDP {protocol} send failed: {}",
+                redact(&error.to_string())
+            ));
         }
-        let elapsed = started.elapsed();
-        let sent = (UDP_ECHO_PACKETS * UDP_ECHO_PAYLOAD_BYTES) as u64;
-        let bps = ((sent as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
-        TestOutcome::pass(TestResultView {
-            upload_bps: Some(bps),
-            latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
-            detail: format!(
-                "UDP echo upload {} in {} ms ({})",
-                format_transfer_bytes(sent),
-                elapsed.as_millis(),
-                format_mbps(sent, elapsed)
-            ),
-            ..TestResultView::default()
-        })
-    } else {
-        for _ in 0..UDP_ECHO_PACKETS {
-            if let Err(error) = client.send(&payload).await {
-                return TestOutcome::unknown(format!(
-                    "UDP echo send failed: {}",
-                    redact(&error.to_string())
-                ));
-            }
-        }
-        let mut received = 0_u64;
-        for _ in 0..UDP_ECHO_PACKETS {
-            match client.recv().await {
-                Ok(reply) => received = received.saturating_add(reply.len() as u64),
-                Err(error) => {
-                    return TestOutcome::unknown(format!(
-                        "UDP echo receive failed: {}",
-                        redact(&error.to_string())
-                    ));
-                }
-            }
-        }
-        let elapsed = started.elapsed();
-        if received == 0 {
-            return TestOutcome::unknown("UDP echo endpoint returned no payload".to_string());
-        }
-        let bps = ((received as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
-        TestOutcome::pass(TestResultView {
-            download_bps: Some(bps),
-            latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
-            detail: format!(
-                "UDP echo download {} in {} ms ({})",
-                format_transfer_bytes(received),
-                elapsed.as_millis(),
-                format_mbps(received, elapsed)
-            ),
-            ..TestResultView::default()
-        })
+        probes.push(payload);
     }
+
+    *stage = "waiting for a matching UDP probe reply";
+    let deadline = tokio::time::Instant::now() + UDP_SPEED_REPLY_WINDOW;
+    let bytes = loop {
+        let reply = match tokio::time::timeout_at(deadline, client.recv()).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(error)) => {
+                return TestOutcome::unknown(format!(
+                    "UDP {protocol} receive failed: {}",
+                    redact(&error.to_string())
+                ));
+            }
+            Err(_) => {
+                return TestOutcome::unknown(format!(
+                    "No matching UDP {protocol} reply in {} s after {UDP_SPEED_PROBES} probes.",
+                    UDP_SPEED_REPLY_WINDOW.as_secs()
+                ));
+            }
+        };
+        let matching_probe = if custom_url.is_some() {
+            probes.iter().find(|probe| **probe == reply)
+        } else if reply.len() >= 20
+            && reply[..2] == [0x01, 0x01]
+            && reply.len() == 20 + usize::from(u16::from_be_bytes([reply[2], reply[3]]))
+            && reply[4..8] == 0x2112_A442_u32.to_be_bytes()
+        {
+            probes.iter().find(|probe| probe[8..20] == reply[8..20])
+        } else {
+            None
+        };
+        if let Some(probe) = matching_probe {
+            break if upload { probe.len() } else { reply.len() } as u64;
+        }
+    };
+    let elapsed = started.elapsed();
+    let bps = ((bytes as f64 * 8.0) / elapsed.as_secs_f64().max(0.001)).round() as u64;
+    let direction = if upload { "upload" } else { "download" };
+    TestOutcome::pass(TestResultView {
+        upload_bps: upload.then_some(bps),
+        download_bps: (!upload).then_some(bps),
+        latency_ms: Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64),
+        detail: format!(
+            "UDP {protocol} {direction} round-trip sample: one verified reply, {} in {} ms ({})",
+            format_transfer_bytes(bytes),
+            elapsed.as_millis(),
+            format_mbps(bytes, elapsed)
+        ),
+        ..TestResultView::default()
+    })
 }
 
 async fn perform_dns_test(
@@ -5302,6 +6182,7 @@ async fn perform_services_test(
     outbound: Option<&OutboundConfig>,
     settings: &SettingsDocument,
     timeout: Duration,
+    stage: &mut &'static str,
 ) -> TestOutcome {
     let mut checks = request.services.clone();
     if request.kind == "compound" && !checks.iter().any(|name| name == "latency") {
@@ -5317,9 +6198,12 @@ async fn perform_services_test(
         let outcome = match check.as_str() {
             "latency" => {
                 let url = request.url.as_deref().unwrap_or(&settings.testing.url);
-                perform_url_test(url, outbound).await
+                perform_http_test(url, "GET", outbound, stage).await
             }
-            "exit_ip" | "stun" => perform_exit_ip_test(outbound, timeout).await,
+            "exit_ip" | "stun" => {
+                *stage = "checking the exit IP";
+                perform_exit_ip_test(outbound, timeout).await
+            }
             "dns" => TestOutcome::unknown(
                 "tunneled DNS probe requires a configured resolver endpoint".to_string(),
             ),
@@ -5377,28 +6261,36 @@ async fn run_network_test(
     timeout: Duration,
     cancel: Arc<AtomicBool>,
 ) -> TestOutcome {
+    let mut stage = "preparing the test";
     let operation = async {
         match request.kind.as_str() {
-            "url" | "latency" => {
+            "url" | "latency" | "gaming_latency" => {
                 let url = request.url.as_deref().unwrap_or(&settings.testing.url);
-                perform_url_test(url, outbound).await
+                perform_http_test(url, "GET", outbound, &mut stage).await
             }
             "ping" => {
                 let url = request.url.as_deref().unwrap_or(&settings.testing.url);
+                stage = "opening the profile connection";
                 perform_ping_test(url, outbound).await
             }
-            "exit_ip" => perform_exit_ip_test(outbound, timeout).await,
-            "tcp_download" => perform_tcp_download_test(request, outbound).await,
-            "tcp_upload" => perform_tcp_upload_test(request, outbound).await,
-            "udp_download" => perform_udp_speed_test(request, outbound, false).await,
-            "udp_upload" => perform_udp_speed_test(request, outbound, true).await,
-            "dns" => perform_dns_test(request, runtime, outbound, timeout).await,
+            "exit_ip" => {
+                stage = "checking the exit IP";
+                perform_exit_ip_test(outbound, timeout).await
+            }
+            "tcp_download" => perform_tcp_download_test(request, outbound, &mut stage).await,
+            "tcp_upload" => perform_tcp_upload_test(request, outbound, &mut stage).await,
+            "udp_download" => perform_udp_speed_test(request, outbound, false, &mut stage).await,
+            "udp_upload" => perform_udp_speed_test(request, outbound, true, &mut stage).await,
+            "dns" => {
+                stage = "waiting for the DNS resolver";
+                perform_dns_test(request, runtime, outbound, timeout).await
+            }
             "speed" => TestOutcome::unknown(
                 "use tcp_download, tcp_upload, udp_download or udp_upload for speed tests"
                     .to_string(),
             ),
             "services" | "compound" => {
-                perform_services_test(request, outbound, settings, timeout).await
+                perform_services_test(request, outbound, settings, timeout, &mut stage).await
             }
             _ => TestOutcome::unknown("unsupported test kind".to_string()),
         }
@@ -5410,23 +6302,41 @@ async fn run_network_test(
     } else {
         timeout
     };
-    tokio::select! {
-        _ = wait_for_cancel(cancel) => TestOutcome::cancelled(),
-        outcome = tokio::time::timeout(budget, operation) => match outcome {
-            Ok(outcome) => outcome,
-            Err(_) => TestOutcome::unknown("network test timed out".to_string()),
-        },
-    }
+    let outcome = tokio::select! {
+        _ = wait_for_cancel(cancel) => return TestOutcome::cancelled(),
+        outcome = tokio::time::timeout(budget, operation) => outcome,
+    };
+    outcome.unwrap_or_else(|_| {
+        let stage = match (stage, request.network_path) {
+            ("opening the profile connection", Some(ProfileTestPath::Vpn)) => {
+                "opening a stream through the current VPN"
+            }
+            ("opening the profile connection", Some(ProfileTestPath::Direct)) => {
+                "opening the profile connection over direct internet"
+            }
+            (stage, _) => stage,
+        };
+        TestOutcome::unknown(format!(
+            "Network test timed out after {} s while {stage}.",
+            timeout.as_secs(),
+        ))
+    })
 }
 
 fn finish_test_job(backend: &ControlBackend, id: u64, outcome: TestOutcome) {
     let mut state = backend.lock();
+    let active_attempt = (state.status.state == "active").then_some(state.attempt);
     let Some(job) = state.test_jobs.iter_mut().find(|job| job.id == id) else {
         return;
     };
     if job.status != "running" {
         return;
     }
+    let outcome = if job.connection_attempt.is_some() && job.connection_attempt != active_attempt {
+        TestOutcome::unknown("The connection changed. Test again.".into())
+    } else {
+        outcome
+    };
     let kind = job.request.kind.clone();
     job.status = outcome.status.to_string();
     job.finished_at = Some(now_seconds());
@@ -5463,7 +6373,10 @@ fn select_test_connector(
     if !snapshot.has_balancers() && snapshot.outbound_count() <= 1 {
         return Ok(None);
     }
-    if !matches!(request.kind.as_str(), "url" | "latency" | "ping") {
+    if !matches!(
+        request.kind.as_str(),
+        "url" | "latency" | "gaming_latency" | "ping"
+    ) {
         return Err(
             "Use a URL, latency, or ping test for routed profiles. Use the DNS query screen to test routed DNS.",
         );
@@ -5565,9 +6478,11 @@ impl ControlBackend {
             .ok_or("Selected profile no longer exists.")?;
         let rule_sets_dir = self.state_dir.join("rule-sets");
         let require_hybrid = settings.requires_hybrid_key_exchange();
-        ensure_profile_rule_sets(&path, route.as_ref(), &rule_sets_dir, require_hybrid).map_err(
-            |_| "Cannot load the selected profile rule-sets. Check your network and try again.",
-        )?;
+        if request.network_path.is_none() {
+            ensure_profile_rule_sets(&path, route.as_ref(), &rule_sets_dir, require_hybrid).map_err(
+                |_| "Cannot load the selected profile rule-sets. Check your network and try again.",
+            )?;
+        }
         let loaded = load_profile_with_options_and_dns(
             &path,
             None,
@@ -5575,6 +6490,7 @@ impl ControlBackend {
             Some(&rule_sets_dir),
             &preferences,
             require_hybrid,
+            settings.connection.private_direct.unwrap_or(true),
         )
         .map_err(|_| "Cannot load the selected profile. Check its configuration.")?;
         if self.lock().attempt != attempt {
@@ -5595,17 +6511,104 @@ impl ControlBackend {
             select_test_connector(&runtime.snapshot(), request, settings)?.unwrap_or(outbound);
         Ok((selected, Some(Arc::new(runtime))))
     }
+
+    fn explicit_test_egress(
+        &self,
+        path: ProfileTestPath,
+        expected_attempt: u64,
+        name: &str,
+        profile: &OutboundConfig,
+    ) -> Result<Option<TestEgress>, &'static str> {
+        let state = self.lock();
+        if state.attempt != expected_attempt || state.status.state != "active" {
+            return Err("The connection changed. Open the profile test again.");
+        }
+        match path {
+            ProfileTestPath::Vpn => {
+                if state.status.profile.as_deref() == Some(name) {
+                    // This connector was already selected from the active session for the test
+                    // destination. A relay would dial the VPN server from its own exit.
+                    return Ok(None);
+                }
+                let active = state
+                    .outbound
+                    .clone()
+                    .ok_or("The active VPN path is unavailable.")?;
+                if profile.uses_quic() && !active.supports_udp_association() {
+                    return Err(
+                        "The current VPN cannot relay UDP to this profile's server. Use direct internet if available.",
+                    );
+                }
+                let host = host_from_text(profile.server().trim_matches(['[', ']']))
+                    .map_err(|_| "The profile server address is invalid.")?;
+                Ok(Some(TestEgress::Vpn(
+                    Box::new(active),
+                    Target::new(host, profile.port()),
+                )))
+            }
+            ProfileTestPath::Direct => {
+                if state.settings.connection.kill_switch {
+                    return Err("The kill switch blocks direct tests. Choose Use current VPN.");
+                }
+                let mode = state.settings.connection.mode.clone();
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                let egress = state
+                    .tunnel
+                    .as_ref()
+                    .and_then(|tunnel| tunnel.direct_test_egress());
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+                let egress: Option<Arc<dyn crate::tun_routing::DirectEgress>> = None;
+                drop(state);
+                let bound = if mode_uses_tun(&mode) {
+                    let egress =
+                        egress.ok_or("Direct testing is unavailable in this connection mode.")?;
+                    let interface = egress.interface().map_err(
+                        |_| "No physical network interface is available for a direct test.",
+                    )?;
+                    Some((egress, interface))
+                } else {
+                    None
+                };
+                let endpoint = resolve_outbound_server(profile)
+                    .map_err(|_| "Could not resolve the profile server for the direct test.")?;
+                Ok(Some(TestEgress::Direct { endpoint, bound }))
+            }
+        }
+    }
+
+    async fn wait_for_test_connection_change(&self, attempt: u64) {
+        loop {
+            {
+                let state = self.lock();
+                if state.attempt != attempt || state.status.state != "active" {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 fn run_test_job(
     backend: Arc<ControlBackend>,
     id: u64,
     request: TestRequest,
-    runtime: Option<Arc<Runtime>>,
-    outbound: Option<OutboundConfig>,
+    session: (Option<u64>, Option<Arc<Runtime>>, Option<OutboundConfig>),
     settings: SettingsDocument,
     cancel: Arc<AtomicBool>,
 ) {
+    let (connection_attempt, runtime, outbound) = session;
+    if connection_attempt.is_some_and(|attempt| {
+        let state = backend.lock();
+        state.attempt != attempt || state.status.state != "active"
+    }) {
+        finish_test_job(
+            &backend,
+            id,
+            TestOutcome::unknown("The connection changed. Test again.".into()),
+        );
+        return;
+    }
     let selection = match request.profile.as_deref() {
         Some(name) => backend
             .profile_test_runtime(name, &request, &settings)
@@ -5616,12 +6619,37 @@ fn run_test_job(
             None => Ok((outbound, None)),
         },
     };
-    let (outbound, runtime) = match selection {
+    let (mut outbound, runtime) = match selection {
         Ok(selection) => selection,
         Err(message) => {
             finish_test_job(&backend, id, TestOutcome::unknown(message.into()));
             return;
         }
+    };
+    let explicit = match (
+        request.network_path,
+        connection_attempt,
+        request.profile.as_deref(),
+        outbound.as_ref(),
+    ) {
+        (Some(path), Some(attempt), Some(name), Some(profile)) => {
+            match backend.explicit_test_egress(path, attempt, name, profile) {
+                Ok(egress) => egress,
+                Err(message) => {
+                    finish_test_job(&backend, id, TestOutcome::unknown(message.into()));
+                    return;
+                }
+            }
+        }
+        (Some(_), _, _, _) => {
+            finish_test_job(
+                &backend,
+                id,
+                TestOutcome::unknown("The selected network path is unavailable.".into()),
+            );
+            return;
+        }
+        (None, _, _, _) => None,
     };
     let timeout = Duration::from_secs(
         request
@@ -5633,14 +6661,83 @@ fn run_test_job(
         .enable_all()
         .build()
     {
-        Ok(worker) => worker.block_on(run_network_test(
-            &request,
-            runtime.as_deref(),
-            outbound.as_ref(),
-            &settings,
-            timeout,
-            cancel.clone(),
-        )),
+        Ok(worker) => worker.block_on(async {
+            let attempt = connection_attempt;
+            let mut relay = if let (Some(egress), Some(outbound)) = (explicit, outbound.as_mut()) {
+                match TestRelay::start(outbound, egress).await {
+                    Ok(relay) => Some(relay),
+                    Err(_) => {
+                        return TestOutcome::unknown(
+                            "Cannot prepare the selected test path.".into(),
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let test = async {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                if request.kind == "gaming_latency" {
+                    let tests = {
+                        let state = backend.lock();
+                        state
+                            .tunnel
+                            .as_ref()
+                            .filter(|_| Some(state.attempt) == attempt)
+                            .and_then(|t| t.service_tests())
+                    };
+                    if let (Some((handle, pool)), Some(config), Some(url)) =
+                        (tests, outbound.as_ref(), request.url.as_deref())
+                    {
+                        let generation = runtime.as_ref().map_or(0, |r| r.generation());
+                        return service_tests::run(
+                            handle,
+                            pool,
+                            config.clone(),
+                            generation,
+                            url,
+                            timeout,
+                            cancel.clone(),
+                        )
+                        .await;
+                    }
+                }
+                run_network_test(
+                    &request,
+                    runtime.as_deref(),
+                    outbound.as_ref(),
+                    &settings,
+                    timeout,
+                    cancel.clone(),
+                )
+                .await
+            };
+            let test = async {
+                if let Some(relay) = &mut relay {
+                    tokio::select! {
+                        biased;
+                        detail = relay.wait_for_failure() => TestOutcome::fail(
+                            TestResultView { detail: detail.into(), ..TestResultView::default() },
+                            detail.into(),
+                        ),
+                        outcome = test => outcome,
+                    }
+                } else {
+                    test.await
+                }
+            };
+            if let Some(attempt) = attempt {
+                tokio::select! {
+                    biased;
+                    _ = backend.wait_for_test_connection_change(attempt) => {
+                        TestOutcome::unknown("The connection changed. Test again.".into())
+                    }
+                    outcome = test => outcome,
+                }
+            } else {
+                test.await
+            }
+        }),
         Err(error) => TestOutcome::unknown(format!("cannot start test runtime: {error}")),
     };
     if cancel.load(Ordering::SeqCst) {
@@ -5650,7 +6747,7 @@ fn run_test_job(
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn spawn_tunnel_health_worker(backend: Arc<ControlBackend>) {
     let _ = std::thread::Builder::new()
         .name("ordonnanz-tunnel-health".to_string())
@@ -5660,46 +6757,6 @@ fn spawn_tunnel_health_worker(backend: Arc<ControlBackend>) {
                 backend.health_tick();
             }
         });
-}
-
-const ORPHAN_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Periodically remove confirmed orphan leftovers and log each action.
-fn spawn_orphan_cleanup_worker(backend: Arc<ControlBackend>) {
-    std::thread::spawn(move || {
-        let mut previously_terminated: BTreeSet<u32> = BTreeSet::new();
-        loop {
-            std::thread::sleep(ORPHAN_CLEANUP_INTERVAL);
-            let Ok((map, observations, context)) = backend.collect_network_state() else {
-                continue;
-            };
-            let actions = crate::detected_apps::cleanup_orphans(
-                &map.orphans,
-                &observations.processes,
-                &observations.listeners,
-                &context,
-                std::process::id(),
-                &mut previously_terminated,
-            );
-            if actions.is_empty() {
-                continue;
-            }
-            let mut state = backend.lock();
-            for action in actions {
-                let line = format!(
-                    "orphan cleanup: {} {} {} — {}",
-                    action.result, action.kind, action.target, action.detail
-                );
-                match action.result.as_str() {
-                    "terminated" | "killed" | "cleared" => {
-                        push_log(&mut state, "info", line.clone());
-                        push_event(&mut state, "orphan_cleanup", line);
-                    }
-                    _ => push_log(&mut state, "warn", line),
-                }
-            }
-        }
-    });
 }
 
 fn spawn_test_worker(backend: Arc<ControlBackend>) {
@@ -5726,7 +6783,12 @@ fn spawn_test_worker(backend: Arc<ControlBackend>) {
                     }
                     job.status = "running".to_string();
                     job.started_at = Some(now);
-                    dispatches.push((job.id, job.request.clone(), job.cancel.clone()));
+                    dispatches.push((
+                        job.id,
+                        job.request.clone(),
+                        job.connection_attempt,
+                        job.cancel.clone(),
+                    ));
                 }
                 (
                     dispatches,
@@ -5742,7 +6804,7 @@ fn spawn_test_worker(backend: Arc<ControlBackend>) {
                     .wait_timeout(guard, Duration::from_millis(50));
                 continue;
             }
-            for (id, request, cancel) in dispatches {
+            for (id, request, connection_attempt, cancel) in dispatches {
                 let worker_backend = Arc::clone(&backend);
                 let runtime = runtime.clone();
                 let outbound = outbound.clone();
@@ -5752,8 +6814,7 @@ fn spawn_test_worker(backend: Arc<ControlBackend>) {
                         worker_backend,
                         id,
                         request,
-                        runtime,
-                        outbound,
+                        (connection_attempt, runtime, outbound),
                         settings,
                         cancel,
                     );
@@ -5945,7 +7006,13 @@ impl ControlBackend {
         ),
         DaemonError,
     > {
-        let mut map = crate::network_map::collect_network_map().map_err(|error| {
+        #[cfg(target_os = "windows")]
+        let probes = crate::network_map::WindowsNetworkProbes::collect().unwrap_or_default();
+        let mut map = crate::network_map::collect_network_map(
+            #[cfg(target_os = "windows")]
+            &probes,
+        )
+        .map_err(|error| {
             DaemonError::new(
                 "EIO",
                 redact(&error),
@@ -5953,7 +7020,10 @@ impl ControlBackend {
                 1,
             )
         })?;
-        let (observations, mut notes) = crate::detected_apps::collect_observations();
+        let (observations, mut notes) = crate::detected_apps::collect_observations(
+            #[cfg(target_os = "windows")]
+            &probes,
+        );
         let detected_apps = crate::detected_apps::correlate(
             crate::detected_apps::SIGNATURES,
             &observations.processes,
@@ -6086,7 +7156,7 @@ impl ControlBackend {
     /// exchange outcome are recorded in the routing log without raw query bytes or
     /// credentials; failures map to a bounded SERVFAIL or block response.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn resolve_ne_dns(&self, query: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn resolve_ne_dns(&self, query: &[u8]) -> Option<NeDnsReply> {
         let parsed = match ordonnanz_client_core::dns_server::parse_query(query) {
             Ok(parsed) => parsed,
             Err(_) if query.len() >= 12 => {
@@ -6095,7 +7165,10 @@ impl ControlBackend {
                 let flags = u16::from_be_bytes([query[2], query[3]]);
                 let response_flags = 0x8000 | (flags & 0x0100) | 0x0080 | 1;
                 response[2..4].copy_from_slice(&response_flags.to_be_bytes());
-                return Some(response);
+                return Some(NeDnsReply {
+                    response,
+                    observation: None,
+                });
             }
             Err(_) => return None,
         };
@@ -6128,6 +7201,7 @@ impl ControlBackend {
             };
             let qname = parsed.question.name.clone();
             let started = Instant::now();
+            let mut observation = None;
             let response = match snapshot.resolve_dns(&parsed.question, &upstream, now) {
                 Ok(resolution) => {
                     let answers: Vec<String> =
@@ -6145,13 +7219,15 @@ impl ControlBackend {
                             elapsed_ms(started)
                         ),
                     );
-                    ordonnanz_client_core::dns_server::encode_response(
+                    let response = ordonnanz_client_core::dns_server::encode_response(
                         &query,
                         parsed.question_end,
                         &resolution.answers,
-                        60,
+                        ordonnanz_client_core::domain_cache::ANSWER_TTL_SECS,
                         0,
-                    )
+                    );
+                    observation = Some((qname, resolution));
+                    response
                 }
                 Err(DnsError::Blocked { kind, .. }) | Err(DnsError::BlockedCname { kind, .. }) => {
                     routing_logs.record(
@@ -6200,7 +7276,10 @@ impl ControlBackend {
                     )
                 }
             };
-            Some(response)
+            Some(NeDnsReply {
+                response,
+                observation,
+            })
         })
         .join()
         .ok()
@@ -6363,9 +7442,9 @@ impl ControlBackend {
 
     fn prepare_bypass_runtime(
         &self,
-        route: &RouteConfig,
+        route: Option<&RouteConfig>,
     ) -> Result<Option<PreparedBypassRuntime>, DaemonError> {
-        let (name, path, runtime, dns_preferences) = {
+        let (name, path, runtime, dns_preferences, private_direct) = {
             let state = self.lock();
             if state.status.state != "active" {
                 return Ok(None);
@@ -6384,11 +7463,17 @@ impl ControlBackend {
                 .ok_or_else(|| {
                     DaemonError::not_found(format!("active profile `{name}` file is missing"))
                 })?;
-            (name, path, runtime, state.dns_preferences.clone())
+            (
+                name,
+                path,
+                runtime,
+                state.dns_preferences.clone(),
+                state.settings.connection.private_direct.unwrap_or(true),
+            )
         };
         let rule_sets_dir = self.state_dir.join("rule-sets");
         let require_hybrid = self.lock().requires_hybrid_key_exchange();
-        ensure_profile_rule_sets(&path, Some(route), &rule_sets_dir, require_hybrid).map_err(
+        ensure_profile_rule_sets(&path, route, &rule_sets_dir, require_hybrid).map_err(
             |error| {
                 DaemonError::config(format!(
                     "active profile `{name}` cannot load these rule-sets: {}",
@@ -6396,13 +7481,15 @@ impl ControlBackend {
                 ))
             },
         )?;
+        let _ = self.traces.load_geo(self.state_dir.clone(), None, false);
         let profile = load_profile_with_options_and_dns(
             &path,
             None,
-            Some(route),
+            route,
             Some(&rule_sets_dir),
             &dns_preferences,
             require_hybrid,
+            private_direct,
         )
         .map_err(|error| {
             DaemonError::config(format!(
@@ -6497,6 +7584,94 @@ impl ControlBackend {
         self.persist(&state)
     }
 
+    fn check_iran_hosted_domains(
+        &self,
+        require_hybrid: bool,
+    ) -> Result<ordonnanz_control::daemon::BypassRuleSetView, DaemonError> {
+        let _fetch = self
+            .hosted_domains
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::routing_bypass::iran_hosted_domains(
+            &self.state_dir.join("rule-sets"),
+            require_hybrid,
+        )
+        .map_err(DaemonError::config)
+    }
+
+    fn refresh_iran_hosted_domains(&self) -> Result<(), DaemonError> {
+        let (previous, require_hybrid, config_generation) = {
+            let state = self.lock();
+            let Some(mut route) = state.bypass_route.clone() else {
+                return Ok(());
+            };
+            if crate::routing_bypass::iran_bypass_rule(&mut route.rules).is_none() {
+                return Ok(());
+            }
+            (
+                route,
+                state.requires_hybrid_key_exchange(),
+                state.config_generation,
+            )
+        };
+        let hosted = self.check_iran_hosted_domains(require_hybrid)?;
+        let mut route = previous.clone();
+        let Some(rule) = crate::routing_bypass::iran_bypass_rule(&mut route.rules) else {
+            return Ok(());
+        };
+        if !crate::routing_bypass::set_iran_hosted_tag(rule, &hosted.tag) {
+            return Ok(());
+        }
+        let Ok(_admission) = self.admission.try_lock() else {
+            return Ok(());
+        };
+        let _lifecycle = self.lifecycle_lock();
+        {
+            let state = self.lock();
+            if state.status.state == "starting"
+                || state.bypass_route.as_ref() != Some(&previous)
+                || state.config_generation != config_generation
+                || state.requires_hybrid_key_exchange() != require_hybrid
+            {
+                return Ok(());
+            }
+        }
+        let prepared = self.prepare_bypass_runtime(Some(&route))?;
+        let mut state = self.lock();
+        if state.bypass_route.as_ref() != Some(&previous)
+            || state.config_generation != config_generation
+            || state.requires_hybrid_key_exchange() != require_hybrid
+        {
+            return Ok(());
+        }
+        let mut updated_config = state.applied_config.clone();
+        let displayed_rules = updated_config
+            .as_mut()
+            .and_then(|config| config.pointer_mut("/route/rules"));
+        if let Some(value) = displayed_rules {
+            let mut rules: Vec<ordonnanz_config::RouteRule> = serde_json::from_value(value.clone())
+                .map_err(|_| DaemonError::config("cannot read the saved routing rules"))?;
+            if let Some(rule) = crate::routing_bypass::iran_bypass_rule(&mut rules) {
+                crate::routing_bypass::set_iran_hosted_tag(rule, &hosted.tag);
+                *value = serde_json::to_value(rules)
+                    .map_err(|_| DaemonError::config("cannot encode updated routing rules"))?;
+            }
+        }
+        let old_config = std::mem::replace(&mut state.applied_config, updated_config);
+        state.bypass_route = Some(route);
+        if let Err(error) = self.persist(&state) {
+            state.bypass_route = Some(previous);
+            state.applied_config = old_config;
+            return Err(error);
+        }
+        if let Some(prepared) = prepared {
+            state.status.generation = prepared.runtime.replace(prepared.router, prepared.pipeline);
+        }
+        push_log(&mut state, "info", "Bypass Iran hosted domains refreshed");
+        push_event(&mut state, "bypass", "Bypass Iran hosted domains refreshed");
+        Ok(())
+    }
+
     fn execute_bypass(
         &self,
         request: BypassResolveRequest,
@@ -6533,6 +7708,20 @@ impl ControlBackend {
                 1,
             )
         })?;
+        if request.preset.as_deref() == Some("bypass-iran") {
+            progress(crate::routing_bypass::BypassProgress {
+                stage: "resolving-rule-sets",
+                message: "Checking the latest hosted-domain list…".into(),
+                progress: 79,
+                downloaded_files: 0,
+                downloaded_bytes: 0,
+            });
+            let hosted = self.check_iran_hosted_domains(policy.require_hybrid)?;
+            let rule = crate::routing_bypass::iran_bypass_rule(&mut resolved.rules)
+                .ok_or_else(|| DaemonError::config("Bypass Iran has no direct domain rule"))?;
+            crate::routing_bypass::set_iran_hosted_tag(rule, &hosted.tag);
+            resolved.rule_sets.push(hosted);
+        }
         let rule_count = resolved.rules.len();
         let rule_set_count = resolved.rule_sets.len();
         progress(crate::routing_bypass::BypassProgress {
@@ -6565,6 +7754,7 @@ impl ControlBackend {
                     1,
                 )
             })?;
+        let _ = self.traces.load_geo(self.state_dir.clone(), None, false);
         let route: RouteConfig = serde_json::from_value(
             config.get("route").cloned().unwrap_or_default(),
         )
@@ -6572,14 +7762,17 @@ impl ControlBackend {
             DaemonError::config(format!("cannot read the merged bypass route: {error}"))
         })?;
         let prepared_runtime = if apply {
-            self.prepare_bypass_runtime(&route)?
+            self.prepare_bypass_runtime(Some(&route))?
         } else {
             None
         };
-        let outcome = self.apply(ApplyRequest {
-            config: config.clone(),
-            dry_run: !apply,
-        })?;
+        let outcome = self.apply_configuration(
+            ApplyRequest {
+                config: config.clone(),
+                dry_run: !apply,
+            },
+            false,
+        )?;
         if outcome.applied && apply {
             self.commit_bypass_route(route, prepared_runtime, rule_count, rule_set_count)?;
         }
@@ -6595,6 +7788,128 @@ impl ControlBackend {
             applied: outcome.applied,
             generation: outcome.generation,
             diagnostics: outcome.diagnostics,
+        })
+    }
+
+    fn apply_configuration(
+        &self,
+        request: ApplyRequest,
+        clear_removed_country_bypass: bool,
+    ) -> Result<ApplyResponse, DaemonError> {
+        let raw = serde_json::to_string_pretty(&request.config).map_err(|error| {
+            DaemonError::invalid(format!("cannot encode configuration: {error}"))
+        })?;
+        let checked = check_str(&raw);
+        let diagnostics: Vec<DiagnosticView> = checked
+            .diagnostics
+            .iter()
+            .map(|diagnostic| DiagnosticView {
+                code: diagnostic.code.as_str().to_string(),
+                severity: match diagnostic.severity {
+                    Severity::Error => "error".to_string(),
+                    Severity::Warning => "warning".to_string(),
+                    _ => "info".to_string(),
+                },
+                pointer: diagnostic.pointer.clone(),
+                message: diagnostic.message.clone(),
+                detail: diagnostic.detail.clone(),
+            })
+            .collect();
+        let valid = !checked.has_errors();
+        if !request.dry_run && valid {
+            let mut tags = Vec::new();
+            collect_standard_rule_set_tags_from_config(&request.config, &mut tags);
+            let validated = ordonnanz_config::load_str(&raw)
+                .map_err(|_| DaemonError::config("cannot load checked configuration"))?;
+            let require_hybrid = validated.config().requires_hybrid_key_exchange()
+                || self.lock().settings.requires_hybrid_key_exchange();
+            crate::routing_bypass::ensure_standard_rule_sets(
+                &self.state_dir.join("rule-sets"),
+                &tags,
+                require_hybrid,
+            )
+            .map_err(|error| {
+                DaemonError::config(redact(&format!("cannot load routing rule-sets: {error}")))
+            })?;
+        }
+        let _ = self.traces.load_geo(self.state_dir.clone(), None, false);
+        let applied = valid && !request.dry_run;
+        let removing_country_bypass = clear_removed_country_bypass && applied && {
+            let new_route = request
+                .config
+                .get("route")
+                .and_then(|route| serde_json::from_value::<RouteConfig>(route.clone()).ok());
+            let country = new_route
+                .as_ref()
+                .and_then(|route| crate::routing_bypass::bypass_country(&route.rules));
+            self.lock()
+                .bypass_route
+                .as_ref()
+                .and_then(|route| crate::routing_bypass::bypass_country(&route.rules))
+                .is_some_and(|active| country != Some(active))
+        };
+        let _admission = if removing_country_bypass {
+            Some(self.admission.try_lock().map_err(|_| {
+                DaemonError::config(
+                    "wait for the connection change before removing the country bypass",
+                )
+            })?)
+        } else {
+            None
+        };
+        let _lifecycle = removing_country_bypass.then(|| self.lifecycle_lock());
+        let prepared = if removing_country_bypass {
+            if self.lock().status.state == "starting" {
+                return Err(DaemonError::config(
+                    "wait for the connection to finish starting",
+                ));
+            }
+            self.prepare_bypass_runtime(None)?
+        } else {
+            None
+        };
+        let mut state = self.lock();
+        let diff = describe_diff(state.applied_config.as_ref(), &request.config);
+        if applied {
+            state.config_generation = state.config_generation.saturating_add(1);
+            let generation = state.config_generation;
+            if removing_country_bypass {
+                state.bypass_route = None;
+                if let Some(prepared) = prepared {
+                    state.status.generation =
+                        prepared.runtime.replace(prepared.router, prepared.pipeline);
+                }
+            }
+            state.applied_config = Some(request.config);
+            push_log(
+                &mut state,
+                "info",
+                format!("configuration applied; generation {generation}"),
+            );
+            push_event(&mut state, "apply", format!("generation={generation}"));
+            let revision = state
+                .profiles
+                .current_pointer()
+                .map_or(generation, |pointer| pointer.revision);
+            let current = state.status.state.clone();
+            record_state_event(
+                &mut state,
+                revision,
+                &current,
+                &current,
+                format!("config applied generation={generation}"),
+            );
+            let _ = self.metrics.increment(METRIC_CONFIG_APPLIES, &[]);
+            let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
+            self.persist(&state)?;
+        }
+        Ok(ApplyResponse {
+            valid,
+            dry_run: request.dry_run,
+            applied,
+            generation: state.config_generation,
+            diagnostics,
+            diff,
         })
     }
 
@@ -6663,7 +7978,43 @@ impl ControlBackend {
     }
 }
 
+impl ControlBackend {
+    fn update_transition(&self, action: &str, transaction: &str) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            if !self
+                .tunnel_template
+                .as_ref()
+                .and_then(|args| args.probe_canary)
+                .is_some_and(usable_update_canary)
+            {
+                return false;
+            }
+            let update = {
+                let state = self.lock();
+                if state.status.state != "active" || state.local_proxy.is_some() {
+                    return false;
+                }
+                state
+                    .tunnel
+                    .as_ref()
+                    .and_then(|tunnel| tunnel.update.clone())
+            };
+            update.is_some_and(|update| update.transition_for(action, transaction))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = (action, transaction);
+            false
+        }
+    }
+}
+
 impl DaemonBackend for ControlBackend {
+    fn live_update(&self, request: &ordonnanz_control::daemon::LiveUpdateRequest) -> bool {
+        self.update_transition(&request.action, &request.transaction)
+    }
+
     fn status(&self) -> Result<StatusResponse, DaemonError> {
         let state = self.lock();
         Ok(self.live_status(&state))
@@ -6727,16 +8078,19 @@ impl DaemonBackend for ControlBackend {
                 return Err(busy());
             }
         }
-        #[cfg(target_os = "macos")]
-        self.clear_reconnect_intent();
-        let prepared = self.prepare_up(&request)?;
+        let mut prepared = self.prepare_up(&request)?;
+        let lifecycle = self.lifecycle_lock();
+        self.prepare_protected_switch(&mut prepared)?;
         let (starting, attempt) = self.mark_starting(&prepared.name)?;
+        drop(lifecycle);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.clear_reconnect_intent();
         drop(admission);
         if request.wait == Some(false) {
             let backend = self.clone();
             if std::thread::Builder::new()
                 .spawn(move || {
-                    let _ = backend.activate_prepared(prepared, attempt);
+                    let _ = backend.activate_prepared(prepared, attempt, false);
                 })
                 .is_err()
             {
@@ -6754,169 +8108,15 @@ impl DaemonBackend for ControlBackend {
             }
             return Ok(starting);
         }
-        self.activate_prepared(prepared, attempt)
+        self.activate_prepared(prepared, attempt, false)
     }
 
     fn down(&self, request: DownRequest) -> Result<StatusResponse, DaemonError> {
-        let _admission = self
-            .admission
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        #[cfg(target_os = "macos")]
-        self.clear_reconnect_intent();
-        {
-            let mut state = self.lock();
-            state.attempt = state.attempt.wrapping_add(1);
-            if state.status.state == "starting" {
-                state.status.state = "stopping".into();
-            }
-        }
-        self.stop_attempt.send_replace(());
-        self.signal_ne_shutdown();
-        let _lifecycle = self.lifecycle_lock();
-        let pending_settings = {
-            let state = self.lock();
-            state.cleanup_pending.then(|| state.settings.clone())
-        };
-        if let Some(settings) = pending_settings {
-            cleanup_interrupted_session(
-                &settings,
-                self.tunnel_template.as_ref(),
-                self.manage_os_proxy,
-                &self.state_dir,
-            )?;
-            self.lock().cleanup_pending = false;
-        }
-        let (from, revision, os_proxy, tunnel, proxy) = {
-            let mut state = self.lock();
-            let from = state.status.state.clone();
-            let revision = state
-                .profiles
-                .current_pointer()
-                .map_or(0, |pointer| pointer.revision);
-            state.status.state = "stopping".to_string();
-            let _ = self.persist(&state);
-            (
-                from,
-                revision,
-                state.os_proxy.take(),
-                state.tunnel.take(),
-                state.local_proxy.take(),
-            )
-        };
-        if let Some(tunnel) = tunnel {
-            tunnel.stop();
-        }
-        if let Some(os_proxy) = os_proxy {
-            os_proxy.disable();
-        }
-        if let Some(proxy) = proxy {
-            proxy.stop();
-        }
-        self.traffic.deactivate_profile();
-        let mut state = self.lock();
-        state.runtime = None;
-        state.dns = None;
-        state.outbound = None;
-        state.profiles.deactivate();
-        state.status.state = "idle".to_string();
-        state.status.profile = None;
-        state.status.since = None;
-        state.status.resolver = None;
-        state.status.generation = 0;
-        let reason = if request.force == Some(true) {
-            "forced down"
-        } else {
-            "down requested"
-        };
-        state.status.last_exit_reason = Some(reason.to_string());
-        push_log(&mut state, "info", reason);
-        self.routing_logs.record(
-            "info",
-            "router",
-            format!("router: session stopped ({reason})"),
-        );
-        push_event(&mut state, "down", reason);
-        record_state_event(&mut state, revision, &from, "idle", reason.to_string());
-        let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
-        self.persist(&state)?;
-        Ok(self.status_snapshot(&state))
+        self.stop_connection(request)
     }
 
     fn apply(&self, request: ApplyRequest) -> Result<ApplyResponse, DaemonError> {
-        let raw = serde_json::to_string_pretty(&request.config).map_err(|error| {
-            DaemonError::invalid(format!("cannot encode configuration: {error}"))
-        })?;
-        let checked = check_str(&raw);
-        let diagnostics: Vec<DiagnosticView> = checked
-            .diagnostics
-            .iter()
-            .map(|diagnostic| DiagnosticView {
-                code: diagnostic.code.as_str().to_string(),
-                severity: match diagnostic.severity {
-                    Severity::Error => "error".to_string(),
-                    Severity::Warning => "warning".to_string(),
-                    _ => "info".to_string(),
-                },
-                pointer: diagnostic.pointer.clone(),
-                message: diagnostic.message.clone(),
-                detail: diagnostic.detail.clone(),
-            })
-            .collect();
-        let valid = !checked.has_errors();
-        if !request.dry_run && valid {
-            let mut tags = Vec::new();
-            collect_standard_rule_set_tags_from_config(&request.config, &mut tags);
-            let validated = ordonnanz_config::load_str(&raw)
-                .map_err(|_| DaemonError::config("cannot load checked configuration"))?;
-            let require_hybrid = validated.config().requires_hybrid_key_exchange()
-                || self.lock().settings.requires_hybrid_key_exchange();
-            crate::routing_bypass::ensure_standard_rule_sets(
-                &self.state_dir.join("rule-sets"),
-                &tags,
-                require_hybrid,
-            )
-            .map_err(|error| {
-                DaemonError::config(redact(&format!("cannot load routing rule-sets: {error}")))
-            })?;
-        }
-        let mut state = self.lock();
-        let diff = describe_diff(state.applied_config.as_ref(), &request.config);
-        let applied = valid && !request.dry_run;
-        if applied {
-            state.config_generation = state.config_generation.saturating_add(1);
-            let generation = state.config_generation;
-            state.applied_config = Some(request.config);
-            push_log(
-                &mut state,
-                "info",
-                format!("configuration applied; generation {generation}"),
-            );
-            push_event(&mut state, "apply", format!("generation={generation}"));
-            let revision = state
-                .profiles
-                .current_pointer()
-                .map_or(generation, |pointer| pointer.revision);
-            let current = state.status.state.clone();
-            record_state_event(
-                &mut state,
-                revision,
-                &current,
-                &current,
-                format!("config applied generation={generation}"),
-            );
-            let _ = self.metrics.increment(METRIC_CONFIG_APPLIES, &[]);
-            let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
-            self.persist(&state)?;
-        }
-        Ok(ApplyResponse {
-            valid,
-            dry_run: request.dry_run,
-            applied,
-            generation: state.config_generation,
-            diagnostics,
-            diff,
-        })
+        self.apply_configuration(request, true)
     }
 
     fn profiles(&self) -> Result<Vec<ProfileView>, DaemonError> {
@@ -7999,6 +9199,7 @@ impl DaemonBackend for ControlBackend {
         } else {
             settings.security = previous.security.clone();
         }
+        self.validate_network_guard_change(&state, &settings)?;
         state.settings = settings;
         let manage_local_proxy =
             !(self.ne_ipc_available && state.settings.connection.mode == "native");
@@ -8023,7 +9224,7 @@ impl DaemonBackend for ControlBackend {
             self.tunnel_template.is_some(),
             state.profiles.profiles().count(),
         );
-        self.persist(&state)?;
+        self.persist_settings_update(&mut state, &previous)?;
         Ok(response)
     }
 
@@ -8076,6 +9277,7 @@ impl DaemonBackend for ControlBackend {
                 64,
             ));
         }
+        self.validate_network_guard_change(&state, &reset)?;
         state.settings = reset;
         let manage_local_proxy =
             !(self.ne_ipc_available && state.settings.connection.mode == "native");
@@ -8100,7 +9302,7 @@ impl DaemonBackend for ControlBackend {
             self.tunnel_template.is_some(),
             state.profiles.profiles().count(),
         );
-        self.persist(&state)?;
+        self.persist_settings_update(&mut state, &previous)?;
         Ok(response)
     }
 
@@ -8155,6 +9357,7 @@ impl DaemonBackend for ControlBackend {
                 64,
             ));
         }
+        self.validate_network_guard_change(&state, &next)?;
         state.settings = next;
         let manage_local_proxy =
             !(self.ne_ipc_available && state.settings.connection.mode == "native");
@@ -8179,7 +9382,7 @@ impl DaemonBackend for ControlBackend {
             self.tunnel_template.is_some(),
             state.profiles.profiles().count(),
         );
-        self.persist(&state)?;
+        self.persist_settings_update(&mut state, &previous)?;
         Ok(response)
     }
 
@@ -8225,6 +9428,169 @@ impl DaemonBackend for ControlBackend {
         Ok(self.traffic.usage())
     }
 
+    fn gaming(
+        &self,
+        options: Option<ordonnanz_control::daemon::GamingOptions>,
+    ) -> Result<serde_json::Value, DaemonError> {
+        let mut options = options;
+        if let Some(o) = options.as_ref().filter(|o| o.load_geo.is_some()) {
+            if o.profile.is_some()
+                || o.preference.is_some()
+                || o.pause_updates.is_some()
+                || o.download.is_some()
+            {
+                return Err(DaemonError::invalid("Load service lists separately"));
+            }
+            let hybrid = self.lock().requires_hybrid_key_exchange();
+            self.traces
+                .load_geo(self.state_dir.clone(), o.load_geo.clone(), hybrid)?;
+            options = None;
+        }
+        let (active, runtime, preferences, mut status) = {
+            let mut state = self.lock();
+            if let Some(profile) = options.as_ref().and_then(|o| o.profile) {
+                if options.as_ref().is_some_and(|o| {
+                    o.download.is_some() || o.preference.is_some() || o.pause_updates.is_some()
+                }) {
+                    return Err(DaemonError::invalid("Save the optimizer preset separately"));
+                }
+                options = None;
+                let previous = state.optimizer_profile;
+                state.optimizer_profile = profile;
+                if let Err(error) = self.persist(&state) {
+                    state.optimizer_profile = previous;
+                    return Err(error);
+                }
+                self.traces.set_optimizer_profile(profile);
+            }
+            let download = options.as_mut().and_then(|o| o.download.take());
+            if download.is_some() {
+                if options
+                    .as_ref()
+                    .is_some_and(|o| o.preference.is_some() || o.pause_updates.is_some())
+                {
+                    return Err(DaemonError::invalid("Change download routing separately"));
+                }
+                options = None;
+            }
+            if let Some(mut pref) = options.as_mut().and_then(|o| o.preference.take()) {
+                if options.as_ref().is_some_and(|o| o.pause_updates.is_some()) {
+                    return Err(DaemonError::invalid("Save title preferences separately"));
+                }
+                options = None;
+                let known = ordonnanz_gaming::catalog::TITLES
+                    .iter()
+                    .find(|t| t.id == pref.id);
+                let custom = pref.id.strip_prefix("custom:").is_some_and(|name| {
+                    !name.trim().is_empty()
+                        && name.trim() == name
+                        && name.chars().count() <= 60
+                        && !name.chars().any(char::is_control)
+                });
+                if (known.is_none() && !custom)
+                    || pref.region.chars().count() > 60
+                    || pref.region.chars().any(char::is_control)
+                    || pref.ping_ms.is_some_and(|n| n > 60000)
+                    || (custom
+                        && !state.game_preferences.contains_key(&pref.id)
+                        && state
+                            .game_preferences
+                            .keys()
+                            .filter(|k| k.starts_with("custom:"))
+                            .count()
+                            >= 64)
+                {
+                    return Err(DaemonError::invalid(
+                        "Check title, region and ping or the 64 custom title limit",
+                    ));
+                }
+                pref.region = pref.region.trim().to_owned();
+                pref.priority &= known.is_some_and(|t| t.id != "lan");
+                let previous = state.game_preferences.clone();
+                state.game_preferences.insert(pref.id.clone(), pref);
+                if let Err(e) = self.persist(&state) {
+                    state.game_preferences = previous;
+                    return Err(e);
+                }
+                self.traces.set_game_preferences(&state.game_preferences);
+            }
+            let active =
+                state.status.state == "active" && mode_uses_tun(&state.settings.connection.mode);
+            let mut status = self.traces.gaming_status(active, options)?;
+            let session = format!(
+                "{}-{}-{}",
+                state.attempt,
+                state.status.since.unwrap_or_default(),
+                state.status.generation
+            );
+            status["session"] = serde_json::json!(session);
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            {
+                status["service_keepalive"] = serde_json::json!(active && state.tunnel.is_some());
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            match state
+                .tunnel
+                .as_ref()
+                .filter(|_| active && !state.settings.connection.kill_switch)
+            {
+                Some(tunnel) => {
+                    status["downloads"] = tunnel.download_status(download, &session)?;
+                    if let Some(runtime) = &state.runtime {
+                        status["domain_routes"] = tunnel.domain_routes().domain_status(
+                            &session,
+                            Some(runtime.snapshot().generation()),
+                            None,
+                        )?;
+                    }
+                }
+                None if !active
+                    && state.tunnel.is_none()
+                    && !state.settings.connection.kill_switch =>
+                {
+                    status["domain_routes"] = state.pending_domains.domain_status(
+                        &format!("next-{session}"),
+                        None,
+                        download.as_ref(),
+                    )?;
+                }
+                None if download.is_some() => {
+                    return Err(DaemonError::invalid(
+                        "Direct service routes require TUN without a kill switch",
+                    ));
+                }
+                None => {}
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            if download.is_some() {
+                return Err(DaemonError::invalid("Direct service routes unavailable"));
+            }
+            (
+                active,
+                state.runtime.clone(),
+                state.game_preferences.clone(),
+                status,
+            )
+        };
+        status["preferences"] = serde_json::json!(preferences);
+        status["measured_groups"] = (active
+            && runtime.is_some_and(|runtime| {
+                let snapshot = runtime.snapshot();
+                snapshot.has_balancers()
+                    && snapshot.observatory().is_some_and(|p| p.tracks_stability())
+            }))
+        .into();
+        let running = crate::gaming::running();
+        status["available"] = running.is_some().into();
+        status["titles"]=serde_json::Value::Array(ordonnanz_gaming::catalog::TITLES.iter().map(|t|{
+            serde_json::json!({
+                "id":t.id, "name":t.name, "game":t.game, "group":t.group, "geo_tags":crate::optimizer_geo::tags(t.id), "native":t.native(), "service":t.service, "publisher":t.publisher,
+                "region":t.region, "running":running.as_ref().is_some_and(|set|set.contains(t.id))
+            })
+        }).collect());
+        Ok(status)
+    }
+
     fn connections(&self) -> Result<ConnectionsResponse, DaemonError> {
         let generation = self.lock().status.generation;
         let mut response = self.traces.connections(generation);
@@ -8266,6 +9632,70 @@ impl DaemonBackend for ControlBackend {
     fn network_map(&self) -> Result<NetworkMapResponse, DaemonError> {
         let (map, _, _) = self.collect_network_state()?;
         Ok(map)
+    }
+
+    fn cleanup_orphans(
+        &self,
+        request: ordonnanz_control::daemon::OrphanCleanupRequest,
+    ) -> Result<ordonnanz_control::daemon::OrphanCleanupResponse, DaemonError> {
+        if request.targets.is_empty() || request.targets.len() > 64 {
+            return Err(DaemonError::invalid(
+                "Select between one and 64 cleanup findings",
+            ));
+        }
+        let busy = || {
+            DaemonError::new(
+                "EBUSY",
+                "Disconnect before cleaning up orphan leftovers",
+                None,
+                1,
+            )
+        };
+        let _admission = self.admission.try_lock().map_err(|_| busy())?;
+        let _lifecycle = self.lifecycle_lock();
+        {
+            let state = self.lock();
+            if !matches!(state.status.state.as_str(), "idle" | "error") || state.tunnel.is_some() {
+                return Err(busy());
+            }
+        }
+        let (map, observations, context) = self.collect_network_state()?;
+        if observations.processes.is_empty() {
+            return Err(DaemonError::new(
+                "EIO",
+                "The process table could not be verified. No cleanup was attempted.",
+                None,
+                1,
+            ));
+        }
+        let mut targets = request.targets;
+        let mut seen = BTreeSet::new();
+        targets.retain(|finding| {
+            seen.insert((finding.kind.clone(), finding.target.clone(), finding.pid))
+        });
+        let actions = crate::detected_apps::cleanup_orphans(
+            &targets,
+            &map.orphans,
+            &observations.processes,
+            &observations.listeners,
+            &context,
+            std::process::id(),
+        );
+        let mut state = self.lock();
+        for action in &actions {
+            let line = redact(&format!(
+                "orphan cleanup: {} {} — {}",
+                action.result, action.kind, action.detail
+            ));
+            if matches!(action.result.as_str(), "stop_requested" | "cleared") {
+                push_log(&mut state, "info", line.clone());
+                push_event(&mut state, "orphan_cleanup", line);
+            } else {
+                push_log(&mut state, "warn", line);
+            }
+        }
+        self.persist(&state)?;
+        Ok(ordonnanz_control::daemon::OrphanCleanupResponse { actions })
     }
 
     fn import_sources(&self) -> Result<ImportSourcesResponse, DaemonError> {
@@ -8375,11 +9805,37 @@ impl DaemonBackend for ControlBackend {
     fn create_test(&self, request: TestRequest) -> Result<TestJobView, DaemonError> {
         let mut state = self.lock();
         let normalized = validate_test_request(&state.settings, request)?;
+        if normalized.kind == "gaming_latency" && state.status.state != "active" {
+            return Err(DaemonError::invalid(
+                "Connect before testing a gaming service",
+            ));
+        }
+        let connection_attempt = if let Some(path) = normalized.network_path {
+            if state.status.state != "active" {
+                return Err(DaemonError::invalid(
+                    "The VPN connection changed. Open the profile test again.",
+                ));
+            }
+            if path == ProfileTestPath::Direct && state.settings.connection.kill_switch {
+                return Err(DaemonError::invalid(
+                    "The kill switch blocks direct tests. Choose Use current VPN.",
+                ));
+            }
+            Some(state.attempt)
+        } else if matches!(normalized.kind.as_str(), "latency" | "gaming_latency")
+            && normalized.profile.is_none()
+            && state.status.state == "active"
+        {
+            Some(state.attempt)
+        } else {
+            None
+        };
         let id = state.next_test_id;
         state.next_test_id = state.next_test_id.saturating_add(1);
         let job = TestJob {
             id,
             request: normalized,
+            connection_attempt,
             status: "queued".to_string(),
             created_at: now_seconds(),
             started_at: None,
@@ -8657,15 +10113,40 @@ impl DaemonBackend for ControlBackend {
     fn dns_status(&self) -> Result<DnsStatusResponse, DaemonError> {
         let state = self.lock();
         let preferences = state.dns_preferences.clone();
-        let (mode, servers, final_server, local_server, remote_server, rules) = match &state.dns {
-            Some(dns) => (
-                "captured-local".to_string(),
-                dns_server_views(dns),
-                dns.final_server.clone(),
-                dns_local_server_tag(dns),
-                dns_remote_server_tag(dns),
-                dns_rule_views(dns),
-            ),
+        let snapshot = state.runtime.as_ref().map(|runtime| runtime.snapshot());
+        let pipeline = snapshot.as_ref().map(|snapshot| snapshot.dns_pipeline());
+        let config = if state.dns.is_some() {
+            pipeline.map(Pipeline::configuration).or_else(|| {
+                state.dns.as_ref().map(|dns| {
+                    (
+                        dns.servers.as_slice(),
+                        dns.rules.as_slice(),
+                        dns.final_server.as_deref(),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        let (mode, servers, final_server, local_server, remote_server, rules) = match config {
+            Some((servers, rules, final_server)) => {
+                let fastest = |path| {
+                    pipeline
+                        .and_then(|pipeline| {
+                            pipeline.fastest_server(path, now_seconds().max(0) as u64)
+                        })
+                        .map(|server| server.tag.clone())
+                };
+                (
+                    "captured-local".to_string(),
+                    dns_server_views(servers),
+                    final_server.map(str::to_string),
+                    fastest(RouteDisposition::Direct).or_else(|| dns_local_server_tag(servers)),
+                    fastest(RouteDisposition::Proxy)
+                        .or_else(|| dns_remote_server_tag(servers, final_server)),
+                    dns_rule_views(rules),
+                )
+            }
             None => (
                 "disabled".to_string(),
                 Vec::new(),
@@ -8675,10 +10156,7 @@ impl DaemonBackend for ControlBackend {
                 Vec::new(),
             ),
         };
-        let cache_entries = state
-            .runtime
-            .as_ref()
-            .map_or(0, |runtime| runtime.snapshot().dns_cache_len());
+        let cache_entries = pipeline.map_or(0, Pipeline::cache_len);
         let udp_dns_available = state
             .outbound
             .as_ref()
@@ -8699,7 +10177,15 @@ impl DaemonBackend for ControlBackend {
             encrypted_dns_fallback,
             remote_preference: preferences.remote,
             local_preference: preferences.local,
-            resolver_options: dns_resolver_options(udp_dns_available),
+            resolver_options: dns_resolver_options(
+                udp_dns_available,
+                state.bypass_route.as_ref().is_some_and(|route| {
+                    route
+                        .rules
+                        .iter()
+                        .any(crate::routing_bypass::is_iran_bypass_rule)
+                }),
+            ),
             local_server,
             remote_server,
             rules,
@@ -8723,7 +10209,7 @@ impl DaemonBackend for ControlBackend {
             return Err(DaemonError::invalid("DNS name must be 1 to 253 characters"));
         }
         let name = request.name.trim().to_string();
-        let (active_runtime, snapshot, outbound, timeout, dns_config, tunnel_upstream) = {
+        let (active_runtime, snapshot, outbound, timeout, tunnel_upstream) = {
             let state = self.lock();
             let runtime = state.runtime.as_ref().ok_or_else(|| {
                 DaemonError::new(
@@ -8742,7 +10228,6 @@ impl DaemonBackend for ControlBackend {
                 runtime.snapshot(),
                 outbound,
                 Duration::from_secs(state.settings.testing.timeout_secs.clamp(1, 10)),
-                state.dns.clone(),
                 state
                     .tunnel
                     .as_ref()
@@ -8830,9 +10315,10 @@ impl DaemonBackend for ControlBackend {
             None => server
                 .as_deref()
                 .and_then(|tag| {
-                    let server = dns_config
-                        .as_ref()?
-                        .servers
+                    let server = snapshot
+                        .dns_pipeline()
+                        .configuration()
+                        .0
                         .iter()
                         .find(|server| server.tag == tag)?;
                     Some((
@@ -9023,6 +10509,15 @@ impl DaemonBackend for ControlBackend {
                 next.local = normalize_local_dns_preference(local).map_err(DaemonError::invalid)?;
             }
             let changed = next != state.dns_preferences;
+            if cfg!(any(target_os = "linux", target_os = "macos"))
+                && changed
+                && state.settings.connection.kill_switch
+                && matches!(state.status.state.as_str(), "active" | "starting")
+            {
+                return Err(DaemonError::invalid(
+                    "Disconnect before changing DNS preferences while using the kill switch",
+                ));
+            }
             if !changed {
                 (false, false, None)
             } else {
@@ -9124,7 +10619,7 @@ impl DaemonBackend for ControlBackend {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn usable_update_canary(address: std::net::SocketAddr) -> bool {
     address.port() != 0 && !address.ip().is_unspecified() && !address.ip().is_multicast()
 }
@@ -9133,7 +10628,6 @@ fn spawn_termination_cleanup(backend: Arc<ControlBackend>, socket: PathBuf, watc
     let (parent_closed_tx, mut parent_closed_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let mut watching_parent = watch_stdin;
     if watch_stdin {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let owner = backend.clone();
         let spawned = std::thread::Builder::new()
             .name("ordonnanzd-parent-watch".to_string())
@@ -9142,33 +10636,7 @@ fn spawn_termination_cleanup(backend: Arc<ControlBackend>, socket: PathBuf, watc
 
                 let stdin = std::io::stdin();
                 let end = watch_updates(stdin.lock(), std::io::stdout(), |action| {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    {
-                        if !owner
-                            .tunnel_template
-                            .as_ref()
-                            .and_then(|args| args.probe_canary)
-                            .is_some_and(usable_update_canary)
-                        {
-                            return false;
-                        }
-                        let update = {
-                            let state = owner.lock();
-                            if state.status.state != "active" || state.local_proxy.is_some() {
-                                return false;
-                            }
-                            state
-                                .tunnel
-                                .as_ref()
-                                .and_then(|tunnel| tunnel.update.clone())
-                        };
-                        update.is_some_and(|update| update.transition(action))
-                    }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                    {
-                        let _ = action;
-                        false
-                    }
+                    owner.update_transition(action, "")
                 });
                 if end == ParentWatchEnd::Closed {
                     let _ = parent_closed_tx.send(());
@@ -9237,7 +10705,7 @@ fn spawn_termination_cleanup(backend: Arc<ControlBackend>, socket: PathBuf, watc
                 .map(|status| status.state != "idle")
                 .unwrap_or(true);
             if needs_down {
-                let _ = backend.down(DownRequest { force: Some(true) });
+                let _ = backend.stop_connection(DownRequest { force: Some(true) });
             }
             let _ = std::fs::remove_file(&socket);
             std::process::exit(0);
@@ -9336,9 +10804,20 @@ pub fn serve(args: &ServeArgs) -> Result<ExitCode> {
         crate::ne_server::spawn(ne_socket, Arc::clone(&backend))?;
     }
     spawn_test_worker(Arc::clone(&backend));
-    spawn_orphan_cleanup_worker(Arc::clone(&backend));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     spawn_tunnel_health_worker(Arc::clone(&backend));
+    let iran_scheduler = Arc::clone(&backend);
+    std::thread::spawn(move || {
+        loop {
+            if let Err(error) = iran_scheduler.refresh_iran_hosted_domains() {
+                eprintln!(
+                    "ordonnanzd: hosted-domain update failed: {}",
+                    redact(&error.message)
+                );
+            }
+            std::thread::sleep(Duration::from_secs(60 * 60));
+        }
+    });
     let scheduler = Arc::clone(&backend);
     std::thread::spawn(move || {
         loop {
@@ -9403,6 +10882,7 @@ mod tests {
             .into_iter()
             .map(|tag| {
                 let connector = OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+                    udp_mode: Default::default(),
                     server: format!("{tag}.example"),
                     port: 443,
                     uuid: "00112233-4455-6677-8899-aabbccddeeff".into(),
@@ -9537,16 +11017,35 @@ mod tests {
         );
         backend.down(DownRequest { force: Some(true) }).unwrap();
         let (_, second) = backend.mark_starting("work").unwrap();
+        let before = backend.lock().logs.len();
+        backend.report_startup(second, "resolver");
         backend.report_startup(second, "resolver");
         backend.report_startup(first, "proxy");
+        {
+            let state = backend.lock();
+            let logs = &state.logs[before..];
+            assert_eq!(logs.len(), 1);
+            assert!(
+                logs[0]
+                    .message
+                    .starts_with("connection startup: preparing took ")
+            );
+            assert!(logs[0].message.ends_with(" ms, next=resolver"));
+        }
         assert_eq!(
             backend.status().unwrap().startup_stage.as_deref(),
             Some("resolver")
         );
-        assert!(backend.activate_prepared(stale, first).is_err());
+        assert!(backend.activate_prepared(stale, first, false).is_err());
         assert_eq!(backend.status().unwrap().state, "starting");
         assert_eq!(backend.lock().attempt, second);
         backend.down(DownRequest { force: Some(true) }).unwrap();
+        assert!(backend.lock().logs.iter().any(|entry| {
+            entry
+                .message
+                .starts_with("connection startup: resolver took ")
+                && entry.message.ends_with(" ms, next=cancelled")
+        }));
         assert_eq!(backend.status().unwrap().startup_stage, None);
         assert_eq!(backend.status().unwrap().state, "idle");
         std::fs::remove_dir_all(dir).unwrap();
@@ -9585,6 +11084,93 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cleanup_retries_rejected_shutdown_before_reporting_idle() {
+        use ordonnanz_ipc::{RejectReason, Reply, Request, Response, decode, encode_reply};
+        use ordonnanz_platform::helper_client::{receive_message, send_reply};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("ordonnanz-mac-stop-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("fixture directory");
+        let socket = dir.join("helper.sock");
+        let listener = UnixListener::bind(&socket).expect("fixture helper socket");
+        let worker = std::thread::spawn(move || {
+            for response in [
+                Response::Rejected {
+                    reason: RejectReason::Invalid {
+                        detail: "temporary DNS preferences error".into(),
+                    },
+                },
+                Response::Ok,
+            ] {
+                let (mut stream, _) = listener.accept().expect("recovery connection");
+                let (body, _) = receive_message(&stream).unwrap().unwrap();
+                let request = decode(&body, 0).expect("decode shutdown");
+                assert!(matches!(request.request, Request::Shutdown));
+                let reply = encode_reply(&Reply::new(request.snapshot, response)).unwrap();
+                send_reply(&mut stream, &reply, None).expect("send recovery outcome");
+            }
+        });
+        let template = UpArgs {
+            helper_socket: socket,
+            state_dir: None,
+            interface: "utun".into(),
+            profile: None,
+            server: None,
+            mtu: 1500,
+            probe_dns: None,
+            probe_stun: None,
+            probe_canary: None,
+            canary_domain: "example.test".into(),
+            probe_timeout_secs: 1,
+        };
+        let backend = ControlBackend::open(
+            dir.clone(),
+            dir.join("state"),
+            Some(template),
+            false,
+            false,
+            None,
+        )
+        .expect("backend");
+        {
+            let mut state = backend.lock();
+            state.settings.connection.mode = "tun".into();
+            state.status.state = "stopping".into();
+        }
+        backend.record_tunnel_cleanup_pending();
+        assert_eq!(
+            backend.down(DownRequest { force: None }).unwrap_err().code,
+            "ETUNNELCLEANUP"
+        );
+        {
+            let state = backend.lock();
+            assert!(state.cleanup_pending);
+            assert_eq!(state.status.state, "stopping");
+        }
+        assert_eq!(
+            backend
+                .up(UpRequest {
+                    profile: None,
+                    wait: None
+                })
+                .unwrap_err()
+                .code,
+            "EBUSY"
+        );
+        backend.health_tick();
+        assert!(!backend.lock().cleanup_pending);
+        let recovered = backend.status().unwrap();
+        assert_eq!(recovered.state, "idle");
+        assert_eq!(
+            recovered.last_exit_reason.as_deref(),
+            Some("Tunnel cleanup confirmed after automatic recovery")
+        );
+        worker.join().expect("helper worker");
+        std::fs::remove_dir_all(dir).expect("remove fixture");
+    }
+
     #[test]
     fn interrupted_transitions_recover_without_reactivating_a_profile() {
         let dir = std::env::temp_dir().join(format!("ordonnanz-transition-{}", std::process::id()));
@@ -9607,6 +11193,209 @@ mod tests {
             assert!(status.last_exit_reason.unwrap().contains("interrupted"));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gaming_latency_result_cannot_cross_vpn_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = ControlBackend::open(
+            dir.path().to_owned(),
+            dir.path().join("state"),
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        backend.lock().status.state = "active".into();
+        let job = backend
+            .create_test(TestRequest {
+                kind: "latency".into(),
+                url: Some("https://service.example/".into()),
+                profile: None,
+                network_path: None,
+                timeout_secs: None,
+                services: Vec::new(),
+            })
+            .unwrap();
+        {
+            let mut state = backend.lock();
+            let attempt = state.attempt;
+            let stored = state.test_jobs.iter_mut().find(|j| j.id == job.id).unwrap();
+            assert_eq!(stored.connection_attempt, Some(attempt));
+            stored.status = "running".into();
+            state.attempt += 1;
+        }
+        finish_test_job(
+            &backend,
+            job.id,
+            TestOutcome::pass(TestResultView {
+                latency_ms: Some(23),
+                ..Default::default()
+            }),
+        );
+        let result = backend.test_job(job.id).unwrap();
+        assert_eq!(result.status, "unknown");
+        assert!(result.result.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn gaming_domains_before_tun_require_explicit_consent_and_respect_kill_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = ControlBackend::open(
+            dir.path().to_owned(),
+            dir.path().join("state"),
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let status = backend.gaming(None).unwrap();
+        let row = status["domain_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["host"] == "steamcontent.com")
+            .unwrap();
+        assert_eq!(row["enabled"], false);
+        assert_eq!(row["subdomains"], true);
+        let change = |action: &str| {
+            backend.gaming(Some(ordonnanz_control::daemon::GamingOptions {
+                load_geo: None,
+                profile: None,
+                download: Some(ordonnanz_control::daemon::DownloadChoice {
+                    token: row["token"].as_str().unwrap().into(),
+                    action: action.into(),
+                }),
+                preference: None,
+                pause_updates: None,
+                enabled: false,
+            }))
+        };
+        assert!(change("compare").is_err());
+        change("domain_direct").unwrap();
+        assert!(
+            backend.gaming(None).unwrap()["domain_routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["enabled"] == true)
+        );
+        change("domain_remove").unwrap();
+        backend.lock().settings.connection.kill_switch = true;
+        assert!(change("domain_direct").is_err());
+        assert!(backend.gaming(None).unwrap()["domain_routes"].is_null());
+    }
+
+    #[test]
+    fn gaming_preferences_survive_restart_and_remain_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            ControlBackend::open(
+                dir.path().to_owned(),
+                dir.path().join("state"),
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+        let backend = open();
+        let save = |id: &str, region: &str, ping: u32| {
+            backend.gaming(Some(ordonnanz_control::daemon::GamingOptions {
+                load_geo: None,
+                profile: None,
+                download: None,
+                enabled: false,
+                pause_updates: None,
+                preference: Some(ordonnanz_control::daemon::GamePreference {
+                    id: id.into(),
+                    region: region.into(),
+                    ping_ms: Some(ping),
+                    priority: true,
+                }),
+            }))
+        };
+        assert!(save("unknown", "EU", 10).is_err());
+        assert!(save("poe2", "EU", 60001).is_err());
+        assert_eq!(save("poe2", "EU", 41).unwrap()["enabled"], true);
+        save("siege", "Custom", 59).unwrap();
+        save("custom:Local title", "West", 20).unwrap();
+        save("telegram", "", 0).unwrap();
+        let before = backend.gaming(None).unwrap();
+        assert_eq!(before["profile"], "auto");
+        assert!(
+            before["titles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == "whatsapp" && t["group"] == "communication")
+        );
+        let changed = backend
+            .gaming(Some(ordonnanz_control::daemon::GamingOptions {
+                load_geo: None,
+                profile: Some(ordonnanz_control::daemon::OptimizerProfile::Custom),
+                enabled: false,
+                preference: None,
+                pause_updates: None,
+                download: None,
+            }))
+            .unwrap();
+        assert_eq!(changed["enabled"], true);
+        assert_eq!(changed["profile"], "custom");
+        drop(backend);
+        let reopened = open();
+        assert_eq!(reopened.gaming(None).unwrap()["profile"], "custom");
+        let state = reopened.lock();
+        assert!(state.game_preferences["telegram"].priority);
+        assert_eq!(state.game_preferences["poe2"].ping_ms, Some(41));
+        assert_eq!(state.game_preferences["siege"].region, "Custom");
+        assert!(!state.game_preferences["custom:Local title"].priority);
+    }
+
+    #[test]
+    fn applying_a_route_without_the_country_bypass_clears_its_dns_override() {
+        let dir = tempfile::tempdir().expect("profile directory");
+        let backend = backend_with_work_profile(dir.path());
+        let config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("work.ordn")).expect("profile file"),
+        )
+        .expect("profile JSON");
+        backend.lock().bypass_route = Some(RouteConfig {
+            rules: vec![ordonnanz_config::RouteRule {
+                outbound: Some("direct".into()),
+                geoip: vec!["geoip-cn".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let preview = backend
+            .apply_configuration(
+                ApplyRequest {
+                    config: config.clone(),
+                    dry_run: true,
+                },
+                true,
+            )
+            .expect("preview without the bypass");
+        assert!(preview.valid);
+        assert!(backend.lock().bypass_route.is_some());
+
+        let outcome = backend
+            .apply_configuration(
+                ApplyRequest {
+                    config,
+                    dry_run: false,
+                },
+                true,
+            )
+            .expect("apply without the bypass");
+        assert!(outcome.applied);
+        assert!(backend.lock().bypass_route.is_none());
     }
 
     #[test]
@@ -9681,6 +11470,194 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn reconnect_waiting_preserves_the_budget_and_cancelled_workers_cannot_report_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("ordonnanz-reconnect-budget-{}", std::process::id()));
+        let backend = backend_with_work_profile(&dir);
+        let pending = PendingReconnect {
+            profile: "work".into(),
+            reason: "network changed".into(),
+            attempts: MAX_AUTO_RECONNECT_ATTEMPTS - 1,
+            next_attempt: Instant::now(),
+            waiting_offline: false,
+            network_failures: 0,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            endpoints: None,
+        };
+        backend.lock_reconnect().pending = Some(pending.clone());
+        let (_, attempt) = backend.mark_starting("work").unwrap();
+        let waiting = DaemonError::new("ENETWAIT", "waiting for the VPN server", None, 3);
+        for _ in 0..8 {
+            backend.reconnect_failed(&pending, attempt, &waiting);
+        }
+        {
+            let control = backend.lock_reconnect();
+            let active = control.pending.as_ref().unwrap();
+            assert_eq!(active.attempts, pending.attempts);
+            assert_eq!(active.network_failures, 8);
+            assert!(active.next_attempt > Instant::now());
+        }
+        assert!(
+            backend
+                .status()
+                .unwrap()
+                .last_exit_reason
+                .unwrap()
+                .contains("checking again")
+        );
+
+        backend.down(DownRequest { force: Some(true) }).unwrap();
+        let (_, new_attempt) = backend.mark_starting("work").unwrap();
+        backend.lock_reconnect().pending = Some(pending.clone());
+        let failure = DaemonError::new("ETUNNEL", "old tunnel setup failed", None, 3);
+        backend.reconnect_failed(&pending, attempt, &failure);
+        let cancelled = DaemonError::new("ECANCELLED", "Connection cancelled", None, 1);
+        backend.reconnect_failed(&pending, new_attempt, &cancelled);
+        let status = backend.status().unwrap();
+        assert_eq!(status.state, "starting");
+        assert!(status.last_exit_reason.is_none());
+        assert_eq!(
+            backend.lock_reconnect().pending.as_ref().unwrap().attempts,
+            pending.attempts
+        );
+        drop(backend);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn reconnect_can_be_disabled_after_an_interruption_or_during_retry() {
+        let dir =
+            std::env::temp_dir().join(format!("ordonnanz-reconnect-toggle-{}", std::process::id()));
+        let backend = backend_with_work_profile(&dir);
+        let attempt = {
+            let mut state = backend.lock();
+            assert!(state.settings.connection.reconnect_on_network_change);
+            state.settings.connection.reconnect_on_network_change = false;
+            state.status.state = "active".into();
+            state.status.profile = Some("work".into());
+            state.attempt
+        };
+        backend.begin_auto_reconnect("work", "network interrupted", attempt);
+        assert!(backend.lock_reconnect().pending.is_none());
+        assert!(
+            backend
+                .status()
+                .unwrap()
+                .last_exit_reason
+                .unwrap()
+                .contains("reconnect is off")
+        );
+
+        {
+            let mut state = backend.lock();
+            state.settings.connection.reconnect_on_network_change = true;
+            state.status.state = "active".into();
+        }
+        backend.begin_auto_reconnect("work", "network interrupted", attempt);
+        assert_eq!(backend.status().unwrap().reconnect_pending, Some(true));
+        backend
+            .lock()
+            .settings
+            .connection
+            .reconnect_on_network_change = false;
+        backend.health_tick();
+        assert!(backend.lock_reconnect().pending.is_none());
+        assert!(
+            backend
+                .status()
+                .unwrap()
+                .last_exit_reason
+                .unwrap()
+                .contains("reconnect is off")
+        );
+        drop(backend);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guarded_recovery_keeps_the_pinned_endpoint_for_the_original_hostname() {
+        let dir =
+            std::env::temp_dir().join(format!("ordonnanz-reconnect-guard-{}", std::process::id()));
+        let backend = backend_with_work_profile(&dir);
+        let path = dir.join("work.ordn");
+        let profile = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace(r#""server":"127.0.0.1""#, r#""server":"example.invalid""#);
+        std::fs::write(path, profile).unwrap();
+        let prepared = backend
+            .prepare_up(&UpRequest {
+                profile: Some("work".into()),
+                wait: Some(true),
+            })
+            .unwrap();
+        let pinned = "192.0.2.1:9".parse().unwrap();
+        assert!(
+            prepared
+                .runtime
+                .pin_transport_outbounds(&[("mock", pinned)].into(), None)
+        );
+        let attempt = {
+            let mut state = backend.lock();
+            state.status.state = "active".into();
+            state.status.profile = Some("work".into());
+            state.settings.connection.kill_switch = true;
+            state.runtime = Some(Arc::new(prepared.runtime));
+            state.attempt
+        };
+        backend.begin_auto_reconnect("work", "network interrupted", attempt);
+        assert_eq!(
+            backend
+                .lock_reconnect()
+                .pending
+                .as_ref()
+                .unwrap()
+                .endpoints
+                .as_ref()
+                .unwrap(),
+            &[(("example.invalid".to_owned(), 9), pinned)].into()
+        );
+
+        drop(backend);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_switch_retry_uses_the_prepared_endpoint_without_reopening_dns() {
+        let dir = std::env::temp_dir().join(format!("ordonnanz-swap-{}", std::process::id()));
+        let backend = backend_with_work_profile(&dir);
+        let path = dir.join("work.ordn");
+        let profile = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace(r#""server":"127.0.0.1""#, r#""server":"example.invalid""#);
+        std::fs::write(path, profile).unwrap();
+        let request = UpRequest {
+            profile: Some("work".into()),
+            wait: Some(true),
+        };
+        let mut prepared = backend.prepare_up(&request).unwrap();
+        let mut state = backend.lock();
+        state.profile_switch_guard = true;
+        drop(state);
+        assert!(backend.prepare_protected_switch(&mut prepared).is_err());
+
+        let address = "192.0.2.1:9".parse().unwrap();
+        backend
+            .lock()
+            .switch_endpoints
+            .insert(("example.invalid".into(), 9), address);
+        backend.prepare_protected_switch(&mut prepared).unwrap();
+        assert_eq!(
+            prepared.switch_endpoints.unwrap(),
+            [(("example.invalid".into(), 9), address)].into()
+        );
+        drop(backend);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn stun_speed_request_is_a_valid_padded_binding_request() {
         let request = stun_speed_request(7, DEFAULT_UDP_STUN_PAYLOAD_BYTES);
@@ -9719,8 +11696,9 @@ mod tests {
         }
     }
 
-    fn test_control_outbound() -> OutboundConfig {
+    pub(super) fn test_control_outbound() -> OutboundConfig {
         OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: "203.0.113.10".to_string(),
             port: 443,
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),
@@ -9731,6 +11709,320 @@ mod tests {
             post_quantum: Default::default(),
             mark: None,
         })
+    }
+
+    #[tokio::test]
+    async fn url_test_explains_unsupported_tls_fingerprint_without_echoing_it() {
+        let OutboundConfig::Vless(mut outbound) = test_control_outbound() else {
+            panic!("expected VLESS fixture");
+        };
+        let fingerprint = "synthetic-private-value";
+        outbound.tls = Some(ordonnanz_client_core::outbound::TlsClientSettings::new(
+            "example.invalid".into(),
+            Some(fingerprint.into()),
+            None,
+        ));
+        let request = TestRequest {
+            kind: "url".into(),
+            url: Some("https://example.invalid/".into()),
+            profile: None,
+            network_path: None,
+            timeout_secs: None,
+            services: Vec::new(),
+        };
+        let result = run_network_test(
+            &request,
+            None,
+            Some(&OutboundConfig::Vless(outbound)),
+            &SettingsDocument::default(),
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert_eq!(result.status, "unknown");
+        assert!(result.detail().contains("TLS fingerprint"));
+        assert!(!result.detail().contains(fingerprint));
+    }
+
+    #[tokio::test]
+    async fn gaming_latency_includes_connector_and_header_wait_only_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut outbound = test_control_outbound();
+        outbound.pin_server(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stream
+                .write_all(b"\x00\x00HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut stage = "test";
+        let outcome = perform_http_test(
+            "http://example.invalid/",
+            "GET",
+            Some(&outbound),
+            &mut stage,
+        )
+        .await;
+        server.await.unwrap();
+        let r = outcome.result.unwrap();
+        assert_eq!(r.tls_ms, None);
+        assert!(r.response_ms.unwrap() >= 15);
+        assert_eq!(
+            r.connect_ms.unwrap() + r.response_ms.unwrap(),
+            r.latency_ms.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn network_test_timeout_distinguishes_http_headers_from_download_body() {
+        for (kind, expected) in [
+            ("url", "waiting for HTTP response headers"),
+            ("tcp_download", "receiving the download body"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind profile server");
+            let address = listener.local_addr().expect("profile server address");
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept profile stream");
+                let mut header_tail = [0; 4];
+                loop {
+                    header_tail.rotate_left(1);
+                    header_tail[3] = stream.read_u8().await.expect("read request");
+                    if &header_tail == b"\r\n\r\n" {
+                        break;
+                    }
+                }
+                if kind == "tcp_download" {
+                    stream
+                        .write_all(b"\x00\x00HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nx")
+                        .await
+                        .expect("write incomplete download");
+                }
+                std::future::pending::<()>().await;
+            });
+            let mut outbound = test_control_outbound();
+            outbound.pin_server(address);
+            let request = TestRequest {
+                kind: kind.into(),
+                url: Some("http://example.invalid/".into()),
+                profile: None,
+                network_path: None,
+                timeout_secs: None,
+                services: Vec::new(),
+            };
+            let result = run_network_test(
+                &request,
+                None,
+                Some(&outbound),
+                &SettingsDocument::default(),
+                Duration::from_secs(1),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+            server.abort();
+            assert_eq!(result.status, "unknown");
+            assert_eq!(
+                result.detail(),
+                format!("Network test timed out after 1 s while {expected}.")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_speed_tests_attempt_https_through_the_profile() {
+        for kind in ["tcp_download", "tcp_upload"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind profile server");
+            let mut outbound = test_control_outbound();
+            outbound.pin_server(listener.local_addr().expect("profile server address"));
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept profile connection");
+                let mut header = vec![0; 23 + "speed.cloudflare.com".len()];
+                stream
+                    .read_exact(&mut header)
+                    .await
+                    .expect("read VLESS request");
+                assert_eq!(&header[19..21], &443_u16.to_be_bytes());
+                assert_eq!(&header[23..], b"speed.cloudflare.com");
+                assert_eq!(stream.read_u8().await.expect("read TLS record type"), 22);
+            });
+            let request = TestRequest {
+                kind: kind.into(),
+                url: None,
+                profile: None,
+                network_path: None,
+                timeout_secs: None,
+                services: Vec::new(),
+            };
+            let outcome = run_network_test(
+                &request,
+                None,
+                Some(&outbound),
+                &SettingsDocument::default(),
+                Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(1), server)
+                .await
+                .expect("profile fixture completed")
+                .expect("verify tunneled TLS request");
+            assert_eq!(outcome.status, "unknown");
+            assert!(outcome.detail().contains("HTTPS handshake"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_speed_checks_pass_with_one_small_http_response() {
+        for kind in ["tcp_download", "tcp_upload"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind profile server");
+            let mut outbound = test_control_outbound();
+            outbound.pin_server(listener.local_addr().expect("profile server address"));
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept profile connection");
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(stream.read_u8().await.expect("read request headers"));
+                }
+                if kind == "tcp_upload" {
+                    let head = String::from_utf8_lossy(&header);
+                    assert_eq!(header_content_length(&head), Some(4096));
+                    let mut body = [0; 4096];
+                    stream.read_exact(&mut body).await.expect("read upload");
+                    stream
+                        .write_all(b"\x00\x00HTTP/1.1 204 No Content\r\n\r\n")
+                        .await
+                        .expect("confirm upload");
+                } else {
+                    stream
+                        .write_all(b"\x00\x00HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody")
+                        .await
+                        .expect("send download sample");
+                }
+            });
+            let request = TestRequest {
+                kind: kind.into(),
+                url: Some("http://example.invalid/".into()),
+                profile: None,
+                network_path: None,
+                timeout_secs: None,
+                services: Vec::new(),
+            };
+            let outcome = run_network_test(
+                &request,
+                None,
+                Some(&outbound),
+                &SettingsDocument::default(),
+                Duration::from_secs(3),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+            assert_eq!(outcome.status, "pass", "{}", outcome.detail());
+            server.await.expect("verify TCP fixture");
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_speed_checks_pass_with_one_matching_reply_out_of_three_probes() {
+        for (kind, echo) in [
+            ("udp_download", false),
+            ("udp_upload", false),
+            ("udp_download", true),
+            ("udp_upload", true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind profile server");
+            let mut outbound = test_control_outbound();
+            outbound.pin_server(listener.local_addr().expect("profile server address"));
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept UDP association");
+                let host = if echo {
+                    "example.invalid"
+                } else {
+                    DEFAULT_UDP_STUN_HOST
+                };
+                let mut header = vec![0; 23 + host.len()];
+                stream
+                    .read_exact(&mut header)
+                    .await
+                    .expect("read VLESS header");
+                let mut probe = Vec::new();
+                for _ in 0..3 {
+                    let len = stream.read_u16().await.expect("read datagram length");
+                    probe.resize(usize::from(len), 0);
+                    stream.read_exact(&mut probe).await.expect("read UDP probe");
+                }
+                if !echo {
+                    probe.truncate(20);
+                    probe[..4].copy_from_slice(&[0x01, 0x01, 0, 0]);
+                }
+                stream
+                    .write_all(&[0, 0])
+                    .await
+                    .expect("send VLESS response");
+                stream
+                    .write_u16(1)
+                    .await
+                    .expect("send unrelated reply length");
+                stream.write_u8(0xff).await.expect("send unrelated reply");
+                stream
+                    .write_u16(probe.len() as u16)
+                    .await
+                    .expect("send reply length");
+                stream
+                    .write_all(&probe)
+                    .await
+                    .expect("send one matching reply");
+                assert_eq!(
+                    stream
+                        .read_u8()
+                        .await
+                        .expect_err("association should close")
+                        .kind(),
+                    std::io::ErrorKind::UnexpectedEof,
+                );
+            });
+            let request = TestRequest {
+                kind: kind.into(),
+                url: echo.then(|| "udp://example.invalid:9999".into()),
+                profile: None,
+                network_path: None,
+                timeout_secs: None,
+                services: Vec::new(),
+            };
+            let outcome = run_network_test(
+                &request,
+                None,
+                Some(&outbound),
+                &SettingsDocument::default(),
+                Duration::from_millis(1500),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+            assert_eq!(outcome.status, "pass", "{}", outcome.detail());
+            let bytes = if echo || kind == "udp_upload" {
+                1024
+            } else {
+                20
+            };
+            assert!(
+                outcome
+                    .detail()
+                    .contains(&format!("one verified reply, {bytes} B"))
+            );
+            server.await.expect("verify UDP fixture");
+        }
     }
 
     #[test]
@@ -9758,6 +12050,35 @@ mod tests {
         assert!(validate_settings(&settings).is_err());
         settings.connection.macos_tun_dns_timeout_secs = 3;
         let defaults = tun_config(&settings);
+        assert!(defaults.adaptive_jitter);
+        assert_eq!(defaults.stream_buffer_mib, 4);
+        assert_eq!(defaults.priority, Default::default());
+        for interval in [0, 1, 2, 3, 4, 5, 255] {
+            settings.connection.tun_priority.normal_interval = interval;
+            assert_eq!(
+                validate_settings(&settings).is_ok(),
+                matches!(interval, 1 | 2 | 4)
+            );
+        }
+        settings.connection.tun_priority = serde_json::from_str(
+            r#"{"order":"download_upload_playback","strength":"moderate","normal_interval":2}"#,
+        )
+        .unwrap();
+        assert!(
+            serde_json::from_str::<ordonnanz_core::priority::TunPriority>(
+                r#"{"order":"upload_upload_playback"}"#
+            )
+            .is_err()
+        );
+        for mib in [0, 1, 4, 8, 16, 2, u16::MAX] {
+            settings.connection.tun_stream_buffer_mib = mib;
+            assert_eq!(
+                validate_settings(&settings).is_ok(),
+                matches!(mib, 0 | 1 | 4 | 8 | 16)
+            );
+        }
+        settings.connection.tun_stream_buffer_mib = 8;
+        settings.connection.tun_adaptive_jitter = false;
         assert_eq!(
             (
                 defaults.tcp_buffer,
@@ -9787,6 +12108,9 @@ mod tests {
                 assert_eq!(config.tcp_buffer, usize::from(buffer) * 1024);
                 assert_eq!(config.tcp_queue_chunks, usize::from(queue));
                 assert_eq!(config.poll_interval_ms, u64::from(interval));
+                assert_eq!(config.stream_buffer_mib, 8);
+                assert_eq!(config.priority, settings.connection.tun_priority);
+                assert!(!config.adaptive_jitter);
             }
         }
     }
@@ -9872,8 +12196,36 @@ mod tests {
     }
 
     #[test]
+    fn dns_catalog_gates_iranian_presets_and_keeps_ipv6_on_the_remote_path() {
+        let iran = |option: &DnsResolverOptionView| {
+            option.scope == "local" && option.address == "udp://178.22.122.100:53"
+        };
+        let google_v6 =
+            |option: &DnsResolverOptionView| option.address == "udp://[2001:4860:4860::8888]:53";
+        let ordinary = dns_resolver_options(false, false);
+        assert!(!ordinary.iter().any(iran));
+        assert!(
+            ordinary.iter().any(|option| {
+                google_v6(option) && option.scope == "remote" && !option.available
+            })
+        );
+        let with_iran = dns_resolver_options(true, true);
+        assert!(with_iran.iter().any(iran));
+        assert!(
+            with_iran.iter().any(|option| {
+                google_v6(option) && option.scope == "remote" && option.available
+            })
+        );
+        assert!(
+            !with_iran
+                .iter()
+                .any(|option| google_v6(option) && option.scope == "local")
+        );
+    }
+
+    #[test]
     fn dns_preference_validation_and_options_reflect_udp_capability() {
-        let tcp_only = dns_resolver_options(false);
+        let tcp_only = dns_resolver_options(false, false);
         let udp_disabled = tcp_only
             .iter()
             .find(|option| option.scope == "remote" && option.id == "cloudflare-udp")
@@ -9884,7 +12236,7 @@ mod tests {
                 .note
                 .as_deref()
                 .unwrap_or_default()
-                .contains("TCP only")
+                .contains("cannot carry UDP DNS")
         );
         let doh = tcp_only
             .iter()
@@ -9902,7 +12254,7 @@ mod tests {
         assert!(normalize_local_dns_preference("google-udp").is_ok());
         assert!(
             normalize_remote_dns_preference("cloudflare-udp", false)
-                .expect_err("udp remote refused for Vision")
+                .expect_err("UDP remote refused for a TCP-only profile")
                 .contains("cannot carry")
         );
         assert!(normalize_remote_dns_preference("cloudflare-udp", true).is_ok());
@@ -9933,11 +12285,11 @@ mod tests {
         )
         .expect("applies preferences");
         assert_eq!(pipeline.final_server.as_deref(), Some("remote-selected"));
-        let local_tag = dns_local_server_tag(&pipeline);
-        let remote_tag = dns_remote_server_tag(&pipeline);
+        let local_tag = dns_local_server_tag(&pipeline.servers);
+        let remote_tag = dns_remote_server_tag(&pipeline.servers, pipeline.final_server.as_deref());
         assert_eq!(local_tag.as_deref(), Some("local"));
         assert_eq!(remote_tag.as_deref(), Some("remote-selected"));
-        let views = dns_server_views(&pipeline);
+        let views = dns_server_views(&pipeline.servers);
         assert!(
             views
                 .iter()

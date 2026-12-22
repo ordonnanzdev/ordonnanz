@@ -3371,6 +3371,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "getrandom 0.4.4",
+ "h2",
  "h3",
  "h3-quinn",
  "http",
@@ -3458,11 +3459,14 @@ dependencies = [
  "anyhow",
  "clap",
  "getrandom 0.4.4",
+ "hyper",
+ "hyper-util",
  "ordonnanz-client-core",
  "ordonnanz-config",
  "ordonnanz-control",
  "ordonnanz-core",
  "ordonnanz-dns",
+ "ordonnanz-gaming",
  "ordonnanz-ipc",
  "ordonnanz-observe",
  "ordonnanz-platform",
@@ -3540,6 +3544,7 @@ dependencies = [
  "ordonnanz-ipc",
  "ordonnanz-observe",
  "ordonnanz-platform",
+ "socket2",
  "windows-sys 0.61.2",
 ]
 
@@ -3603,6 +3608,7 @@ dependencies = [
 name = "ordonnanz-platform"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
  "libc",
  "nix",
  "ordonnanz-client-core",

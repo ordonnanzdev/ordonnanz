@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   Badge,
   Button,
@@ -11,6 +11,7 @@ import {
   IconButton,
   InlineCode,
   LiveRegion,
+  moveTabSelection,
   Panel,
   ProgressBar,
   SelectField,
@@ -46,6 +47,33 @@ describe("desktop component kit", () => {
     expect(html).toContain('dir="ltr"');
     expect(html).toContain('role="switch"');
     expect(html).toContain('aria-checked="true"');
+  });
+
+  it("moves focus and selection with tab navigation keys while leaving modified shortcuts available", () => {
+    const calls: string[] = [];
+    const tab = (name: string) => ({
+      focus: () => calls.push(name + " focus"),
+      click: () => calls.push(name + " select"),
+    });
+    const first = tab("first");
+    const second = tab("second");
+    const last = tab("last");
+    const preventDefault = vi.fn();
+    const event = {
+      currentTarget: { querySelectorAll: () => [first, second, last] },
+      target: second,
+      preventDefault,
+    };
+    vi.stubGlobal("getComputedStyle", () => ({ direction: "ltr" }));
+    try {
+      moveTabSelection({ ...event, key: "ArrowRight" } as unknown as Parameters<typeof moveTabSelection>[0]);
+      moveTabSelection({ ...event, key: "Home" } as unknown as Parameters<typeof moveTabSelection>[0]);
+      moveTabSelection({ ...event, key: "End", metaKey: true } as unknown as Parameters<typeof moveTabSelection>[0]);
+      expect(calls).toEqual(["last focus", "last select", "first focus", "first select"]);
+      expect(preventDefault).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("renders buttons, icon buttons and status badges without color-only meaning", () => {

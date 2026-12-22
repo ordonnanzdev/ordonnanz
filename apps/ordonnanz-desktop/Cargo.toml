@@ -45,4 +45,4 @@ workspace = true
 dbus = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications", "Networking_Connectivity"] }
+windows = { version = "0.61", features = ["Data_Xml_Dom", "UI_Notifications", "Networking_Connectivity", "Win32_Security", "Win32_System_Threading"] }

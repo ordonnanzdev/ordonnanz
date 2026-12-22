@@ -13,13 +13,13 @@ use anyhow::{Context, Result, bail};
 use ordonnanz_client_core::connector::{OutboundConfig, ProxyOutbound, ProxyProtocol};
 use ordonnanz_client_core::observatory::ProbeRunner;
 use ordonnanz_client_core::outbound::{
-    RealityHelloConfig, TlsClientSettings, VlessOutboundConfig, XhttpSettings,
+    RealityHelloConfig, TlsClientSettings, VlessOutboundConfig, VlessUdpMode, XhttpSettings,
 };
 use ordonnanz_config::RouteConfig;
 use ordonnanz_config::{ConfigError, load_str};
 use ordonnanz_config::{
     DIRECT_OUTBOUND, Outbound, OutboundKind, REJECT_OUTBOUND, RootConfig, SYSTEM_DNS_SERVER,
-    TransportKind,
+    TransportKind, VlessPacketEncoding,
 };
 use ordonnanz_dns::{DnsPreferences, PipelineConfig, Rule, Server};
 use ordonnanz_route::{RuleSetCatalog, balancer::Balancer};
@@ -85,6 +85,7 @@ pub fn load_profile_with_options(
         rule_sets_dir,
         &DnsPreferences::default(),
         false,
+        true,
     )
 }
 
@@ -101,6 +102,7 @@ pub fn load_profile_with_options_and_dns(
     rule_sets_dir: Option<&Path>,
     dns_preferences: &DnsPreferences,
     require_hybrid: bool,
+    private_direct: bool,
 ) -> Result<DaemonProfile> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read profile {}", path.display()))?;
@@ -122,23 +124,45 @@ pub fn load_profile_with_options_and_dns(
         }
         apply_route_overlay(&mut config, overlay);
     }
-    let needs_sets = config
+    crate::routing_bypass::apply_private_direct(
+        &mut config.route,
+        private_direct,
+        route_overlay.is_some(),
+    );
+    let tags: std::collections::BTreeSet<_> = config
         .route
         .rules
         .iter()
-        .any(|rule| !rule.geosite.is_empty() || !rule.geoip.is_empty());
-    let catalog = if needs_sets {
+        .flat_map(|rule| rule.geosite.iter().chain(&rule.geoip))
+        .collect();
+    let mut catalog = RuleSetCatalog::new();
+    if tags
+        .iter()
+        .any(|tag| !crate::routing_bypass::is_private_set(tag))
+    {
         let Some(directory) = rule_sets_dir else {
-            bail!("route rules use geosite/geoip, which needs a rule-set catalog");
+            bail!("route rules use external geosite/geoip sets, which need a rule-set cache");
         };
-        Some(
-            crate::routing_bypass::load_rule_sets(directory)
-                .map_err(|error| anyhow::anyhow!("cannot load the rule-set cache: {error}"))?,
-        )
-    } else {
-        None
-    };
-    build_profile_with_catalog(&config, mark, catalog.as_ref(), dns_preferences)
+        catalog = crate::routing_bypass::load_rule_sets(directory)
+            .map_err(|error| anyhow::anyhow!("cannot load the rule-set cache: {error}"))?;
+        for tag in &tags {
+            if catalog.get(tag).is_none() {
+                crate::routing_bypass::load_hosted_set(&mut catalog, directory, tag)
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
+    }
+    if tags
+        .iter()
+        .any(|tag| crate::routing_bypass::is_private_set(tag))
+    {
+        crate::routing_bypass::add_private_sets(&mut catalog)?;
+    }
+    let mut profile = build_profile_with_catalog(&config, mark, Some(&catalog), dns_preferences)?;
+    if private_direct {
+        profile.router = profile.router.with_first_rule_cidr_priority();
+    }
+    Ok(profile)
 }
 
 fn apply_route_overlay(config: &mut RootConfig, overlay: &RouteConfig) {
@@ -264,11 +288,19 @@ fn build_profile_with_catalog(
         .as_ref()
         .map(|settings| compile_observatory(settings, config, &tags, &mut outbounds, mark))
         .transpose()?;
+    let udp_dns_available = outbounds
+        .values()
+        .all(OutboundConfig::supports_udp_association);
+    let prefer_encrypted_dns = !udp_dns_available
+        || outbounds.values().any(|connector| {
+            connector
+                .as_vless()
+                .is_some_and(|vless| vless.flow.is_some())
+        });
     let dns = build_dns_pipeline(
         config,
-        outbounds
-            .values()
-            .any(|connector| !connector.supports_udp_association()),
+        udp_dns_available,
+        prefer_encrypted_dns,
         dns_preferences,
     )?;
     let router = build_router(config, catalog)?;
@@ -483,7 +515,8 @@ fn build_router(
 
 fn build_dns_pipeline(
     config: &RootConfig,
-    encrypted_required: bool,
+    udp_dns_available: bool,
+    prefer_encrypted_dns: bool,
     preferences: &DnsPreferences,
 ) -> Result<PipelineConfig> {
     let mut servers: Vec<Server> = config
@@ -522,7 +555,7 @@ fn build_dns_pipeline(
         .iter()
         .any(|rule| rule.outbound.as_deref() == Some(DIRECT_OUTBOUND));
     if servers.is_empty() {
-        if encrypted_required {
+        if prefer_encrypted_dns {
             servers.extend(ordonnanz_dns::public_encrypted_dns_servers());
         } else {
             servers.push(Server {
@@ -541,14 +574,13 @@ fn build_dns_pipeline(
         if final_server.is_none() {
             final_server = servers.first().map(|server| server.tag.clone());
         }
-    } else if encrypted_required
+    } else if prefer_encrypted_dns
         && !servers
             .iter()
             .any(|server| ordonnanz_dns::is_encrypted_dns_address(&server.address))
     {
-        // Plain UDP resolvers cannot traverse a TCP-only connector. Keep the explicit
-        // configuration as the primary choice and append public DoH/DoT fallbacks so name
-        // resolution still works instead of returning SERVFAIL.
+        // Keep explicit resolvers first and retain an encrypted fallback for endpoints
+        // that cannot relay a plain DNS query.
         servers.extend(ordonnanz_dns::public_encrypted_dns_servers());
     }
     if final_server.is_none() {
@@ -566,8 +598,74 @@ fn build_dns_pipeline(
         doh: None,
         options: Default::default(),
     };
-    ordonnanz_dns::apply_dns_preferences(&mut pipeline, preferences, !encrypted_required)
+    ordonnanz_dns::apply_dns_preferences(&mut pipeline, preferences, udp_dns_available)
         .map_err(|error| anyhow::anyhow!(error))?;
+    if preferences.local == "auto" {
+        pipeline
+            .options
+            .automatic_local
+            .push(SYSTEM_DNS_SERVER.to_string());
+        pipeline.options.preferred_local_country =
+            crate::routing_bypass::bypass_country(&config.route.rules).map(str::to_string);
+        let direct_defaults = [
+            ("cloudflare", "udp://1.1.1.1:53"),
+            ("quad9", "udp://9.9.9.9:53"),
+            ("google", "udp://8.8.8.8:53"),
+        ];
+        let regional = crate::resolver_catalog::regional_candidates().map(|(id, country, ip)| {
+            (
+                id,
+                format!("udp://{}", std::net::SocketAddr::new(ip, 53)),
+                Some(country),
+            )
+        });
+        let candidates = direct_defaults
+            .into_iter()
+            .map(|(id, address)| (id, address.to_string(), None))
+            .chain(regional);
+        for (provider, address, country) in candidates {
+            let tag = format!("auto-local-{provider}");
+            if pipeline.servers.iter().any(|server| server.tag == tag) {
+                continue;
+            }
+            if let Some(country) = country {
+                pipeline
+                    .options
+                    .regional_local
+                    .insert(tag.clone(), country.to_string());
+            }
+            pipeline.options.automatic_local.push(tag.clone());
+            pipeline.servers.push(Server {
+                tag,
+                address,
+                detour: Some(DIRECT_OUTBOUND.to_string()),
+            });
+        }
+    }
+    if preferences.remote == "auto" {
+        for mut server in ordonnanz_dns::public_encrypted_dns_servers() {
+            if let Some(existing) = pipeline
+                .servers
+                .iter()
+                .find(|existing| existing.tag == server.tag)
+            {
+                if existing == &server {
+                    pipeline.options.automatic_remote.push(server.tag);
+                    continue;
+                }
+                server.tag = format!("auto-{}", server.tag);
+                if pipeline
+                    .servers
+                    .iter()
+                    .any(|existing| existing.tag == server.tag)
+                {
+                    continue;
+                }
+            }
+            pipeline.options.automatic_remote.push(server.tag.clone());
+            pipeline.servers.push(server);
+        }
+    }
     Ok(pipeline)
 }
 
@@ -804,11 +902,11 @@ fn map_vless_outbound(
         .filter(|flow| !flow.is_empty())
     {
         None => None,
-        Some("xtls-rprx-vision") => {
+        Some(flow @ ("xtls-rprx-vision" | "xtls-rprx-vision-udp443")) => {
             if has_xhttp {
                 bail!("VLESS Vision flow requires raw TCP transport, not xhttp");
             }
-            Some("xtls-rprx-vision".to_string())
+            Some(flow.to_string())
         }
         Some(flow) => bail!("VLESS flow `{flow}` is not implemented yet"),
     };
@@ -840,6 +938,12 @@ fn map_vless_outbound(
         port,
         uuid,
         flow,
+        udp_mode: match outbound.packet_encoding {
+            None => VlessUdpMode::Auto,
+            Some(VlessPacketEncoding::Disabled) => VlessUdpMode::Disabled,
+            Some(VlessPacketEncoding::LengthPrefixed) => VlessUdpMode::LengthPrefixed,
+            Some(VlessPacketEncoding::Xudp) => VlessUdpMode::Xudp,
+        },
         encryption: outbound.encryption.clone(),
         tls,
         xhttp,
@@ -929,6 +1033,7 @@ pub fn resolve_outbound_server(outbound: &OutboundConfig) -> Result<SocketAddr> 
         .with_context(|| format!("cannot resolve outbound server {host}"))?;
     addresses
         .next()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
         .with_context(|| format!("outbound server {host} resolved to no address"))
 }
 
@@ -946,6 +1051,50 @@ mod tests {
         ordonnanz_config::import_share_link(link)
             .expect("imports")
             .config
+    }
+
+    #[test]
+    fn private_direct_matches_local_domains_and_cidrs_by_default() {
+        let directory = tempfile::tempdir().expect("profile directory");
+        let path = directory.path().join("sample.ordn");
+        std::fs::write(&path, r#"{
+            "config_version": 1,
+            "outbounds": [{"type":"vless","tag":"proxy","server":"edge.example.com","server_port":443,
+                "uuid":"00000000-0000-0000-0000-000000000001"}],
+            "route": {"rules":[{"domain_suffix":["example.com"],"outbound":"proxy"}],"final":"proxy"}
+        }"#).expect("profile file");
+        let private_ip = "192.168.10.5".parse().expect("private IP");
+        let public_ip = "1.1.1.1".parse().expect("public IP");
+        let tcp = ordonnanz_route::Network::Tcp;
+        let mut named_ip = ordonnanz_route::Query::domain("router.example.com", 443, tcp);
+        named_ip.ip = Some(private_ip);
+        for (enabled, expected) in [(true, "direct"), (false, "proxy")] {
+            let profile = load_profile_with_options_and_dns(
+                &path,
+                None,
+                None,
+                None,
+                &DnsPreferences::default(),
+                false,
+                enabled,
+            )
+            .expect("profile loads without rule downloads");
+            for query in [
+                ordonnanz_route::Query::domain("printer.local", 443, tcp),
+                ordonnanz_route::Query::ip(private_ip, 443, tcp),
+                ordonnanz_route::Query::ip("fd00::1".parse().expect("private IPv6"), 443, tcp),
+                named_ip.clone(),
+            ] {
+                assert_eq!(profile.router.decide(&query).outbound, expected);
+            }
+            assert_eq!(
+                profile
+                    .router
+                    .decide(&ordonnanz_route::Query::ip(public_ip, 443, tcp))
+                    .outbound,
+                "proxy"
+            );
+        }
     }
 
     #[test]
@@ -1287,7 +1436,7 @@ mod tests {
             mapped.outbound.as_vless().expect("VLESS").flow.as_deref(),
             Some("xtls-rprx-vision")
         );
-        assert!(!mapped.outbound.supports_udp_association());
+        assert!(mapped.outbound.supports_udp_association());
         assert_eq!(
             mapped.dns.final_server.as_deref(),
             Some("public-cloudflare-doh")
@@ -1357,8 +1506,106 @@ mod tests {
             detour: None,
         });
         let profile = build_profile(&explicit, None).expect("maps explicit encrypted DNS");
-        assert_eq!(profile.dns.servers.len(), 1);
+        assert_eq!(profile.dns.servers.len(), 7);
         assert_eq!(profile.dns.final_server.as_deref(), Some("custom-tls"));
+        assert_eq!(profile.dns.options.automatic_remote.len(), 6);
+    }
+
+    #[test]
+    fn automatic_dns_prefers_applied_bypass_over_detected_country() {
+        let preferences = DnsPreferences {
+            local: "auto".to_string(),
+            ..DnsPreferences::default()
+        };
+        let mut config = goal_config();
+        config.route.rules.push(ordonnanz_config::RouteRule {
+            outbound: Some("reject".to_string()),
+            geosite: vec!["geosite-ir".to_string()],
+            ..Default::default()
+        });
+        let normal = build_dns_pipeline(&config, true, false, &preferences).expect("automatic DNS");
+        assert!(
+            normal
+                .options
+                .automatic_local
+                .iter()
+                .any(|tag| tag == "local")
+        );
+        assert_eq!(normal.options.preferred_local_country, None);
+        let normal = ordonnanz_dns::Pipeline::new(normal).expect("normal pipeline");
+        assert!(normal.needs_local_country_lookup());
+        assert!(
+            !normal
+                .automatic_servers(None)
+                .any(|server| server.tag == "auto-local-dci")
+        );
+        assert!(
+            normal
+                .automatic_servers(Some("IR"))
+                .any(|server| server.tag == "auto-local-dci")
+        );
+        assert!(
+            normal
+                .automatic_servers(Some("DE"))
+                .any(|server| server.tag == "auto-local-dns-watch")
+        );
+
+        for (region, resolver) in [("ir", "dci"), ("cn", "alidns"), ("ru", "yandex")] {
+            config.route.rules = vec![ordonnanz_config::RouteRule {
+                outbound: Some("direct".to_string()),
+                geosite: vec![format!("geosite-{region}")],
+                geoip: vec![format!("geoip-{region}")],
+                ..Default::default()
+            }];
+            let bypass =
+                build_dns_pipeline(&config, false, true, &preferences).expect("country bypass DNS");
+            assert_eq!(
+                bypass.options.preferred_local_country,
+                Some(region.to_ascii_uppercase())
+            );
+            let bypass = ordonnanz_dns::Pipeline::new(bypass).expect("bypass pipeline");
+            assert!(!bypass.needs_local_country_lookup());
+            let regional_tag = format!("auto-local-{resolver}");
+            let candidates: Vec<_> = bypass.automatic_servers(Some("DE")).collect();
+            assert!(candidates.iter().any(|server| server.tag == regional_tag));
+            assert!(
+                !candidates
+                    .iter()
+                    .any(|server| server.tag == "auto-local-dns-watch")
+            );
+            assert!(
+                candidates
+                    .iter()
+                    .any(|server| server.tag == "auto-local-cloudflare")
+            );
+            assert!(
+                candidates
+                    .iter()
+                    .filter(|server| server.detour.as_deref() == Some("proxy"))
+                    .all(|server| ordonnanz_dns::is_encrypted_dns_address(&server.address))
+            );
+
+            let public_tag = "auto-local-cloudflare".to_string();
+            for (regional_latency, expected_tag) in [
+                (Some(std::time::Duration::from_millis(40)), &regional_tag),
+                (None, &public_tag),
+            ] {
+                bypass.record_probe_times(
+                    HashMap::from([
+                        (regional_tag.clone(), regional_latency),
+                        (
+                            public_tag.clone(),
+                            Some(std::time::Duration::from_millis(10)),
+                        ),
+                    ]),
+                    Some("DE".to_string()),
+                );
+                let selected = bypass
+                    .fastest_server(ordonnanz_dns::RouteDisposition::Direct, 1)
+                    .expect("reachable resolver");
+                assert_eq!(&selected.tag, expected_tag);
+            }
+        }
     }
 
     #[test]
@@ -1398,8 +1645,12 @@ mod tests {
             remote: "google-udp".to_string(),
             local: "system".to_string(),
         };
+        let profile = build_profile_with_catalog(&config, None, None, &udp_on_vision)
+            .expect("Vision XUDP can carry plain remote DNS");
+        assert_eq!(profile.dns.final_server.as_deref(), Some("remote-selected"));
+        config.outbounds[0].packet_encoding = Some(VlessPacketEncoding::Disabled);
         let error = build_profile_with_catalog(&config, None, None, &udp_on_vision)
-            .expect_err("Vision cannot carry plain remote UDP DNS");
+            .expect_err("plain remote UDP DNS requires UDP forwarding");
         assert!(error.to_string().contains("TCP only"));
 
         let mut plain = goal_config();

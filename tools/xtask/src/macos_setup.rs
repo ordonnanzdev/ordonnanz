@@ -750,10 +750,6 @@ fn install_bundle(
         )
     })?;
     let target = install_dir.join(APP_NAME);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
     let stage = install_dir.join(format!(".{APP_NAME}.stage-{}", std::process::id()));
     if stage.exists() {
         fs::remove_dir_all(&stage).context("cannot clear stale setup staging directory")?;
@@ -761,27 +757,27 @@ fn install_bundle(
     run_tool(root, "ditto", &[staged_app, &stage], credentials)
         .context("cannot stage app bundle in install directory")?;
     let backup = if target.exists() {
-        let backup_dir = env::temp_dir().join(format!("ordonnanz-macos-setup-backup-{stamp}"));
-        fs::create_dir_all(&backup_dir).context("cannot create backup directory")?;
-        let backup_app = backup_dir.join(APP_NAME);
+        let archive = root.join("packaging/macos/scripts/archive-previous");
+        run_tool(root, "/bin/sh", &[&archive, &target], credentials)
+            .context("cannot archive the previous app")?;
+        let backup_dir = tempfile::Builder::new()
+            .prefix("ordonnanz-rollback-")
+            .tempdir()?;
+        let backup_app = backup_dir.path().join("ordonnanz.app.rollback");
         run_tool(root, "ditto", &[&target, &backup_app], credentials)
-            .context("cannot back up existing app bundle")?;
-        println!(
-            "==> backed up existing app to {}",
-            display_path(&backup_app, home.as_deref())
-        );
+            .context("cannot stage rollback for existing app")?;
         if let Err(error) = fs::remove_dir_all(&target) {
             let _ = fs::remove_dir_all(&stage);
             return Err(error).context("cannot replace existing app bundle");
         }
-        Some(backup_app)
+        Some((backup_dir, backup_app))
     } else {
         None
     };
     if let Err(error) = fs::rename(&stage, &target) {
         let _ = fs::remove_dir_all(&stage);
-        if let Some(backup) = &backup {
-            let _ = run_tool(root, "ditto", &[backup, &target], credentials);
+        if let Some((_, backup_app)) = &backup {
+            let _ = run_tool(root, "ditto", &[backup_app, &target], credentials);
         }
         return Err(error).context("cannot move staged app bundle into place");
     }

@@ -65,15 +65,15 @@ pub fn watch_updates(
             .and_then(|line| line.strip_prefix("update "))
             .and_then(|line| line.strip_suffix('\n'))
         {
-            let valid = if updating {
-                action == "abort"
-                    || (action.starts_with(|c: char| c.is_ascii_digit())
-                        && action
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)))
-            } else {
-                action == "prepare"
-            };
+            // Only the coordinator knows whether a prepared transaction expired.
+            // It rejects duplicate prepares while an installation is still pending.
+            let valid = action == "prepare"
+                || (updating
+                    && (action == "abort"
+                        || (action.starts_with(|c: char| c.is_ascii_digit())
+                            && action
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)))));
             let ok = valid && transition(action);
             if ok {
                 updating = action != "abort";
@@ -123,6 +123,18 @@ mod tests {
             ),
             ParentWatchEnd::Closed
         );
+    }
+
+    #[test]
+    fn expired_update_can_be_prepared_again_on_the_same_pipe() {
+        let mut reply = Vec::new();
+        let commands =
+            b"update prepare\nupdate 1.0.0\nupdate abort\nupdate prepare\nupdate abort\n";
+        // The coordinator already rolled back by the time the first installer returned.
+        let mut results = [true, false, false, true, true].into_iter();
+        let end = watch_updates(commands.as_slice(), &mut reply, |_| results.next().unwrap());
+        assert_eq!(reply, b"ok\nno\nno\nok\nok\n");
+        assert_eq!(end, ParentWatchEnd::Closed);
     }
 
     #[test]

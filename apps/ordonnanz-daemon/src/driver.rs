@@ -135,6 +135,102 @@ fn connect_helper(args: &UpArgs) -> Result<SharedHelper> {
     Ok(Arc::new(Mutex::new(HelperLink::new(stream))))
 }
 
+pub(crate) fn release_kill_switch(args: &UpArgs) -> Result<()> {
+    let helper = connect_helper(args)?;
+    let mut link = lock_helper(&helper)?;
+    expect_ok(&link.request(Request::ReleaseKillSwitch)?.0)
+}
+
+pub(crate) fn hold_kill_switch(args: &UpArgs) -> Result<()> {
+    let helper = connect_helper(args)?;
+    let mut link = lock_helper(&helper)?;
+    expect_ok(
+        &link
+            .request(Request::HoldKillSwitch {
+                bootstrap_dns: Vec::new(),
+            })?
+            .0,
+    )
+}
+
+pub(crate) fn with_guarded_endpoint_dns<T>(
+    args: &UpArgs,
+    needs_dns: bool,
+    resolve: impl FnOnce(&[IpAddr]) -> Result<T>,
+) -> Result<T> {
+    let servers: Vec<_> = if needs_dns {
+        system_dns_servers(&SystemResolverRunner)
+            .into_iter()
+            .filter(|address| {
+                !address.is_loopback() && !address.is_unspecified() && !address.is_multicast()
+            })
+            .take(4)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let helper = connect_helper(args)?;
+    let _marker = MarkerActivation::start(socket_marker(), &helper)?;
+    expect_ok(
+        &lock_helper(&helper)?
+            .request(Request::HoldKillSwitch {
+                bootstrap_dns: servers.clone(),
+            })?
+            .0,
+    )?;
+    let result = resolve(&servers);
+    expect_ok(
+        &lock_helper(&helper)?
+            .request(Request::HoldKillSwitch {
+                bootstrap_dns: Vec::new(),
+            })?
+            .0,
+    )?;
+    result
+}
+
+pub(crate) fn resolve_guarded_endpoint(
+    outbound: &OutboundConfig,
+    resolvers: &[IpAddr],
+    stop: Option<&tokio::sync::watch::Receiver<()>>,
+) -> Result<SocketAddr> {
+    use ordonnanz_client_core::dns_server::UdpUpstream;
+    use ordonnanz_dns::{Question, RecordType, Server, Upstream};
+
+    let host = outbound.server().trim();
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
+        return Ok(SocketAddr::new(ip, outbound.port()));
+    }
+    let upstream = UdpUpstream::new(Duration::from_secs(1), Some(TRANSPORT_MARK));
+    for ip in resolvers {
+        let server = Server {
+            tag: "vpn-bootstrap".into(),
+            address: format!("udp://{}", SocketAddr::new(*ip, 53)),
+            detour: None,
+        };
+        for qtype in [RecordType::A, RecordType::Aaaa] {
+            if stop.is_some_and(|stop| stop.has_changed().unwrap_or(true)) {
+                bail!("Connection cancelled");
+            }
+            let question = Question {
+                name: host.into(),
+                qtype,
+            };
+            if let Ok(answer) = upstream.query(&server, &question) {
+                if let Some(ip) = answer
+                    .addresses
+                    .into_iter()
+                    .find(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback())
+                {
+                    return Ok(SocketAddr::new(ip, outbound.port()));
+                }
+            }
+        }
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        .context("Could not resolve the VPN server through a physical DNS resolver while the kill switch is on. Check system DNS or use the server IP.")
+}
+
 fn lock_helper(link: &SharedHelper) -> Result<MutexGuard<'_, HelperLink>> {
     link.lock()
         .map_err(|_| anyhow::anyhow!("helper link lock poisoned"))
@@ -335,12 +431,25 @@ pub(crate) struct LinuxSession {
 impl SessionPlatform for LinuxSession {
     type Device = LinuxTun;
 
+    fn set_profile_switch_guard(&self, enabled: bool) -> Result<()> {
+        let helper = self
+            .helper
+            .as_ref()
+            .context("the tunnel helper session is unavailable")?;
+        let mut link = helper
+            .lock()
+            .map_err(|_| anyhow::anyhow!("helper lock is poisoned"))?;
+        expect_ok(&link.request(Request::SetProfileSwitchGuard { enabled })?.0)
+    }
+
     fn profile_mark() -> Option<u32> {
         Some(TRANSPORT_MARK)
     }
 
     fn probe_mode() -> SessionProbeMode {
-        SessionProbeMode::CollectAndStrict
+        SessionProbeMode::CollectAndStrict {
+            use_local_dns: false,
+        }
     }
 
     fn prepare(_args: &UpArgs, _options: &SessionOptions) -> Result<Self> {
@@ -430,6 +539,7 @@ impl SessionPlatform for LinuxSession {
             permits,
             redirect_port,
             options.linux_networkmanager_connectivity_workaround,
+            options.kill_switch,
         ) {
             Ok(tun) => Ok(tun),
             Err(error) => {
@@ -536,9 +646,11 @@ fn up_profile(args: &UpArgs) -> Result<ExitCode> {
         observer: None,
         prepared: None,
         route_overlay: None,
+        private_direct: true,
         rule_sets_dir: None,
         report_proxy_readback: true,
         linux_networkmanager_connectivity_workaround: false,
+        kill_switch: false,
         dns_preferences: DnsPreferences::default(),
         ipv6_policy: ordonnanz_client_core::platform::Ipv6Policy::Block,
         windows_bypass_prefixes: Vec::new(),
@@ -581,9 +693,11 @@ fn up_probe_only(args: &UpArgs) -> Result<ExitCode> {
         observer: None,
         prepared: None,
         route_overlay: None,
+        private_direct: true,
         rule_sets_dir: None,
         report_proxy_readback: true,
         linux_networkmanager_connectivity_workaround: false,
+        kill_switch: false,
         dns_preferences: DnsPreferences::default(),
         ipv6_policy: ordonnanz_client_core::platform::Ipv6Policy::Block,
         windows_bypass_prefixes: Vec::new(),
@@ -614,7 +728,7 @@ fn up_probe_only(args: &UpArgs) -> Result<ExitCode> {
         runtime.shutdown_background();
         return Err(error);
     }
-    let evidence = runtime.block_on(collect_probes(args, None));
+    let evidence = runtime.block_on(collect_probes(args, None, None));
     let proxy_override = platform.proxy_override(true);
     let state: PlatformState =
         session_state(&mut platform, args, permit_server, evidence, proxy_override);
@@ -668,12 +782,19 @@ pub(crate) fn start_session(args: &UpArgs, options: SessionOptions) -> Result<Ru
     })
 }
 
+pub(crate) fn set_idle_profile_switch_guard(args: &UpArgs, enabled: bool) -> Result<()> {
+    let helper = connect_helper(args)?;
+    let mut link = lock_helper(&helper)?;
+    expect_ok(&link.request(Request::SetProfileSwitchGuard { enabled })?.0)
+}
+
 fn bring_up(
     link: &mut HelperLink,
     args: &UpArgs,
     permits: &BTreeSet<SocketAddr>,
     redirect_port: Option<u16>,
     linux_networkmanager_connectivity_workaround: bool,
+    kill_switch: bool,
 ) -> Result<LinuxTun> {
     let (reply, descriptor) = link.request(Request::OpenTun {
         name: args.interface.clone(),
@@ -689,6 +810,17 @@ fn bring_up(
     let descriptor = descriptor.context("the helper did not pass the TUN descriptor")?;
     let tun = LinuxTun::from_fd(descriptor, info.name.clone(), info.mtu);
     println!("ordonnanzd: interface {} up, mtu {}", info.name, info.mtu);
+
+    if kill_switch {
+        expect_ok(
+            &link
+                .request(Request::ArmKillSwitch {
+                    endpoints: permits.iter().copied().collect(),
+                })?
+                .0,
+        )
+        .context("cannot enable the kill switch")?;
+    }
 
     // Install the guard drop rule before any address/route mutation; the server permit is
     // added after routes and DNS capture in the final firewall refresh below.

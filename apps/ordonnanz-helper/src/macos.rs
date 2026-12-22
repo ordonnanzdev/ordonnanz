@@ -11,8 +11,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -58,6 +58,8 @@ pub fn run(socket_path: &str, allowed_uid: u32) -> Result<()> {
     unsafe {
         libc::umask(0o177);
     }
+    let mut state = State::default();
+    state.platform.reserve_dns_capture()?;
     let listener =
         UnixListener::bind(socket_path).with_context(|| format!("cannot bind {socket_path}"))?;
     let socket_c = CString::new(socket_path)
@@ -72,11 +74,35 @@ pub fn run(socket_path: &str, allowed_uid: u32) -> Result<()> {
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("cannot restrict {socket_path}"))?;
     eprintln!("ordonnanz-helper: listening on {socket_path}");
-    let _ = clear_pf_anchor();
-
-    let mut state = State::default();
-    for stream in listener.incoming() {
-        let mut stream = stream.context("accepting a connection")?;
+    let rules = std::process::Command::new("/sbin/pfctl")
+        .args(["-a", "ordonnanz", "-sr"])
+        .output()
+        .context("cannot read the host packet filter")?;
+    if rules.status.success()
+        && String::from_utf8_lossy(&rules.stdout).contains("label \"ordonnanz-kill-switch\"")
+    {
+        state.kill_switch = true;
+        state.platform.configure_persistent_kill_switch(true);
+        state.platform.hold_profile_switch()?;
+    } else {
+        let _ = clear_pf_anchor();
+    }
+    state.platform.release_dns_capture_reservation();
+    loop {
+        if state.cleanup_pending {
+            let _ = state.cleanup();
+        }
+        listener.set_nonblocking(state.cleanup_pending)?;
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("accepting a connection"),
+        };
+        stream.set_nonblocking(false)?;
         let Some(uid) = peer_uid(&stream) else {
             let _ = send_denial(&mut stream, "cannot read peer credentials");
             continue;
@@ -88,11 +114,11 @@ pub fn run(socket_path: &str, allowed_uid: u32) -> Result<()> {
             );
             continue;
         }
-        state.serve(&mut stream)?;
+        state.peer_uid = uid;
+        if let Err(error) = state.serve(&mut stream) {
+            eprintln!("ordonnanz-helper: session ended with an error: {error}");
+        }
     }
-    state.cleanup();
-    let _ = std::fs::remove_file(socket_path);
-    Ok(())
 }
 
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
@@ -121,18 +147,31 @@ struct DnsForwarder {
     stop: Arc<AtomicBool>,
     udp: JoinHandle<()>,
     tcp: JoinHandle<()>,
+    udp_replies: Arc<Mutex<Option<UdpSocket>>>,
 }
 
 impl DnsForwarder {
-    fn start(redirect_port: u16) -> io::Result<Self> {
+    fn start(listen_port: u16, redirect_port: u16) -> io::Result<Self> {
         let target = SocketAddr::from(([127, 0, 0, 1], redirect_port));
-        let udp_socket = Arc::new(UdpSocket::bind(("127.0.0.1", 53))?);
-        let tcp_listener = TcpListener::bind(("127.0.0.1", 53))?;
+        let listen = SocketAddr::from(([127, 0, 0, 1], listen_port));
+        let tcp = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        // A previous connection may still be closing. The listening socket remains exclusive.
+        tcp.set_reuse_address(true)?;
+        tcp.bind(&listen.into())?;
+        tcp.listen(128)?;
+        let tcp_listener: TcpListener = tcp.into();
+        let udp_socket = UdpSocket::bind(tcp_listener.local_addr()?)?;
         udp_socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         tcp_listener.set_nonblocking(true)?;
+        let udp_replies = Arc::new(Mutex::new(Some(udp_socket.try_clone()?)));
         let stop = Arc::new(AtomicBool::new(false));
 
         let udp_stop = Arc::clone(&stop);
+        let replies = Arc::clone(&udp_replies);
         let udp = thread::Builder::new()
             .name("ordonnanz-dns-udp".to_string())
             .spawn(move || {
@@ -141,7 +180,7 @@ impl DnsForwarder {
                     match udp_socket.recv_from(&mut query) {
                         Ok((length, client)) => {
                             let query = query[..length].to_vec();
-                            let socket = Arc::clone(&udp_socket);
+                            let replies = Arc::clone(&replies);
                             let stop = Arc::clone(&udp_stop);
                             let _ = thread::Builder::new()
                                 .name("ordonnanz-dns-udp-query".to_string())
@@ -155,7 +194,10 @@ impl DnsForwarder {
                                     let _ = upstream.set_read_timeout(Some(Duration::from_secs(8)));
                                     if upstream.send_to(&query, target).is_ok() {
                                         let mut reply = [0_u8; 4096];
-                                        if let Ok((reply_len, _)) = upstream.recv_from(&mut reply) {
+                                        if let Ok((reply_len, _)) = upstream.recv_from(&mut reply)
+                                            && let Ok(shared) = replies.lock()
+                                            && let Some(socket) = shared.as_ref()
+                                        {
                                             let _ = socket.send_to(&reply[..reply_len], client);
                                         }
                                     }
@@ -192,14 +234,30 @@ impl DnsForwarder {
                         Err(_) => break,
                     }
                 }
-            })
-            .map_err(|error| io::Error::other(error.to_string()))?;
-
-        Ok(Self { stop, udp, tcp })
+            });
+        match tcp {
+            Ok(tcp) => Ok(Self {
+                stop,
+                udp,
+                tcp,
+                udp_replies,
+            }),
+            Err(error) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = udp.join();
+                if let Ok(mut shared) = udp_replies.lock() {
+                    shared.take();
+                }
+                Err(error)
+            }
+        }
     }
 
     fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut shared) = self.udp_replies.lock() {
+            shared.take();
+        }
         let _ = self.udp.join();
         let _ = self.tcp.join();
     }
@@ -256,6 +314,10 @@ fn handle_tcp_dns(mut client: TcpStream, target: SocketAddr) {
 
 struct State {
     snapshot: u64,
+    peer_uid: u32,
+    profile_switch_guard: bool,
+    kill_switch: bool,
+    deferred_direct: HashSet<IpAddr>,
     platform: MacosPlatform,
     tun: Option<UtunDevice>,
     interface: Option<String>,
@@ -270,12 +332,17 @@ struct State {
     reconcile_pending: bool,
     last_reconcile_error: Option<String>,
     reapply_dns_pending: bool,
+    cleanup_pending: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             snapshot: 0,
+            peer_uid: 0,
+            profile_switch_guard: false,
+            kill_switch: false,
+            deferred_direct: HashSet::new(),
             platform: MacosPlatform::new(),
             tun: None,
             interface: None,
@@ -290,6 +357,7 @@ impl Default for State {
             reconcile_pending: false,
             last_reconcile_error: None,
             reapply_dns_pending: false,
+            cleanup_pending: false,
         }
     }
 }
@@ -304,20 +372,32 @@ impl State {
     fn serve(&mut self, stream: &mut UnixStream) -> Result<()> {
         // Each connection is a fresh daemon session whose snapshot sequence restarts.
         self.snapshot = 0;
-        loop {
-            match read_frame_or_tick(stream, Duration::from_millis(1000))? {
-                FrameRead::Frame(body) => {
-                    let (response, descriptor) = self.handle(&body);
-                    let encoded = encode_reply(&Reply::new(self.snapshot, response))?;
-                    helper_client::send_reply(stream, &encoded, descriptor)?;
-                }
-                FrameRead::Tick => self.reconcile_network_change(),
-                FrameRead::Closed => {
-                    self.cleanup();
-                    return Ok(());
+        let mut received_request = false;
+        let result = (|| {
+            loop {
+                match read_frame_or_tick(stream, Duration::from_millis(1000))? {
+                    FrameRead::Frame(body) => {
+                        received_request = true;
+                        let (response, descriptor) = self.handle(&body);
+                        let encoded = encode_reply(&Reply::new(self.snapshot, response))?;
+                        helper_client::send_reply(stream, &encoded, descriptor)?;
+                    }
+                    FrameRead::Tick if self.cleanup_pending => {
+                        let _ = self.cleanup();
+                    }
+                    FrameRead::Tick => self.reconcile_network_change(),
+                    FrameRead::Closed => return Ok(()),
                 }
             }
+        })();
+        // The desktop socket readiness check sends no requests. For an actual session,
+        // restore DNS on both a normal disconnect and a broken socket.
+        if received_request {
+            if let Err(error) = self.cleanup() {
+                eprintln!("ordonnanz-helper: session cleanup will be retried: {error}");
+            }
         }
+        result
     }
 
     fn reconcile_network_change(&mut self) {
@@ -335,7 +415,8 @@ impl State {
                 .permit_servers
                 .iter()
                 .any(|server| !self.platform.state().permits.contains(server));
-        if !route_changed && !self.reconcile_pending && !server_missing {
+        if !route_changed && !self.reconcile_pending && !server_missing && !self.reapply_dns_pending
+        {
             return;
         }
         if route_changed {
@@ -374,15 +455,22 @@ impl State {
                     }
                 }
             }
+            if error.is_none()
+                && self.reapply_dns_pending
+                && self.platform.state().dns_capture.contains(&53)
+            {
+                error = self
+                    .platform
+                    .install_dns_capture(&[53])
+                    .err()
+                    .map(|failure| format!("DNS settings after network change: {failure}"));
+            }
             match error {
                 None => {
                     self.reconcile_pending = false;
                     self.last_reconcile_error = None;
                     if self.reapply_dns_pending {
                         self.reapply_dns_pending = false;
-                        if self.platform.state().dns_capture.contains(&53) {
-                            let _ = self.platform.install_dns_capture(&[53]);
-                        }
                         let _ = std::process::Command::new("/usr/bin/dscacheutil")
                             .arg("-flushcache")
                             .status();
@@ -454,6 +542,18 @@ impl State {
             return invalid("AllowDirect needs an open tunnel".to_string());
         }
         let ip = destination.ip();
+        if self.kill_switch {
+            return invalid("the kill switch blocks direct traffic".into());
+        }
+        if self.profile_switch_guard {
+            if self.deferred_direct.len() >= MAX_DIRECT_PERMITS
+                && !self.deferred_direct.contains(&ip)
+            {
+                return invalid("direct permit limit reached".to_string());
+            }
+            self.deferred_direct.insert(ip);
+            return Response::Ok;
+        }
         if self.direct_permits.contains(&ip) {
             return Response::Ok;
         }
@@ -499,16 +599,31 @@ impl State {
     }
 
     fn apply(&mut self, request: Request) -> (Response, Option<RawFd>) {
+        if self.cleanup_pending && !matches!(request, Request::Shutdown | Request::OpenTun { .. }) {
+            return (
+                invalid("previous tunnel cleanup is still pending".into()),
+                None,
+            );
+        }
         match request {
             Request::OpenTun { mtu, .. } => {
-                self.cleanup();
-                self.platform = MacosPlatform::new();
+                if let Err(error) = self.cleanup() {
+                    return (invalid(format!("previous session cleanup: {error}")), None);
+                }
+                if let Err(error) = self.platform.reserve_dns_capture() {
+                    return (invalid(error.to_string()), None);
+                }
                 let created = UtunDevice::create(mtu, self.platform.network());
                 match created {
                     Ok(tun) => {
                         let name = tun.name().to_string();
                         let actual_mtu = tun.mtu() as u16;
                         let descriptor = tun.raw_fd();
+                        self.platform
+                            .configure_persistent_kill_switch(self.kill_switch);
+                        if self.profile_switch_guard {
+                            self.platform.defer_profile_switch_direct();
+                        }
                         self.platform.set_interface(&name);
                         let route = default_route_snapshot().unwrap_or_default();
                         if let Some(interface) = route.interface.clone() {
@@ -540,11 +655,95 @@ impl State {
                 invalid("OS prefix bypass is only supported by the Windows helper".to_string()),
                 None,
             ),
+            Request::HoldKillSwitch { bootstrap_dns }
+                if bootstrap_dns.is_empty() && self.interface.is_none() =>
+            {
+                let was_enabled = self.kill_switch;
+                self.platform.configure_persistent_kill_switch(true);
+                let result = self.platform.hold_profile_switch().and_then(|()| {
+                    self.kill_switch = true;
+                    if was_enabled {
+                        Ok(())
+                    } else {
+                        self.platform.close_existing_connections()
+                    }
+                });
+                (
+                    match result {
+                        Ok(()) => Response::Ok,
+                        Err(error) => {
+                            if !was_enabled
+                                && !self.profile_switch_guard
+                                && clear_pf_anchor().is_ok()
+                            {
+                                self.kill_switch = false;
+                                self.platform = MacosPlatform::new();
+                            }
+                            invalid(format!("kill switch: {error}"))
+                        }
+                    },
+                    None,
+                )
+            }
+            Request::ReleaseKillSwitch if self.interface.is_none() => {
+                let response = match clear_pf_anchor() {
+                    Ok(()) => {
+                        self.kill_switch = false;
+                        self.profile_switch_guard = false;
+                        self.platform = MacosPlatform::new();
+                        Response::Ok
+                    }
+                    Err(error) => invalid(format!("kill switch: {error}")),
+                };
+                (response, None)
+            }
+            Request::ArmKillSwitch { .. }
+            | Request::HoldKillSwitch { .. }
+            | Request::ReleaseKillSwitch => (
+                invalid("unsupported macOS kill switch request".to_owned()),
+                None,
+            ),
             Request::SetStrictRoute { .. } => (
                 invalid("strict route is only supported by the Windows helper".to_string()),
                 None,
             ),
             Request::AllowDirect { destination } => (self.allow_direct(destination), None),
+            Request::SetTestSocketPermit {
+                source_port,
+                destination,
+                udp,
+                enabled,
+            } => {
+                if self.kill_switch && self.interface.is_none() && udp && destination.port() == 53 {
+                    if let Ok(route) = default_route_snapshot() {
+                        if let Some(interface) = route.interface {
+                            self.platform.set_physical_interface(&interface);
+                        }
+                    }
+                }
+                let response = match self.platform.set_test_socket_permit(
+                    self.peer_uid,
+                    source_port,
+                    destination,
+                    udp,
+                    enabled,
+                ) {
+                    Ok(()) if self.kill_switch && !enabled => {
+                        match self
+                            .platform
+                            .close_profile_switch_states([destination.ip()])
+                        {
+                            Ok(()) => Response::Ok,
+                            Err(error) => {
+                                invalid(format!("cannot remove DNS bootstrap state: {error}"))
+                            }
+                        }
+                    }
+                    Ok(()) => Response::Ok,
+                    Err(error) => invalid(format!("test socket firewall permit: {error}")),
+                };
+                (response, None)
+            }
             Request::RevokeDirect { .. } => (
                 invalid(
                     "direct permit revocation is only supported by the Windows helper".to_string(),
@@ -553,6 +752,40 @@ impl State {
             ),
             Request::Reconcile { .. } => (self.reconcile_routes(), None),
             Request::Ping => (Response::Ok, None),
+            Request::SetProfileSwitchGuard { enabled } => {
+                let result = if enabled {
+                    // Record a successful hold before cleaning existing states. Any later
+                    // error must retain the block until explicit Disconnect.
+                    self.platform
+                        .hold_profile_switch()
+                        .and_then(|()| {
+                            self.profile_switch_guard = true;
+                            self.platform
+                                .close_profile_switch_states(self.direct_permits.iter().copied())
+                        })
+                        .map_err(|error| error.to_string())
+                } else if self.kill_switch {
+                    Ok(())
+                } else if self.interface.is_none() {
+                    clear_pf_anchor().map_err(|error| error.to_string())
+                } else {
+                    let destinations: Vec<_> = self.deferred_direct.iter().copied().collect();
+                    self.platform
+                        .finish_profile_switch_direct(&destinations)
+                        .map_err(|error| error.to_string())
+                };
+                let response = match result {
+                    Ok(()) => {
+                        self.profile_switch_guard = enabled;
+                        if !enabled {
+                            self.direct_permits.extend(self.deferred_direct.drain());
+                        }
+                        Response::Ok
+                    }
+                    Err(error) => invalid(format!("profile switch firewall: {error}")),
+                };
+                (response, None)
+            }
             Request::SetDnsCapture {
                 enabled,
                 redirect_port,
@@ -569,8 +802,11 @@ impl State {
                 None,
             ),
             Request::Shutdown => {
-                self.cleanup();
-                (Response::Ok, None)
+                let response = match self.cleanup() {
+                    Ok(()) => Response::Ok,
+                    Err(error) => invalid(format!("session cleanup: {error}")),
+                };
+                (response, None)
             }
         }
     }
@@ -632,27 +868,55 @@ impl State {
 
     fn set_dns_capture(&mut self, enabled: bool, redirect_port: Option<u16>) -> Response {
         if !enabled {
+            if let Err(error) = self.platform.restore_dns_capture() {
+                return invalid(error.to_string());
+            }
             if let Some(forwarder) = self.dns_forwarder.take() {
                 forwarder.stop();
             }
             return Response::Ok;
         }
-        if let Err(error) = self.platform.install_dns_capture(&[53]) {
-            return invalid(format!("DNS capture: {error}"));
-        }
         if let Some(port) = redirect_port {
             if let Some(forwarder) = self.dns_forwarder.take() {
                 forwarder.stop();
             }
-            match DnsForwarder::start(port) {
+            match DnsForwarder::start(53, port) {
                 Ok(forwarder) => self.dns_forwarder = Some(forwarder),
+                Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                    return invalid("DNS forwarder: loopback port 53 is already in use. Stop the other local DNS service or disconnect the other VPN before reconnecting.".to_string());
+                }
                 Err(error) => return invalid(format!("DNS forwarder: {error}")),
             }
+        }
+        if let Err(error) = self.platform.install_dns_capture(&[53]) {
+            return invalid(error.to_string());
         }
         Response::Ok
     }
 
-    fn cleanup(&mut self) {
+    fn cleanup(&mut self) -> Result<()> {
+        let result = self.try_cleanup();
+        self.cleanup_pending = result.is_err();
+        result
+    }
+
+    fn try_cleanup(&mut self) -> Result<()> {
+        let keep_guard = self.profile_switch_guard || self.kill_switch;
+        if self.kill_switch && self.interface.is_none() {
+            self.platform.restore_dns_capture()?;
+            self.platform.clear_kill_switch_bootstrap()?;
+            self.platform.release_dns_capture_reservation();
+            return Ok(());
+        }
+        if keep_guard && self.interface.is_some() {
+            self.platform
+                .configure_persistent_kill_switch(self.kill_switch);
+            self.platform.hold_profile_switch()?;
+        }
+
+        // Keep the forwarder and the saved DNS configuration until restoration succeeds.
+        // A subsequent Shutdown or OpenTun can retry a failed preferences transaction.
+        self.platform.restore_dns_capture()?;
         if let Some(forwarder) = self.dns_forwarder.take() {
             forwarder.stop();
         }
@@ -665,11 +929,13 @@ impl State {
         }
         self.routes_installed = false;
         if self.interface.is_some() {
-            let _ = self.platform.remove_routes();
-            self.remove_all_permits();
+            self.platform.remove_routes()?;
+            self.platform.revoke_transport_permits()?;
             self.remove_scoped_default();
+            if !keep_guard {
+                clear_pf_anchor()?;
+            }
         }
-        let _ = clear_pf_anchor();
         self.tun = None;
         self.interface = None;
         self.address = None;
@@ -677,11 +943,16 @@ impl State {
         self.physical_gateway = None;
         self.permit_servers.clear();
         self.direct_permits.clear();
+        self.deferred_direct.clear();
         self.scoped_default_installed = false;
         self.reconcile_pending = false;
         self.last_reconcile_error = None;
         self.reapply_dns_pending = false;
         self.platform = MacosPlatform::new();
+        if self.kill_switch {
+            self.platform.adopt_persistent_kill_switch();
+        }
+        Ok(())
     }
 }
 
@@ -778,13 +1049,122 @@ mod tests {
     use ordonnanz_ipc::{Envelope, decode_reply, encode};
 
     #[test]
+    fn readiness_connection_does_not_run_session_cleanup() {
+        let (client, mut server) = UnixStream::pair().expect("pair");
+        let mut state = State {
+            profile_switch_guard: true,
+            reconcile_pending: true,
+            ..State::default()
+        };
+        drop(client);
+
+        state.serve(&mut server).expect("serve");
+
+        assert!(
+            state.reconcile_pending,
+            "empty connections must skip cleanup"
+        );
+    }
+
+    #[test]
+    fn interrupted_session_still_runs_cleanup() {
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        let mut state = State {
+            profile_switch_guard: true,
+            reconcile_pending: true,
+            ..State::default()
+        };
+        let handle = thread::spawn(move || {
+            assert!(state.serve(&mut server).is_err());
+            state
+        });
+        helper_client::request(
+            &mut client,
+            &Envelope::new(
+                1,
+                Request::SetAddress {
+                    cidr: "192.0.2.1/24".to_string(),
+                },
+            ),
+        )
+        .expect("first request");
+        client.write_all(&[0]).expect("partial frame");
+        drop(client);
+
+        assert!(!handle.join().expect("join").reconcile_pending);
+    }
+
+    #[test]
+    fn pending_cleanup_blocks_network_mutations_until_shutdown_is_confirmed() {
+        let mut state = State {
+            cleanup_pending: true,
+            profile_switch_guard: true,
+            ..State::default()
+        };
+        let (response, _) = state.apply(Request::SetAddress {
+            cidr: "192.0.2.1/24".into(),
+        });
+        assert_eq!(
+            response,
+            invalid("previous tunnel cleanup is still pending".into())
+        );
+        assert!(state.cleanup_pending);
+
+        assert_eq!(state.apply(Request::Shutdown).0, Response::Ok);
+        assert!(!state.cleanup_pending);
+    }
+
+    #[test]
+    fn dns_listener_rebinds_while_old_queries_are_waiting() {
+        let tcp_upstream = TcpListener::bind(("127.0.0.1", 0)).expect("TCP upstream");
+        let target = tcp_upstream.local_addr().expect("target");
+        let udp_upstream = UdpSocket::bind(target).expect("UDP upstream");
+        udp_upstream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("UDP timeout");
+        let forwarder = DnsForwarder::start(0, target.port()).expect("forwarder");
+        let listen = forwarder
+            .udp_replies
+            .lock()
+            .expect("reply socket guard")
+            .as_ref()
+            .expect("reply socket")
+            .local_addr()
+            .expect("listen address");
+        let udp_client = UdpSocket::bind(("127.0.0.1", 0)).expect("UDP client");
+        udp_client.send_to(b"query", listen).expect("send UDP");
+        udp_upstream
+            .recv_from(&mut [0; 8])
+            .expect("query in flight");
+
+        let mut tcp_client = TcpStream::connect(listen).expect("TCP client");
+        tcp_client.write_all(b"\0\x01q").expect("send TCP");
+        let (mut pending_tcp, _) = tcp_upstream.accept().expect("pending TCP query");
+        pending_tcp
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("TCP timeout");
+        pending_tcp
+            .read_exact(&mut [0; 3])
+            .expect("TCP query in flight");
+
+        forwarder.stop();
+        let next = DnsForwarder::start(listen.port(), target.port()).expect("immediate rebind");
+        next.stop();
+    }
+
+    #[test]
     fn a_new_connection_resets_the_snapshot_counter() {
         let (mut client, mut server) = UnixStream::pair().expect("pair");
         let mut state = State {
             snapshot: 7,
+            profile_switch_guard: true,
+            reconcile_pending: true,
             ..State::default()
         };
-        let handle = thread::spawn(move || state.serve(&mut server));
+        let handle = thread::spawn(move || {
+            state.serve(&mut server).expect("serve");
+            state
+        });
         let body = encode(&Envelope::new(
             2,
             Request::SetAddress {
@@ -814,7 +1194,7 @@ mod tests {
         );
         assert_eq!(reply.snapshot, 2);
         drop(client);
-        handle.join().expect("join").expect("serve");
+        assert!(!handle.join().expect("join").reconcile_pending);
     }
 
     #[test]

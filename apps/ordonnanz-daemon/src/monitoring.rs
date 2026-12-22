@@ -443,7 +443,9 @@ fn is_component(process: &RawProcess) -> bool {
 
 fn component_role(process: &RawProcess) -> &'static str {
     let lower = process_basename(&process.comm).to_ascii_lowercase();
-    if lower.contains("ordonnanzd") {
+    if lower.starts_with("ordonnanz-session-") {
+        "tunnel-session"
+    } else if lower.contains("ordonnanzd") {
         "daemon"
     } else if lower.contains("ordonnanz-desktop")
         || lower.contains("ordonnanz-deskt")
@@ -576,22 +578,13 @@ fn system_time_to_filetime(now: SystemTime) -> u64 {
 }
 
 #[cfg(target_os = "windows")]
-fn collect_windows_processes() -> Result<Vec<RawProcess>, String> {
+pub(crate) fn windows_process_names() -> Result<Vec<crate::detected_apps::RunningProcess>, String> {
     use std::mem::size_of;
-
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_QUERY_INFORMATION,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
-    };
-
     // SAFETY: CreateToolhelp32Snapshot has no pointer preconditions; its handle is checked.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -608,20 +601,44 @@ fn collect_windows_processes() -> Result<Vec<RawProcess>, String> {
     // SAFETY: `entry` is a valid initialized PROCESSENTRY32W and snapshot is a valid handle.
     let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
     while has_entry {
-        rows.push((
-            entry.th32ProcessID,
-            entry.th32ParentProcessID,
-            wide_to_string(&entry.szExeFile),
-        ));
+        rows.push(crate::detected_apps::RunningProcess {
+            pid: entry.th32ProcessID,
+            ppid: entry.th32ParentProcessID,
+            command: wide_to_string(&entry.szExeFile),
+        });
         // SAFETY: Process32NextW reuses the valid entry buffer and valid snapshot handle.
         has_entry = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
     }
     // SAFETY: snapshot is the valid handle returned above and is no longer used.
     unsafe { CloseHandle(snapshot) };
 
+    if rows.is_empty() {
+        return Err("Process snapshot unavailable".into());
+    }
+    Ok(rows)
+}
+
+#[cfg(target_os = "windows")]
+fn collect_windows_processes() -> Result<Vec<RawProcess>, String> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
+    };
+
+    let rows = windows_process_names()?;
     let now_100ns = system_time_to_filetime(SystemTime::now());
     let mut processes = Vec::with_capacity(rows.len());
-    for (pid, ppid, exe_name) in rows {
+    for crate::detected_apps::RunningProcess {
+        pid,
+        ppid,
+        command: exe_name,
+    } in rows
+    {
         // SAFETY: OpenProcess has no pointer preconditions and returns a handle or null.
         let mut handle =
             unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
@@ -952,6 +969,10 @@ mod tests {
         assert_eq!(
             component_role(&process(r"C:\Program Files\Ordonnanz\ordonnanz-helper.exe")),
             "helper"
+        );
+        assert_eq!(
+            component_role(&process("ordonnanz-session-abc.exe")),
+            "tunnel-session"
         );
         assert_eq!(component_role(&process("ordonnanz-deskt")), "desktop");
         assert_eq!(component_role(&process("ordonnanz-helpe")), "helper");

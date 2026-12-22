@@ -37,3 +37,35 @@ div.profiles-toolbar, .profiles-detail-actions { justify-content: flex-end; }
 .profiles-column-options { display: grid; gap: var(--space-1); }
 .profiles-column-option { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
 .profiles-column-option label { display: inline-flex; gap: var(--space-1); align-items: center; min-inline-size: 9rem; }
+
+.profile-test-path { display: grid; gap: var(--space-2); padding: var(--space-2) var(--space-3) var(--space-3); margin: var(--space-3) 0; border: 1px solid var(--border); border-radius: var(--radius-md); min-inline-size: 0; }
+.profile-test-path legend { padding-inline: var(--space-1); font-weight: 600; }
+.profile-test-path label { display: flex; gap: var(--space-2); align-items: flex-start; cursor: pointer; }
+.profile-test-path input { margin-block-start: 4px; }
+.profile-test-path label > span { display: grid; gap: var(--space-1); }
+
+.profiles-test-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+}
+.profiles-test-progress__body { flex: 1 1 14rem; min-inline-size: 0; display: grid; gap: var(--space-1); }
+.profiles-test-progress progress { display: block; inline-size: 100%; max-inline-size: 24rem; accent-color: var(--primary); }
+.profiles-test-cell { display: grid; justify-items: start; gap: var(--space-1); }
+.profiles-test-summary { min-inline-size: 0; max-inline-size: 100%; color: var(--text-muted); font-size: 12px; }
+.profiles-test-detail { min-inline-size: 0; overflow-wrap: anywhere; }
+.profiles-test-check-message { flex-basis: 100%; }
+.profiles-test-result-section + .profiles-test-result-section { border-block-start: 1px solid var(--border); padding-block-start: var(--space-3); }
+.profiles-test-result-section h3 { margin: 0 0 var(--space-2); font-size: inherit; }
+.profiles-table-wrap { container-type: inline-size; }
+
+@container (max-width: 34rem) {
+  .profiles-table__column--profile { inline-size: 7rem; }
+  .profiles-table__column--test { inline-size: 9rem; }
+}

@@ -659,13 +659,12 @@ mod imp {
     }
 
     fn install_normal(request: &InstallHelperRequest) -> Result<(), String> {
-        let backup_root = env::temp_dir().join(format!("ordonnanz-sign-backup-{}", unix_stamp()));
-        fs::create_dir_all(&backup_root).map_err(|_| "cannot create backup folder".to_string())?;
-        let app_name = request
-            .install_app
-            .file_name()
-            .ok_or_else(|| "installed app path has no bundle name".to_string())?;
-        let backup_app = backup_root.join(app_name);
+        let backup_root = tempfile::Builder::new()
+            .prefix("ordonnanz-sign-rollback-")
+            .tempdir()
+            .map_err(|_| "cannot create backup folder".to_string())?
+            .keep();
+        let backup_app = backup_root.join("ordonnanz.app.rollback");
         let mut had_existing = false;
         if request.install_app.exists() {
             if fs::rename(&request.install_app, &backup_app).is_err() {
@@ -686,17 +685,17 @@ mod imp {
                 return Err("cannot move the signed app bundle into place".to_string());
             }
         }
+        let _ = fs::remove_dir_all(backup_root);
         Ok(())
     }
 
     fn install_with_admin(request: &InstallHelperRequest) -> Result<(), String> {
-        let backup_root = env::temp_dir().join(format!("ordonnanz-sign-backup-{}", unix_stamp()));
-        fs::create_dir_all(&backup_root).map_err(|_| "cannot create backup folder".to_string())?;
-        let app_name = request
-            .install_app
-            .file_name()
-            .ok_or_else(|| "installed app path has no bundle name".to_string())?;
-        let backup_app = backup_root.join(app_name);
+        let backup_root = tempfile::Builder::new()
+            .prefix("ordonnanz-sign-rollback-")
+            .tempdir()
+            .map_err(|_| "cannot create backup folder".to_string())?
+            .keep();
+        let backup_app = backup_root.join("ordonnanz.app.rollback");
         let install = request.install_app.to_string_lossy();
         let staging = request.staging_app.to_string_lossy();
         let backup = backup_app.to_string_lossy();
@@ -715,6 +714,7 @@ mod imp {
             .output()
             .map_err(|_| "cannot request administrator authorization".to_string())?;
         if output.status.success() {
+            let _ = fs::remove_dir_all(backup_root);
             Ok(())
         } else {
             Err("administrator authorization was cancelled or the signed app could not be installed".to_string())

@@ -10,7 +10,7 @@
 
 use std::ffi::{CString, OsStr};
 use std::io::{self, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
 use std::process::{Command, Stdio};
 
@@ -18,6 +18,9 @@ use ordonnanz_client_core::platform::Family;
 
 /// The name of the nftables table this product owns.
 pub const TABLE: &str = "ordonnanz";
+
+// Independent of the routes and firewall owned by an individual TUN session.
+const KILL_SWITCH_TABLE: &str = "ordonnanz_kill_switch";
 
 /// Routing table that carries the tunnel's split default routes.
 pub const ROUTE_TABLE: u32 = 4242;
@@ -350,6 +353,49 @@ impl LinuxNetwork {
         ))
     }
 
+    /// Atomically install an output block that survives normal TUN teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid interface, an empty or invalid endpoint set, or
+    /// a failed nftables transaction. An unsuccessful update preserves the previous block.
+    pub fn arm_kill_switch(
+        &self,
+        interface: &str,
+        uid: u32,
+        endpoints: &[SocketAddr],
+    ) -> io::Result<()> {
+        let rules = kill_switch_rules(Some(interface), uid, endpoints, &[])?;
+        self.replace_kill_switch(&rules)
+    }
+
+    /// Keep the internet block in place without a tunnel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid resolver or a failed nftables transaction.
+    pub fn hold_kill_switch(&self, uid: u32, bootstrap_dns: &[IpAddr]) -> io::Result<()> {
+        let rules = kill_switch_rules(None, uid, &[], bootstrap_dns)?;
+        self.replace_kill_switch(&rules)
+    }
+
+    fn replace_kill_switch(&self, rules: &str) -> io::Result<()> {
+        self.apply_ruleset(&format!(
+            "add table inet {KILL_SWITCH_TABLE}\ndelete table inet {KILL_SWITCH_TABLE}\n{rules}"
+        ))
+    }
+
+    /// Remove the persistent firewall block, allowing repeated release requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns the nftables error if the transaction fails.
+    pub fn release_kill_switch(&self) -> io::Result<()> {
+        self.apply_ruleset(&format!(
+            "add table inet {KILL_SWITCH_TABLE}\ndelete table inet {KILL_SWITCH_TABLE}\n"
+        ))
+    }
+
     /// Delete the table this product owns. Absent table is an error, because a caller that
     /// thinks it removed something should know it did not.
     ///
@@ -374,6 +420,74 @@ impl LinuxNetwork {
         }
         Ok(None)
     }
+}
+
+fn kill_switch_rules(
+    interface: Option<&str>,
+    uid: u32,
+    endpoints: &[SocketAddr],
+    bootstrap_dns: &[IpAddr],
+) -> io::Result<String> {
+    use std::fmt::Write as _;
+    if interface.is_some_and(|interface| {
+        interface.is_empty()
+            || !interface
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            || interface == "lo"
+            || endpoints.is_empty()
+    }) || bootstrap_dns.len() > 4
+        || bootstrap_dns
+            .iter()
+            .any(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_loopback())
+        || endpoints.len() > 512
+        || endpoints.iter().any(|endpoint| {
+            endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_multicast()
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid kill switch interface or endpoints",
+        ));
+    }
+
+    let mut rules = format!(
+        "table inet {KILL_SWITCH_TABLE} {{\n\
+         chain output {{\n\
+         type filter hook output priority 10; policy drop;\n\
+         oifname \"lo\" accept\n\
+         ip daddr 255.255.255.255 udp sport 68 udp dport 67 accept\n\
+         ip6 daddr ff02::1:2 udp sport 546 udp dport 547 accept\n\
+         ip6 hoplimit 255 icmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert }} accept\n"
+    );
+    if let Some(interface) = interface {
+        let _ = writeln!(rules, "oifname \"{interface}\" accept");
+    }
+    for resolver in bootstrap_dns {
+        let family = if resolver.is_ipv4() { "ip" } else { "ip6" };
+        let _ = writeln!(
+            rules,
+            "meta skuid {uid} meta mark {TRANSPORT_MARK} {family} daddr {resolver} udp dport 53 accept"
+        );
+    }
+    for endpoint in endpoints {
+        let family = if endpoint.is_ipv4() { "ip" } else { "ip6" };
+        let _ = writeln!(
+            rules,
+            "meta skuid {uid} meta mark {TRANSPORT_MARK} {family} daddr {} meta l4proto {{ tcp, udp }} th dport {} accept",
+            endpoint.ip(),
+            endpoint.port()
+        );
+    }
+    let _ = writeln!(
+        rules,
+        "}}\nchain forward {{\ntype filter hook forward priority 10; policy drop;"
+    );
+    if let Some(interface) = interface {
+        let _ = writeln!(rules, "oifname \"{interface}\" accept");
+    }
+    let _ = writeln!(rules, "}}\n}}");
+    Ok(rules)
 }
 
 /// Build the `ip rule` arguments for one direct-bypass destination.

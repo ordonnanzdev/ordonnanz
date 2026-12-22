@@ -3,7 +3,7 @@ import { networkApi, type RouteTraceResponse } from "../daemonApi";
 import { useI18n } from "../i18n";
 import { Button, EmptyState, ErrorBanner, KeyValue, Panel, SelectField, StatusBadge, TextField } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
-import { describeFailure } from "./SettingsScreen";
+import { createBackgroundTests } from "../backgroundTests";
 
 export const validateRouteQuery = (target: string, port: number, network: string): string | null => {
   if (!target.trim()) return "Enter a domain or IP address to trace.";
@@ -19,6 +19,8 @@ export const describeTraceDecision = (trace: RouteTraceResponse): string =>
     ? `Final ${trace.balancer ? "group" : "outbound"} ${trace.outbound} answered at generation ${trace.generation}`
     : `Rule #${(trace.rule ?? 0) + 1} matched ${trace.outbound} at the ${trace.stage} stage (generation ${trace.generation})`;
 
+const routeTraces = createBackgroundTests<{ target: string; network: "tcp" | "udp"; port: number }, RouteTraceResponse>(1);
+
 export interface RouteTesterScreenProps {
   initialTarget?: string;
   initialNetwork?: "tcp" | "udp";
@@ -28,38 +30,32 @@ export interface RouteTesterScreenProps {
 }
 
 export const RouteTesterScreen = ({
-  initialTarget = "",
-  initialNetwork = "tcp",
-  initialPort = 443,
+  initialTarget,
+  initialNetwork,
+  initialPort,
   initialTrace,
   initialError,
 }: RouteTesterScreenProps) => {
   const { t } = useI18n();
-  const [target, setTarget] = useState(initialTarget);
-  const [network, setNetwork] = useState<"tcp" | "udp">(initialNetwork);
-  const [port, setPort] = useState(initialPort);
-  const [trace, setTrace] = useState<RouteTraceResponse | null>(initialTrace ?? null);
-  const [error, setError] = useState<string | null>(initialError ?? null);
-  const [busy, setBusy] = useState(false);
+  const traceTest = routeTraces.useTests().get("route");
+  const [target, setTarget] = useState(initialTarget ?? traceTest?.input.target ?? "");
+  const [network, setNetwork] = useState(initialNetwork ?? traceTest?.input.network ?? "tcp");
+  const [port, setPort] = useState(initialPort ?? traceTest?.input.port ?? 443);
+  const [seedTrace, setSeedTrace] = useState(initialTrace);
+  const [seedError, setSeedError] = useState(initialError);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const trace = traceTest ? traceTest.result : seedTrace;
+  const error = validationError ?? (traceTest ? traceTest.error : seedError);
   const lastSelection = trace?.balancer?.last_selection;
 
-  const run = async () => {
+  const run = () => {
+    if (traceTest?.running) return;
     const validation = validateRouteQuery(target, port, network);
-    if (validation) {
-      setError(validation);
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      const response = await networkApi.trace(target.trim(), network, port);
-      setTrace(response);
-    } catch (failure) {
-      setError(describeFailure(failure));
-      setTrace(null);
-    } finally {
-      setBusy(false);
-    }
+    setValidationError(validation);
+    if (validation) return;
+    const destination = target.trim();
+    void routeTraces.run("route", { target: destination, network, port }, () =>
+      networkApi.trace(destination, network, port));
   };
 
   return (
@@ -69,12 +65,18 @@ export const RouteTesterScreen = ({
         title={t("nav.routeTester")}
         shortcut="route-tester.form"
         description="Explain and trace how the active router would classify a domain or IP flow without sending traffic."
+        actions={!traceTest?.running && (trace || error) && <Button onClick={() => {
+          routeTraces.clearFinished("route", { keepInput: true });
+          setSeedTrace(undefined);
+          setSeedError(undefined);
+          setValidationError(null);
+        }}>Clear trace</Button>}
       >
         <form
           className="route-tester-form"
           onSubmit={(event) => {
             event.preventDefault();
-            void run();
+            run();
           }}
         >
           <TextField
@@ -99,11 +101,13 @@ export const RouteTesterScreen = ({
             value={port}
             onChange={(event) => setPort(Number(event.target.value))}
           />
-          <Button type="submit" variant="primary" shortcut="route-tester.run" loading={busy}>Trace route</Button>
+          <Button type="submit" variant="primary" shortcut="route-tester.run" loading={traceTest?.running}>Trace route</Button>
         </form>
       </Panel>
 
-      {!trace ? (
+      {traceTest?.running ? (
+        <p className="ui-field__hint" role="status">Tracing the route in the background…</p>
+      ) : !trace ? (
         <EmptyState
           title={error ? "Trace did not complete" : "No trace yet"}
           description="Enter a destination and port to see the matched rule, stage, outbound and evaluated rules."

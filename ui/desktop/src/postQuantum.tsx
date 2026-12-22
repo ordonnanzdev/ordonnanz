@@ -177,13 +177,19 @@ export const PostQuantumConnection = ({ status }: { status?: PostQuantumStatus |
   const knownNonHybrid = status?.policy === "warn"
     && (status.key_exchange === "classical" || status.key_exchange === "symmetric_psk" || status.key_exchange === "none");
   return <section aria-label={t("pq.title")}>
-    <dl className="ui-field__hint">
-      <dt>{t("pq.keyExchange")}</dt>
-      <dd><Badge tone={status?.key_exchange === "hybrid" ? "success" : "neutral"}>
-        {t(statusLabel[status?.key_exchange ?? "unknown"])}
-      </Badge></dd>
-      <dt>{t("pq.authentication")}</dt>
-      <dd>{t(statusLabel[status?.authentication ?? "unknown"])}</dd>
+    <dl className="connection-security">
+      <div>
+        <dt>{t("pq.keyExchange")}</dt>
+        <dd><Badge tone={status?.key_exchange === "hybrid" ? "success" : "neutral"}>
+          {t(statusLabel[status?.key_exchange ?? "unknown"])}
+        </Badge></dd>
+      </div>
+      <div>
+        <dt>{t("pq.authentication")}</dt>
+        <dd><Badge tone={status?.authentication === "post_quantum" ? "success" : "neutral"}>
+          {t(statusLabel[status?.authentication ?? "unknown"])}
+        </Badge></dd>
+      </div>
     </dl>
     {status?.downgraded && <p className="ui-field__hint">{t("pq.fallback")}</p>}
     <SecurityTip tip={SECURITY_TIPS[0]} enabled={knownNonHybrid} effectivePolicy={status?.policy} />

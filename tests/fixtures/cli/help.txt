@@ -14,6 +14,7 @@ Commands:
   route        Update the split routing policy database
   lsp          Speak the Language Server Protocol over stdio; editors launch this
   status       Query or control the running client daemon
+  live-update  Coordinate a native installer with the active tunnel (prepare, version, abort)
   up           Ask the daemon to activate a profile
   down         Ask the daemon to tear the tunnel down
   apply        Validate and apply a configuration through the daemon

@@ -15,6 +15,276 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Desktop DNS now lists public IPv4 and IPv6 presets under Global DNS and shows
+  Iranian presets under Local DNS when Bypass Iran is applied. Desktop TUN can
+  measure automatic DNS choices on the direct and VPN paths and include regional
+  resolvers for the country of the direct connection. An applied country bypass takes
+  priority over the detected country. Use **Refresh status** to check the current
+  resolver selections without clearing cached answers.
+
+- Optimizer labels original and unofficial artwork on desktop icons.
+  Seven community icons replace low-resolution or blurry images. The website
+  catalogue shows the same labels and supports searching by icon source.
+
+- Optimizer adds optional GeoSite and GeoIP browser detection lists for 46
+  services. IP estimates keep standard priority. All 199 catalog entries
+  now have local icons in the desktop app and guide.
+
+- GeoSite now loads domain expressions in binary SRS lists, including
+  expression-only lists and broad ad blocking. Routing Core suggests full
+  catalog tags so the daemon can fetch the selected files.
+
+- **Optimizer** in the desktop sidebar includes Gaming, seven saved traffic
+  presets and 65 additional apps and web services. Telegram, WhatsApp,
+  social networks, AI tools and developer apps appear alongside games.
+  Existing Gaming shortcuts, service rules and per-game priorities remain available.
+
+- Routing Core adds recommendations beside Bypass lists. Preview GeoSite
+  and GeoIP tags, update hosts and torrent destinations. Choose Direct or
+  Block rules individually or together for downloads, ads, telemetry,
+  phishing and malware addresses before adding them to the draft.
+
+- Gaming separates native **App** connections from estimated **Web** traffic
+  and filters live rows by source. Recognized Discord voice domains can
+  receive interactive UDP scheduling in browsers without reserving app slots.
+
+- Connections shows routing recommendations at the bottom of the page for
+  recognized torrent apps and OS update destinations. Direct suggestions require
+  recent two-way traffic to the suggested destination over Direct.
+
+- TUN reserves extra TCP and UDP capacity for identified games and Gaming
+  apps under load. Priority games use immediate local TCP acknowledgments.
+  New UDP traffic cannot evict active protected associations.
+
+- Gaming recognizes Genshin Impact, Honkai Impact 3rd, Honkai: Star Rail,
+  Zenless Zone Zero, Punishing: Gray Raven, Tower of Fantasy, Infinity Nikki
+  and Arknights: Endfield. Filter by HoYoverse or Kuro Games in the library.
+
+- The small macOS widget now opens a paged Group list. Picking a group
+  shows its valid profiles without changing the connection.
+
+- The macOS widget now has a Refresh button and a countdown to the next
+  scheduled check. Active traffic is sampled every second. macOS schedules
+  automatic display updates.
+
+- macOS upgrades store one previous application in a ZIP outside Applications.
+  Remove it under **Settings → Window and tray → Previous Mac version**.
+
+- On macOS, choose **Settings → Window and tray → Show in Dock** to keep the
+  icon visible, hide it with the window, or use the menu bar alone.
+
+### Changed
+
+- Optimizer keeps Live connections in one scrollable table with three
+  compact rows and fixed headings, even with long VPN exit names.
+
+- Gaming checks complete game names behind recognized Wine processes on
+  macOS, skips unnecessary parent lookups on Linux and requires an exact
+  game folder when identifying the shared Wuthering Waves executable.
+
+- Gaming previews VPN and direct comparisons before sending a test.
+  Historical results now explain DNS eligibility and HTTPS failures.
+
+- Gaming shows live connections in a full-width table above service routes.
+  Scroll past the first three connections without expanding the page.
+
+- Gaming lists games and applications alphabetically in the dropdown and
+  search results, with numbered editions in numeric order.
+
+- Desktop Gaming now uses smaller local WebP icons with higher-resolution
+  artwork where available.
+
+- Desktop Gaming shows local icons in search and running cards. Choose
+  a title to see its active connections, UDP count and transfer totals
+  in an overview that follows the desktop theme and accent.
+
+- Gaming separates Discord invites, gateway, regional voice signaling,
+  attachments, media and updates. More titles offer individual service
+  domains. The list shows subdomain coverage before approval and keeps
+  unobserved hosts visible under **Untested**.
+
+- The Gaming guide now lists games and applications separately with local icons, search IDs and service test hosts.
+
+- Gaming adds 67 desktop games including eight Anno entries. Filter by
+  game or application, publisher group, running status and saved preferences.
+  Search and sort live connections by protocol, first reply, priority and
+  traffic volume. Service routes can show tested, untested or direct entries.
+
+- Gaming recognizes 16 more desktop entries across TEKKEN, Mortal Kombat
+  and Civilization. Search by edition and review which website routes
+  are shared while keeping game connections and preferences separate.
+
+- Windows Gaming reads running titles through the native process list.
+  Background Gaming commands and post-update version checks run without
+  opening a console window. Windows still shows administrator prompts.
+
+- Windows setup automatically transfers new connections to a verified transport core. The tunnel session stays open while previous connections finish.
+
+- Private networks and local domain names use Direct by default. The opt-out is included in connection settings backups and survives restores of older backups.
+
+- Bypass Iran supplements its existing rules with Iranian-hosted domains outside `.ir` and refreshes the list automatically while the preset is applied.
+
+- Windows setup now reopens an idle installation after upgrading, preserves active tunnels and shows the desktop shortcut option on a light background.
+
+- The macOS installer uses dark headings on a light background on both the welcome and completion pages.
+
+- Windows setup now guides installation, offers a desktop shortcut and waits
+  for the helper service. The macOS package introduces setup and explains
+  first launch. Desktop quick setup checks the connection mode before saving.
+  The Linux first-install tool detects the package format offline and supports
+  downloads from a configured signed feed.
+
+- Ordinary VPN traffic can reuse verified XHTTP connections for independent
+  TCP streams across TUN, single-profile and local HTTP/SOCKS proxy modes.
+  Reuse respects the server's advertised concurrent stream limit so a busy
+  connection can be skipped while a transfer continues.
+  Each live update worker has its own cache. Gaming service tests label new
+  and reused HTTPS connections and request fresh headers on every test.
+  After 20 seconds idle or 30 seconds total, the next test performs a full
+  TLS handshake and verifies the service certificate again.
+
+- Gaming lists store, account, online and download routes separately from
+  game connections. Each endpoint shows direct and VPN results, including
+  errors and local blocks. Users can choose direct independently of speed
+  advice and remove each session route separately. Selecting a title now
+  filters service results without clearing other titles' comparisons.
+  **Add by domain** previews the exact scope before approval, even before
+  a service opens or the next desktop TUN session starts.
+
+- Gaming keeps UDP sessions alive during incoming traffic, waits for queued
+  service tests and clears timings when the tunnel changes. The temporary
+  Windows download filter stops blocking after 10 seconds without a reply
+  from a prioritized game.
+
+- Windows desktop TUN updates can use the dedicated Live Update installer
+  without terminating the packet owner or restarting the helper. Interactive
+  Windows setup can cancel a connection attempt that has not finished, update
+  the files and reopen the same profile automatically. It also recovers a failed
+  connection after the core confirms cleanup. The LI-13 TCP probe accepts a full
+  matching echo as soon as it arrives, even if the server keeps the socket open.
+  Local development packages on
+  Windows, Linux and macOS can use a verified temporary worker even when the
+  version number stays the same. After a canceled update, the temporary
+  worker exits when its last connection closes. An expired update can be
+  retried without reopening the desktop.
+
+- Gaming shows concurrent game, chat and launcher activity separately.
+  Small bidirectional chat datagrams get a bounded turn after game replies.
+  Service tests on different titles can run independently.
+
+- Gaming saves region, reported ping and game priority separately per title.
+  Search games and regions or enter custom values. HTTPS tests overlap system
+  trust loading with connector setup and show the time spent in each stage.
+
+- Ordinary VPN and local proxy connections now compare monitored group
+  members using recent latency, variation and probe failures. Priority TUN
+  games give more weight to jitter and have extra UDP burst capacity.
+
+- The macOS Network Extension now uses session DNS answers for TUN reply
+  scheduling. Desktop tunnels ignore stale and conflicting DNS hints for
+  new flows and prefer visible HTTP response types over hostname guesses.
+
+- Advanced tunnel settings now let you order playback, uploads and downloads,
+  adjust priority strength and choose how often ordinary replies get a turn.
+  Existing settings retain the previous behavior.
+
+- TUN now favors playback, then active uploads and then downloads. It
+  reassesses transfer direction as traffic changes, gives upload replies
+  earlier turns and preserves regular service for ordinary traffic.
+
+- Routed TUN connections now use the active dialer's cached DNS hints across
+  handoffs. Invalid byte ranges and conflicting response lengths no longer
+  grant extra HTTP reply priority.
+
+- TUN gives media and downloads temporary priority using plaintext HTTP/1
+  response hints, cached DNS labels and transfer patterns. Adaptive TCP
+  buffering can use spare queue space earlier within the existing budget.
+
+- TUN adapts streaming buffers and reply priority to uneven arrivals. Core → Connection limits offers fixed thresholds and a shared TCP streaming buffer budget from Off to 16 MiB. Existing settings default to Adaptive and 4 MiB.
+
+- TUN TCP downloads can borrow queue space for short bursts split across small reads.
+
+- TUN waits for space in a full UDP reply queue so brief stalls can recover without dropping replies at that queue.
+
+- TUN gives short replies, recurring streaming bursts and likely video seek requests priority over continuous transfers while reserving turns for bulk traffic.
+
+- TUN uploads combine ready chunks, flush short requests when input pauses and wake the packet loop when upload capacity returns.
+
+- Sustained local proxy uploads and downloads can use 64 KiB reads while space is available. The proxy flushes buffered requests when input pauses.
+
+- The local proxy now uses the saved connection setting as a shared read buffer budget of 8 KiB per unit. Light connections can share capacity and new requests wait for space during bursts.
+
+- Busy TUN downloads can borrow extra queue space. During connection bursts, the tunnel admits additional TCP flows with smaller socket buffers.
+
+- TUN TCP downloads and local proxy transfers adjust read buffers to traffic and release extra space during idle periods. TUN downloads pause when the return queue fills.
+
+- TUN connections forward ready TCP and UDP replies without waiting for the next polling tick.
+
+- Long-running TUN sessions release completed TCP flow summaries after reporting their final counters, limiting memory growth as connections close.
+
+- TCP transfer checks use one small request through the selected profile, with HTTPS by default. UDP checks send three probes and pass on the first matching reply. The displayed rates describe these short samples.
+
+- Profile URL and ping tests report the reason for common TLS failures. Network test timeouts identify the step that ran out of time, such as opening the profile connection or receiving the download body.
+
+- Completed desktop test results can be cleared before rerunning, including individual profiles, DNS checks, route traces, outbound checks, routing validation and Connection tests. Network Testing can clear finished jobs from the current desktop view.
+
+- DNS site and resolver checks, route traces, outbound reachability checks and routing draft validation keep running during desktop navigation and show their results when you return. Connection restores visibility of its latest tests.
+
+- Single and group profile tests run in the background during desktop navigation. The Profiles table shows progress, the latest result and details for each profile.
+
+- Routing System loads the live Windows network map faster by collecting network and software diagnostics in one PowerShell process.
+
+- On Windows and Linux, starting minimized to the tray loads the desktop interface only when you first open it, reducing background memory use.
+
+- Helper-based TUN profile switching now preserves its firewall between profiles. A failed switch keeps the block until retry or Disconnect.
+
+- Clarified subscription switch states, reordered the onboarding actions and simplified the DNS paths and status panels.
+
+### Added
+
+- Desktop Gaming shows running titles, attributed flows, exit decisions,
+  service timing and region hints. TUN can prioritize game replies and
+  choose a steadier permitted exit using existing burst probes. Windows
+  users can temporarily filter new update downloads inside the tunnel.
+
+- **Details** beside **Columns** in Profiles opens a single dialog with the available test results across all groups.
+
+- The desktop sidebar shows an **alpha** badge beside the app name.
+
+- VLESS Vision profiles relay UDP through servers that support XUDP. The desktop editor exposes **UDP forwarding**, including a TCP-only option, and preserves it when importing and exporting VLESS share links. VLESS TLS fingerprint `random` selects a supported browser profile until the core restarts.
+
+- Diagnostics shows the running desktop build alongside the version number.
+
+- The connected URL and ping test on Connection asks which network path to use.
+
+- Settings offers persistent Kill switch protection for helper-based TUN on macOS, Windows and Linux. Windows keeps its WFP guard during disconnect and reconnect. Direct profile tests on Windows use a temporary, socket-scoped WFP permit when protection is off.
+
+- Diagnostics and Logs & Events can preview and save a combined report with selectable logs, events and network details.
+
+- Profile tests ask whether to reach profile servers directly or through the current VPN while connected.
+
+- Connection can switch to another profile while connected and shows the negotiated key exchange and peer authentication side by side.
+
+- Core can remove the managed PATH entry for a single shell without uninstalling the commands.
+
+- On macOS, Routing System can remove an individual scoped IPv6 tunnel default after confirmation and administrator approval.
+
+- Core settings can uninstall the per-user commands, manuals, guide and Ordonnanz PATH entries after confirmation.
+
+- Linux desktop Settings offers an optional TUN kill switch. It blocks direct internet traffic while disconnected or when the VPN is unavailable. Turning the setting off restores normal internet access.
+
+- Desktop Settings can turn automatic recovery of helper-based TUN connections on or off. Reconnect waits through a temporary loss of the server hostname or the network route.
+
+- macOS helper-based TUN reports a startup DNS warning for an unusable answer
+  or a suspicious local or reserved address. Site availability is advisory,
+  while the transport and tunnel safeguards still determine connection readiness.
+
+- Profiles places **Add subscription** beside **Import profile**. An HTTP or
+  HTTPS URL pasted into Import profile can be carried into the subscription form.
+
+- On quit, the desktop can offer to keep the core running and explain how to
+  install or expose its standalone commands in Terminal.
+
 - The license guide explains copyright, source availability, warranty and liability limits.
 
 - A desktop setup walkthrough links the download page to profile validation
@@ -185,6 +455,90 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Identified TUN games and Gaming apps keep their UDP associations through
+  quiet periods and priority changes. Core checks the local socket owner
+  before releasing an idle association.
+
+- Gaming now counts active Connections with recognized owners whether identified
+  immediately or later. Discord helper processes count under Discord, and identified
+  local proxy traffic appears in the selected title's totals.
+
+- Testing the active profile with **Use current VPN** now sends probe traffic through that connection. Windows direct profile tests bind to the physical network once and report when that path cannot reach the server. Profile test details show the selected path and outcome.
+
+- Desktop section shortcuts clear the previous section's outline when keyboard focus moves.
+  In Connection, **2** moves focus to the **Test** panel.
+- Desktop shortcuts move focus to the selected tab or action. They skip controls in
+  hidden tabs and work only inside the frontmost dialog when dialogs are stacked.
+  Closing **F2** hints restores the controls' regular keyboard labels.
+- In narrow desktop windows, keyboard navigation closes the sidebar and moves
+  focus to the destination. **F2** labels controls that are in view.
+- Arrow keys, **Home**, and **End** move focus and selection between editor tabs
+  in Profiles and Routing Core, as they do in the other desktop tab lists.
+
+- Desktop action menus in Profiles and Routing Core close when you click the
+  same button again, including in short windows where the menu needs to scroll.
+
+- Routing Core accepts the managed Geosite tag added by Bypass Iran for its supplemental domain list.
+
+- Windows Setup removes unused session executables after a successful upgrade.
+  It keeps the installed version and any version still serving a session.
+- macOS disk image updates keep the temporary rollback copy outside Applications
+  so the old widget cannot be selected from a second app there.
+
+- On macOS, the core allows more time for tunnel cleanup and the helper removes
+  server firewall permissions in one update. The desktop clears an old cleanup
+  warning after confirmed recovery or a new active connection.
+
+- On macOS, reconnecting waits for the installed TUN helper without asking for
+  administrator approval again. Reopening the window retries startup reads and
+  leaves an existing background connection in control.
+
+- The macOS widget requests an earlier retry for missing or stale data. Opening
+  ordonnanz requests a refresh even when the VPN state has not changed.
+
+- macOS installers preserve the desktop widget's sandbox permission and register
+  the installed extension so a backup copy does not keep serving the widget.
+
+- Windows desktop upgrades keep the network helper assigned to its existing user when setup runs as `SYSTEM`, so the desktop retains access after the upgrade.
+
+- macOS TUN applies DNS settings for enabled network services in one system
+  transaction. The helper saves the original addresses before applying DNS and
+  restores them on disconnect or after a helper restart. If cleanup cannot be
+  confirmed, the core retries and waits for confirmation before reporting that
+  disconnect is complete.
+- On macOS, the TUN helper checks socket availability without running
+  firewall cleanup before connection.
+- Core & app logs report how long each connection startup step took to help
+  diagnose slow connections.
+
+- Reopening the Windows launcher in the same session shows the running desktop window.
+- Overlapping Monitoring and Routing System refreshes share the current collection. Routing System loads a fresh map after cleanup or route removal.
+
+- Windows TUN keeps answering DNS requests after an app closes a UDP request before its reply arrives.
+
+- Windows TUN checks DNS through the profile resolver at startup so Strict Route can keep blocking direct DNS queries.
+
+- Windows TUN retries transient TCP echo failures once during startup and includes the reason in diagnostics when the check stays inconclusive.
+
+- Routing System gives long interface, route and network diagnostic lists their own scroll regions.
+
+- Core places the install and update action on the right. Routing System keeps Review cleanup visible and shows when no items are eligible.
+
+- Routing System excludes macOS interface-scoped defaults from conflict warnings. Confirmed cleanup rechecks the selected orphan findings before acting.
+
+- Connection and Profiles share the import dialog and its Add subscription action.
+
+- macOS waits for the VPN endpoint on a restored network before rebuilding
+  the tunnel. This wait no longer uses up the reconnect attempt budget.
+- Connection diagnostics keep recovered failures in history and do not
+  report a manual disconnect as a failed reconnect.
+
+- The macOS tunnel helper releases its DNS listening port during disconnect so
+  pending queries do not block an immediate reconnect.
+
+- Connection shows Proxy and Direct traffic totals during a session and after
+  disconnect, including zero bytes for unused routes.
+
 - The CLI now reads Windows `XDG_CONFIG_DIRS` lists without splitting drive letters.
 
 - The documentation website highlights only the current section among Docs,
@@ -291,9 +645,9 @@ All notable changes to this project are documented here. The format follows
   configuration during tunnel setup. The status display refreshes faster during startup.
 
 - Desktop users can cancel while connecting. Rapid profile changes no longer let a
-  cancelled worker activate a stale session. Emergency recovery checks that the core
-  is idle and can restart an exited app-owned core. Interrupted connection changes
-  trigger cleanup on startup on Windows, Linux and macOS.
+  cancelled worker activate a stale session. Emergency recovery remains available
+  during disconnect and can restart a stalled or exited app-owned core. The app
+  checks that the core is idle after platform cleanup on Windows, Linux and macOS.
 
 - Windows desktop installations now ship all five core executables — `ordonnanz.exe`,
   `ordonnanzd.exe`, `ordonnanz-helper.exe`, `ordonnanz-server.exe` and
@@ -424,6 +778,8 @@ All notable changes to this project are documented here. The format follows
   shared platform helper. Added the permanent rule to `AGENTS.md`.
 
 ### Changed
+
+- Connections shows routing outcomes in a table with neutral row separators.
 
 - Desktop dialogs align dismissal at the start and confirmation at the end.
   Status labels use a tinted background and dotted border across connection,

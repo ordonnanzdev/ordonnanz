@@ -133,11 +133,16 @@ impl RuntimeSnapshot {
             Outcome::Fallback(member) => BalancerActivity::Fallback(member.to_string()),
             Outcome::Unavailable => BalancerActivity::Unavailable,
         };
+        self.record_balancer_activity(tag, activity);
+        Some(outcome)
+    }
+
+    /// Publish the final member after a per-flow selection within this group.
+    pub fn record_balancer_activity(&self, tag: &str, activity: BalancerActivity) {
         self.balancer_activity
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(tag.to_string(), activity);
-        Some(outcome)
     }
 
     /// Read the last real decisions without running selection or changing group state.
@@ -187,6 +192,11 @@ impl RuntimeSnapshot {
         now: u64,
     ) -> Result<Resolution, DnsError> {
         self.dns.resolve_with_route(question, upstream, now, None)
+    }
+
+    /// Access the DNS pipeline belonging to this routing generation.
+    pub fn dns_pipeline(&self) -> &Pipeline {
+        &self.dns
     }
 
     /// Return the route target for DNS without selecting an outbound or counting a hit.

@@ -1,4 +1,16 @@
 .routing-screen { display: flex; flex-direction: column; gap: var(--space-4); }
+.routing-quick-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 390px), 1fr)); gap: var(--space-4); align-items: start; }
+.routing-quick-options > * { min-inline-size: 0; }
+.routing-suggestion { border-block-end: 1px solid var(--border); padding-block: var(--space-2); }
+.routing-suggestion label { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; }
+.routing-suggestion input { margin: 0; accent-color: var(--primary); }
+.routing-suggestion-action { margin-inline-start: auto; font-size: 12px; font-weight: 600; color: var(--text-muted); white-space: nowrap; }
+.routing-suggestion-source { color: var(--text-muted); font-weight: 400; }
+.routing-suggestion-action[data-action="direct"] { color: var(--success); }
+.routing-suggestion details { margin-block-start: var(--space-1); color: var(--text-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.routing-suggestion summary { cursor: pointer; }
+.routing-suggestion code { color: var(--text); white-space: normal; }
+.routing-suggestion-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
 .routing-mode-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-2); margin-block-end: var(--space-2); }
 .routing-mode-tabs { margin: 0; }
 .routing-core-editor { display: flex; flex-direction: column; gap: var(--space-4); min-inline-size: 0; }
@@ -57,7 +69,7 @@
 
 .routing-outbounds-empty { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); }
 .routing-outbounds-empty p { margin: 0; }
-.routing-core-warning { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--warning); border-inline-start: 4px solid var(--warning); border-radius: var(--radius-md); background: var(--surface-raised); min-inline-size: 0; }
+.routing-core-warning { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-raised); min-inline-size: 0; }
 .routing-core-warning__text { display: flex; flex-direction: column; gap: var(--space-1); flex: 1 1 260px; min-inline-size: 0; }
 .routing-core-warning__heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .routing-core-warning__text p { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
@@ -81,10 +93,8 @@
 .routing-outbound-row__server { overflow-wrap: anywhere; }
 .routing-outbound-row__transport { display: inline-flex; flex-wrap: wrap; gap: var(--space-1); align-items: center; }
 .routing-outbound-test-row td { background: var(--surface); padding-block: var(--space-2); }
-.routing-outbound-test { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: 12px; min-inline-size: 0; padding: var(--space-2); border: 1px solid var(--border); border-inline-start: 3px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface-raised); }
-.routing-outbound-test[data-status="reachable"] { border-inline-start-color: var(--success); }
-.routing-outbound-test[data-status="failed"], .routing-outbound-test[data-status="error"] { border-inline-start-color: var(--danger); }
-.routing-outbound-test[data-status="pending"] { border-inline-start-color: var(--accent-current); }
+.routing-outbound-test { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: 12px; min-inline-size: 0; padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-raised); }
+.routing-outbound-test[data-status="failed"], .routing-outbound-test[data-status="error"] { }
 .routing-outbound-test > .ui-field__hint, .routing-outbound-test > .truncated-text { min-inline-size: 0; }
 
 .routing-outbound-dialog { max-block-size: min(92vh, 900px); overflow: hidden; }
@@ -154,15 +164,12 @@
 .routing-graph-node__eyebrow { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-muted); }
 .routing-graph-node__title { margin: 0; font-size: 14px; }
 .routing-graph-node--routing { border-color: var(--accent-current); }
-.routing-graph-node--bypass { border-inline-start: 3px solid var(--success); }
-.routing-graph-node--tunnel { border-inline-start: 3px solid var(--primary); }
-.routing-graph-node--block { border-inline-start: 3px solid var(--danger); }
 .routing-graph-node--inactive { opacity: .65; border-style: dashed; }
 .routing-graph-node--match { border-color: var(--accent-current); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-current) 28%, transparent); }
 .routing-graph-node--dimmed { opacity: .46; }
 .routing-graph-chip--match { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-current) 25%, transparent); font-weight: 600; }
 .routing-graph-chip--dimmed { opacity: .42; }
-.routing-graph-rule--match { padding-inline: var(--space-2); border-inline-start: 3px solid var(--accent-current); background: var(--selected); border-radius: var(--radius-sm); }
+.routing-graph-rule--match { padding-inline: var(--space-2); background: var(--selected); border-radius: var(--radius-sm); }
 .routing-graph-rule--dimmed { opacity: .45; }
 .routing-query-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-3); align-items: end; margin-block-end: var(--space-3); }
 .routing-query-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); align-items: center; padding-block-end: 1px; }
@@ -186,17 +193,26 @@
 .routing-system-grid .ui-panel { min-inline-size: 0; }
 .routing-system-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); font-size: 13px; }
 .routing-system-list li { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; min-inline-size: 0; }
-.routing-interfaces { display: flex; flex-direction: column; gap: var(--space-3); min-inline-size: 0; }
-.routing-interface { border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); background: var(--surface-raised); display: flex; flex-direction: column; gap: var(--space-2); min-inline-size: 0; }
+.routing-scroll-region { max-block-size: min(48vh, 26rem); min-inline-size: 0; overflow: auto; scrollbar-gutter: stable; }
+.routing-scroll-region:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.routing-scroll-list { gap: 0; }
+.routing-scroll-list > li { padding: var(--space-2) var(--space-1); }
+.routing-scroll-list > li + li { border-block-start: 1px solid var(--border); }
+.routing-interface-list { list-style: none; margin: 0; padding: 0; }
+.routing-interface { padding: var(--space-2) var(--space-1); display: flex; flex-direction: column; gap: var(--space-1); min-inline-size: 0; }
+.routing-interface + .routing-interface { border-block-start: 1px solid var(--border); }
+.routing-interface > .ui-field__hint { margin: 0; }
 .routing-interface__header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-2); flex-wrap: wrap; }
 .routing-interface__header > div:first-child { min-inline-size: 0; }
 .routing-interface__badges { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .routing-interface__addresses { display: flex; flex-wrap: wrap; gap: var(--space-1); min-inline-size: 0; }
+.routing-interface__addresses > span { min-inline-size: 0; overflow-wrap: anywhere; }
 .routing-table-wrap, .routing-table { min-inline-size: 0; }
 .routing-table-wrap { inline-size: 100%; overflow-x: auto; min-inline-size: 0; max-inline-size: 100%; }
 .routing-table { inline-size: 100%; min-inline-size: 640px; border-collapse: collapse; font-size: 13px; }
 .routing-table th, .routing-table td { text-align: start; padding: var(--space-2); border-block-end: 1px solid var(--border); vertical-align: top; }
 .routing-table th { color: var(--text-muted); font-weight: 600; font-size: 12px; }
+.routing-scroll-region .routing-table thead th { position: sticky; inset-block-start: 0; z-index: 1; background: var(--surface); }
 .routing-system-kv { margin: 0; display: flex; flex-direction: column; gap: var(--space-2); font-size: 13px; }
 .routing-system-kv > div { display: grid; grid-template-columns: minmax(96px, 130px) minmax(0, 1fr); gap: var(--space-2); align-items: start; }
 .routing-system-kv dt { color: var(--text-muted); }

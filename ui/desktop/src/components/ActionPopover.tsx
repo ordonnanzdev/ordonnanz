@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Button, IconButton } from "./ui";
 
@@ -17,7 +17,14 @@ export function ActionPopover({ label, shortcut, rowActions = false, children }:
     shortcut,
     "aria-expanded": container !== null,
     "aria-controls": container ? id : undefined,
-    onClick: () => setContainer((current) => current ? null : trigger.current?.closest<HTMLElement>(".i18n-root") ?? document.body),
+    onClick: (event: MouseEvent<HTMLButtonElement>) => {
+      if (container) {
+        event.currentTarget.focus({ preventScroll: true });
+        setContainer(null);
+      } else {
+        setContainer(event.currentTarget.closest<HTMLElement>(".i18n-root") ?? document.body);
+      }
+    },
   };
 
   useLayoutEffect(() => {
@@ -34,13 +41,20 @@ export function ActionPopover({ label, shortcut, rowActions = false, children }:
         setContainer(null);
         return;
       }
+      const belowTop = Math.max(edge, bounds.bottom + gap);
+      const aboveBottom = Math.min(window.innerHeight - edge, bounds.top - gap);
+      const spaceBelow = window.innerHeight - edge - belowTop;
+      const spaceAbove = aboveBottom - edge;
+      const fullHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
+      const opensBelow = fullHeight <= spaceBelow || spaceBelow >= spaceAbove;
+
+      // Keep the trigger clickable and scroll the menu when neither side fits.
+      menu.style.maxHeight = `${Math.max(0, opensBelow ? spaceBelow : spaceAbove)}px`;
+      menu.style.top = opensBelow ? `${belowTop}px` : "auto";
+      menu.style.bottom = opensBelow ? "auto" : `${window.innerHeight - aboveBottom}px`;
       const direction = getComputedStyle(anchor).direction;
       const start = direction === "rtl" ? bounds.right - menu.offsetWidth : bounds.left;
-      const below = bounds.bottom + gap;
-      const top = below + menu.offsetHeight <= window.innerHeight - edge
-        ? below : bounds.top - menu.offsetHeight - gap;
       menu.style.left = `${Math.max(edge, Math.min(start, window.innerWidth - menu.offsetWidth - edge))}px`;
-      menu.style.top = `${Math.max(edge, Math.min(top, window.innerHeight - menu.offsetHeight - edge))}px`;
     };
     const closeOutside = (event: Event) => {
       if (event.target instanceof Node && !anchor.contains(event.target) && !menu.contains(event.target)) {

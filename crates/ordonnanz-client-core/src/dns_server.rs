@@ -731,19 +731,20 @@ impl UdpUpstream {
     }
 }
 
-impl Upstream for UdpUpstream {
-    fn query(&self, server: &Server, question: &Question) -> Result<UpstreamAnswer, DnsError> {
-        let address = parse_udp_server(&server.address)?;
-        let bind_address = if address.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let socket =
-            UdpSocket::bind(bind_address).map_err(|error| DnsError::Upstream(error.to_string()))?;
+impl UdpUpstream {
+    /// Exchange a query on an already bound UDP socket reserved for this resolver.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the socket, exchange or DNS response is invalid.
+    pub fn query_bound(
+        &self,
+        socket: &UdpSocket,
+        address: SocketAddr,
+        question: &Question,
+    ) -> Result<UpstreamAnswer, DnsError> {
         if let Some(mark) = self.mark {
-            mark_udp_socket(&socket, mark)
-                .map_err(|error| DnsError::Upstream(error.to_string()))?;
+            mark_udp_socket(socket, mark).map_err(|error| DnsError::Upstream(error.to_string()))?;
         }
         socket
             .set_read_timeout(Some(self.timeout))
@@ -755,14 +756,31 @@ impl Upstream for UdpUpstream {
         let query =
             encode_query(id, question).map_err(|error| DnsError::Upstream(error.to_string()))?;
         socket
-            .send_to(&query, address)
+            .connect(address)
+            .map_err(|error| DnsError::Upstream(error.to_string()))?;
+        socket
+            .send(&query)
             .map_err(|error| DnsError::Upstream(error.to_string()))?;
         let mut buffer = [0_u8; MAX_DNS_MESSAGE];
-        let (length, _) = socket
-            .recv_from(&mut buffer)
+        let length = socket
+            .recv(&mut buffer)
             .map_err(|error| DnsError::Upstream(error.to_string()))?;
         parse_upstream_response(&buffer[..length], id, question.qtype)
             .map_err(|error| DnsError::Upstream(error.to_string()))
+    }
+}
+
+impl Upstream for UdpUpstream {
+    fn query(&self, server: &Server, question: &Question) -> Result<UpstreamAnswer, DnsError> {
+        let address = parse_udp_server(&server.address)?;
+        let bind_address = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket =
+            UdpSocket::bind(bind_address).map_err(|error| DnsError::Upstream(error.to_string()))?;
+        self.query_bound(&socket, address, question)
     }
 
     fn bootstrap(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
@@ -782,8 +800,8 @@ impl Upstream for UdpUpstream {
 
 /// A DNS upstream that carries each query through the configured VLESS outbound: plain
 /// `udp://` queries use a VLESS UDP association, `tls://` queries use DNS-over-TLS and
-/// `https://` queries use DNS-over-HTTPS, both over VLESS TCP streams. Vision profiles can
-/// therefore still resolve names through encrypted DNS even though VLESS UDP refuses them.
+/// `https://` queries use DNS-over-HTTPS, both over VLESS TCP streams. Vision carries
+/// plain UDP DNS through XUDP when the profile and server permit it.
 pub struct OutboundDnsUpstream {
     config: crate::connector::OutboundConfig,
     timeout: Duration,
@@ -1090,15 +1108,18 @@ impl SplitDnsUpstream {
         socket
             .set_write_timeout(Some(self.timeout))
             .map_err(|error| DnsError::Upstream(error.to_string()))?;
+        socket
+            .connect(address)
+            .map_err(|error| DnsError::Upstream(error.to_string()))?;
         let id = next_transaction();
         let query =
             encode_query(id, question).map_err(|error| DnsError::Upstream(error.to_string()))?;
         socket
-            .send_to(&query, address)
+            .send(&query)
             .map_err(|error| DnsError::Upstream(error.to_string()))?;
         let mut buffer = [0_u8; MAX_DNS_MESSAGE];
-        let (length, _) = socket
-            .recv_from(&mut buffer)
+        let length = socket
+            .recv(&mut buffer)
             .map_err(|error| DnsError::Upstream(error.to_string()))?;
         parse_upstream_response(&buffer[..length], id, question.qtype)
             .map_err(|error| DnsError::Upstream(error.to_string()))
@@ -1171,8 +1192,8 @@ enum ResolverPipeline {
 }
 
 /// Callback invoked after a local resolver query succeeds, used to map answer addresses
-/// back to the queried hostname for route-domain decisions in TUN mode.
-pub type ResolutionObserver = Arc<dyn Fn(&str, &[IpAddr]) + Send + Sync>;
+/// back to the queried hostname and distinguish stale answers for TUN scheduling.
+pub type ResolutionObserver = Arc<dyn Fn(&str, &ordonnanz_dns::Resolution) + Send + Sync>;
 
 struct ResolverCore {
     pipeline: ResolverPipeline,
@@ -1217,13 +1238,13 @@ impl ResolverCore {
         match self.resolve(&parsed.question, now) {
             Ok(resolution) => {
                 if let Some(observer) = &self.observer {
-                    observer(&parsed.question.name, &resolution.answers);
+                    observer(&parsed.question.name, &resolution);
                 }
                 Some(encode_response(
                     packet,
                     parsed.question_end,
                     &resolution.answers,
-                    60,
+                    crate::domain_cache::ANSWER_TTL_SECS,
                     0,
                 ))
             }
@@ -1485,7 +1506,16 @@ fn spawn_resolver_with_limits(
         loop {
             let (length, peer) = match udp_socket.recv_from(&mut buffer).await {
                 Ok(received) => received,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                // Winsock can report a closed peer as ConnectionReset after sending a
+                // reply. The listening socket can still receive requests from other clients.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
                 Err(_) => break,
             };
             let query = buffer[..length].to_vec();
@@ -1673,6 +1703,7 @@ mod tests {
         .expect("unavailable group");
         let connector = |server: &str| {
             crate::connector::OutboundConfig::Vless(crate::outbound::VlessOutboundConfig {
+                udp_mode: Default::default(),
                 server: server.to_string(),
                 port: 443,
                 uuid: "00112233-4455-6677-8899-aabbccddeeff".into(),
@@ -1812,6 +1843,7 @@ mod tests {
             .expect("query runtime");
         let upstream = SplitDnsUpstream::new(
             crate::connector::OutboundConfig::Vless(crate::outbound::VlessOutboundConfig {
+                udp_mode: Default::default(),
                 server: "127.0.0.1".to_string(),
                 port: 1,
                 uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),
@@ -1956,6 +1988,69 @@ mod tests {
             .expect("reads response");
         assert_eq!(answer_a(&response), vec![Ipv4Addr::new(192, 0, 2, 33)]);
         drop(resolver);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_resolver_keeps_answering_after_a_udp_client_closes() {
+        let answer = Ipv4Addr::new(192, 0, 2, 33);
+        let pipeline = Pipeline::new(PipelineConfig {
+            hosts: HashMap::from([
+                ("abandoned.example".to_string(), vec![IpAddr::V4(answer)]),
+                ("live.example".to_string(), vec![IpAddr::V4(answer)]),
+            ]),
+            ..PipelineConfig::default()
+        })
+        .expect("pipeline");
+        let abandoned = Arc::new(Mutex::new(Some(
+            UdpSocket::bind("127.0.0.1:0").expect("first client"),
+        )));
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let observer: ResolutionObserver = {
+            let abandoned = Arc::clone(&abandoned);
+            let closed = Arc::clone(&closed);
+            Arc::new(move |name, _| {
+                if name == "abandoned.example" {
+                    drop(abandoned.lock().expect("client lock").take());
+                    closed.notify_one();
+                }
+            })
+        };
+        let resolver = spawn_resolver(
+            ResolverPipeline::Fixed(Box::new(Mutex::new(pipeline))),
+            Arc::new(StaticUpstream(IpAddr::V4(answer))),
+            Some(observer),
+            false,
+            None,
+        )
+        .expect("resolver binds");
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, resolver.port()));
+        abandoned
+            .lock()
+            .expect("client lock")
+            .as_ref()
+            .expect("first client still bound")
+            .send_to(&query_packet(1, "abandoned.example", 1), address)
+            .expect("sends first query");
+        tokio::time::timeout(Duration::from_secs(2), closed.notified())
+            .await
+            .expect("first client closes before the resolver sends the reply");
+        // Let Winsock deliver the port-unreachable notification before the next query.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let live = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("second client");
+        live.send_to(&query_packet(2, "live.example", 1), address)
+            .await
+            .expect("sends next query");
+        let mut buffer = [0; 512];
+        let (length, _) = tokio::time::timeout(Duration::from_secs(2), live.recv_from(&mut buffer))
+            .await
+            .expect("UDP resolver remains available")
+            .expect("receives next reply");
+        assert_eq!(&buffer[..2], &2_u16.to_be_bytes());
+        assert_eq!(answer_a(&buffer[..length]), vec![answer]);
     }
 
     #[tokio::test]
@@ -2247,6 +2342,7 @@ mod tests {
             stream.write_all(&frame).await.expect("writes UDP response");
         });
         let config = crate::outbound::VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: "127.0.0.1".to_string(),
             port: address.port(),
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),
@@ -2641,6 +2737,7 @@ mod tests {
             stream.flush().await.expect("flush");
         });
         let config = crate::outbound::VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: "127.0.0.1".to_string(),
             port: address.port(),
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),

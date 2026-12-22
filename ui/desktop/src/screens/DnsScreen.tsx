@@ -1,3 +1,4 @@
+import { createBackgroundTests } from "../backgroundTests";
 import { notify } from "../notifications";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -39,6 +40,18 @@ export interface DnsSiteOutcome {
   result?: DnsQueryResponse;
   error?: string;
 }
+
+const siteTests = createBackgroundTests<{ names: string[]; qtype: DnsSiteOutcome["qtype"] }, DnsSiteOutcome[]>(1);
+const resolverTests = createBackgroundTests<number, DnsProbeResponse>(4);
+
+const runResolverTest = (generation: number) => resolverTests.run(String(generation), generation, async () => {
+  const result = await networkApi.dnsProbe();
+  const current = await networkApi.dnsStatus();
+  if (current.generation !== generation) {
+    throw new Error("The DNS configuration changed during the check. Check the public resolvers again.");
+  }
+  return result;
+});
 
 export const filterCatalog = (
   entries: ResolverCatalogEntry[],
@@ -116,7 +129,7 @@ export const describeDnsResolver = (result: DnsQueryResponse): string => {
 export const describeDnsPath = (result: DnsQueryResponse): string => {
   switch (result.resolver_path) {
     case "tunnel":
-      return "Remote · VLESS tunnel";
+      return "Remote · VPN tunnel";
     case "local":
       return "Local · physical network";
     case "blocked":
@@ -190,9 +203,8 @@ const DnsNetworkMap = ({ status }: { status: ResolverStatus }) => {
   return (
     <>
       <div className="dns-map" role="group" aria-label="DNS network paths">
-        <section className="dns-map-lane dns-map-lane--local" aria-labelledby="dns-map-local-title">
+        <section className="dns-map-lane" aria-labelledby="dns-map-local-title">
           <header className="dns-map-lane__header">
-            <p className="dns-map-lane__eyebrow">Direct names</p>
             <h3 id="dns-map-local-title">Local DNS path</h3>
             <p className="ui-field__hint">
               Names routed direct resolve on the physical network without entering the tunnel.
@@ -200,12 +212,12 @@ const DnsNetworkMap = ({ status }: { status: ResolverStatus }) => {
           </header>
           <ol className="dns-map-steps">
             <li className="dns-map-step">
-              <span className="dns-map-step__eyebrow">1 · Routing decision</span>
+              <span className="dns-map-step__eyebrow">Routing decision</span>
               <strong>Direct rule or direct fallback</strong>
               <span className="ui-field__hint">The route picks the local resolver for this name.</span>
             </li>
             <li className="dns-map-step">
-              <span className="dns-map-step__eyebrow">2 · Local resolver</span>
+              <span className="dns-map-step__eyebrow">Local resolver</span>
               <strong>{localName}</strong>
               {localServer && (
                 <span className="ui-field__hint" dir="ltr">
@@ -224,32 +236,30 @@ const DnsNetworkMap = ({ status }: { status: ResolverStatus }) => {
               <Badge tone="success">System or explicit UDP</Badge>
             </li>
             <li className="dns-map-step">
-              <span className="dns-map-step__eyebrow">3 · Network path</span>
+              <span className="dns-map-step__eyebrow">Network path</span>
               <strong>Physical interface · outside the tunnel</strong>
               <span className="ui-field__hint">
-                The resolver socket is bound to the physical device on macOS, Linux and Windows, so
-                direct names never leak into the VLESS tunnel.
+                DNS uses the physical network interface selected for direct traffic.
               </span>
             </li>
           </ol>
         </section>
 
-        <section className="dns-map-lane dns-map-lane--remote" aria-labelledby="dns-map-remote-title">
+        <section className="dns-map-lane" aria-labelledby="dns-map-remote-title">
           <header className="dns-map-lane__header">
-            <p className="dns-map-lane__eyebrow">Proxied names</p>
             <h3 id="dns-map-remote-title">Remote DNS path</h3>
             <p className="ui-field__hint">
-              Names routed through the proxy resolve inside the VLESS tunnel, never on the local network.
+              Names routed through the proxy resolve through the VPN.
             </p>
           </header>
           <ol className="dns-map-steps">
             <li className="dns-map-step">
-              <span className="dns-map-step__eyebrow">1 · Routing decision</span>
+              <span className="dns-map-step__eyebrow">Routing decision</span>
               <strong>Proxy rule or final fallback</strong>
               <span className="ui-field__hint">The route picks the remote resolver inside the tunnel.</span>
             </li>
             <li className="dns-map-step">
-              <span className="dns-map-step__eyebrow">2 · Remote resolver</span>
+              <span className="dns-map-step__eyebrow">Remote resolver</span>
               <strong>{remoteName}</strong>
               {remoteServer && (
                 <span className="ui-field__hint" dir="ltr">
@@ -266,12 +276,12 @@ const DnsNetworkMap = ({ status }: { status: ResolverStatus }) => {
               <Badge tone={remoteProtocol === "UDP" ? "neutral" : "info"}>{remoteProtocol}</Badge>
             </li>
             <li className="dns-map-step">
-              <span className="dns-map-step__eyebrow">3 · Network path</span>
-              <strong>VLESS tunnel · remote egress</strong>
+              <span className="dns-map-step__eyebrow">Network path</span>
+              <strong>VPN tunnel · remote egress</strong>
               <span className="ui-field__hint">
                 {status.udp_dns_available
-                  ? "Remote DNS travels inside the active VLESS tunnel to the selected resolver."
-                  : "This profile carries TCP only (for example VLESS Vision), so remote DNS uses DoH or DoT inside the tunnel."}
+                  ? "Remote DNS travels inside the active VPN tunnel to the selected resolver."
+                  : "This profile cannot carry UDP DNS, so remote DNS uses DoH or DoT inside the tunnel."}
               </span>
               {status.encrypted_dns_fallback && (
                 <span className="ui-field__hint">
@@ -389,27 +399,26 @@ export const DnsScreen = ({
   const { t } = useI18n();
   const [status, setStatus] = useState<DnsStatusResponse | null>(initialStatus ?? null);
   const [catalog] = useState<ResolverCatalogEntry[]>(initialCatalog);
-  const [queryText, setQueryText] = useState(initialQuery?.name ?? "");
-  const [qtype, setQtype] = useState<"A" | "AAAA">(initialQuery?.qtype === "AAAA" ? "AAAA" : "A");
-  const [results, setResults] = useState<DnsSiteOutcome[]>(
-    initialQuery
-      ? [
-          {
-            name: initialQuery.name,
-            qtype: initialQuery.qtype === "AAAA" ? "AAAA" : "A",
-            result: initialQuery,
-          },
-        ]
-      : [],
+  const siteTest = siteTests.useTests().get("sites");
+  const resolverGeneration = status?.generation;
+  const resolverTest = resolverTests.useTests().get(String(resolverGeneration));
+  const [seedQuery, setSeedQuery] = useState(initialQuery);
+  const [seedProbe, setSeedProbe] = useState(initialProbe);
+  const initialQueryType = initialQuery?.qtype === "AAAA" ? "AAAA" : "A";
+  const [queryText, setQueryText] = useState(initialQuery?.name ?? siteTest?.input.names.join("\n") ?? "");
+  const [qtype, setQtype] = useState<DnsSiteOutcome["qtype"]>(
+    initialQuery ? initialQueryType : siteTest?.input.qtype ?? "A",
   );
-  const [probe, setProbe] = useState<DnsProbeResponse | null>(initialProbe ?? null);
-  const [probing, setProbing] = useState(false);
-  const [probeError, setProbeError] = useState<string | null>(null);
+  const results: DnsSiteOutcome[] = siteTest
+    ? siteTest.result ?? []
+    : seedQuery ? [{ name: seedQuery.name, qtype: initialQueryType, result: seedQuery }] : [];
+  const probe = resolverTest ? resolverTest.result : seedProbe;
+  const probing = resolverTest?.running === true;
   const [role, setRole] = useState("all");
   const [country, setCountry] = useState("");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(!initialStatus);
-  const [busy, setBusy] = useState(false);
+  const [pendingAction, setPendingAction] = useState<"refresh" | "flush" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refreshStatus = async () => {
@@ -418,16 +427,9 @@ export const DnsScreen = ({
     return next;
   };
 
-  const checkPublicResolvers = async () => {
-    setProbing(true);
-    setProbeError(null);
-    try {
-      setProbe(await networkApi.dnsProbe());
-    } catch (failure) {
-      setProbeError(describeFailure(failure));
-    } finally {
-      setProbing(false);
-    }
+  const checkPublicResolvers = () => {
+    if (resolverGeneration === undefined) return;
+    return runResolverTest(resolverGeneration);
   };
 
   const needsEncryptedDns = Boolean(
@@ -450,26 +452,12 @@ export const DnsScreen = ({
         setLoading(false);
       });
     return () => { alive = false; };
-  }, [initialStatus, active]);
+  }, [initialStatus, active, siteTest?.running]);
 
   useEffect(() => {
-    if (!active || !needsEncryptedDns || initialProbe || probe) return;
-    let alive = true;
-    setProbing(true);
-    setProbeError(null);
-    networkApi
-      .dnsProbe()
-      .then((next) => {
-        if (alive) setProbe(next);
-      })
-      .catch((failure) => {
-        if (alive) setProbeError(describeFailure(failure));
-      })
-      .finally(() => {
-        if (alive) setProbing(false);
-      });
-    return () => { alive = false; };
-  }, [active, needsEncryptedDns, initialProbe, probe]);
+    if (!active || !needsEncryptedDns || initialProbe || resolverTest || resolverGeneration === undefined) return;
+    void runResolverTest(resolverGeneration);
+  }, [active, needsEncryptedDns, initialProbe, resolverTest, resolverGeneration]);
 
   const visibleCatalog = useMemo(
     () => filterCatalog(catalog, role, country, search),
@@ -478,25 +466,24 @@ export const DnsScreen = ({
 
   const supportsChoices = supportsResolverChoices(status);
 
-  const act = async (operation: () => Promise<void>) => {
-    setBusy(true);
+  const act = async (action: "refresh" | "flush", operation: () => Promise<unknown>) => {
+    setPendingAction(action);
     setError(null);
     try {
       await operation();
     } catch (failure) {
       setError(describeFailure(failure));
     } finally {
-      setBusy(false);
+      setPendingAction(null);
     }
   };
 
-  const runQueries = () =>
-    void act(async () => {
-      const parsed = parseSiteDomains(queryText);
-      if (parsed.error) {
-        setError(parsed.error);
-        return;
-      }
+  const runQueries = () => {
+    if (siteTest?.running) return;
+    const parsed = parseSiteDomains(queryText);
+    setError(parsed.error);
+    if (parsed.error) return;
+    void siteTests.run("sites", { names: parsed.names, qtype }, async (report) => {
       const outcomes: DnsSiteOutcome[] = [];
       for (const name of parsed.names) {
         try {
@@ -505,13 +492,14 @@ export const DnsScreen = ({
         } catch (failure) {
           outcomes.push({ name, qtype, error: describeFailure(failure) });
         }
+        report([...outcomes]);
       }
-      setResults(outcomes);
-      await refreshStatus();
+      return outcomes;
     });
+  };
 
   const flush = () =>
-    void act(async () => {
+    void act("flush", async () => {
       const response = await networkApi.dnsFlush();
       notify(`Flushed ${response.entries_dropped} cached DNS entr${response.entries_dropped === 1 ? "y" : "ies"}.`);
       await refreshStatus();
@@ -530,26 +518,32 @@ export const DnsScreen = ({
           title="Plain DNS cannot work with this profile"
           className="dns-encrypted-guidance"
           actions={
-            <Button loading={probing} onClick={() => void checkPublicResolvers()}>
-              Check public resolvers
-            </Button>
+            <>
+              <Button loading={probing} onClick={() => void checkPublicResolvers()}>Check public resolvers</Button>
+              {!probing && (probe || resolverTest?.error) && <Button onClick={() => {
+                resolverTests.clearFinished(String(resolverGeneration), { keepInput: true });
+                setSeedProbe(undefined);
+              }}>Clear resolver results</Button>}
+            </>
           }
         >
           <div className="dns-encrypted-guidance__body">
             <p>
-              The active profile uses the VLESS Vision flow, which carries only TCP. Plain UDP DNS
-              queries on port 53 cannot pass through it, so ordonnanz automatically resolves names
-              through encrypted DNS: DNS over HTTPS (DoH) or DNS over TLS (DoT) over the tunnel.
+              The active profile cannot carry UDP DNS. Ordonnanz can still resolve names inside
+              the tunnel using DNS over HTTPS (DoH) or DNS over TLS (DoT).
             </p>
             <p className="ui-field__hint">
               Recommended public resolvers: Cloudflare (1.1.1.1), Quad9 (9.9.9.9) and Google
               (8.8.8.8). Choose a remote DoH or DoT resolver below, or keep Automatic to use the
               encrypted fallback list.
             </p>
-            {probeError && (
+            {resolverTest?.error && (
               <p role="alert" className="dns-encrypted-guidance__error">
-                {probeError}
+                {resolverTest.error}
               </p>
+            )}
+            {probing && (
+              <p className="ui-field__hint" role="status">Checking public encrypted DNS resolvers in the background…</p>
             )}
             {probe ? (
               <div className="log-table-wrap">
@@ -594,12 +588,8 @@ export const DnsScreen = ({
                   </tbody>
                 </table>
               </div>
-            ) : (
-              <p className="ui-field__hint" role="status">
-                {probing
-                  ? "Checking which public encrypted DNS resolver answers through the active profile…"
-                  : "Run the check to see which public resolvers answer from this exit."}
-              </p>
+            ) : !probing && (
+              <p className="ui-field__hint">Run the check to see which public resolvers answer from this exit.</p>
             )}
             {probe && !probe.probes.some((entry) => entry.status === "reachable") && (
               <p className="ui-field__hint" role="alert">
@@ -636,6 +626,10 @@ export const DnsScreen = ({
           title="Test DNS for multiple sites"
           shortcut="dns.tester"
           description="Test several domains at once and see each query's routing decision, resolver and network path."
+          actions={!siteTest?.running && results.length > 0 && <Button onClick={() => {
+            siteTests.clearFinished("sites", { keepInput: true });
+            setSeedQuery(undefined);
+          }}>Clear site results</Button>}
         >
           <form
             className="dns-query-form"
@@ -664,20 +658,25 @@ export const DnsScreen = ({
               <option value="A">A (IPv4)</option>
               <option value="AAAA">AAAA (IPv6)</option>
             </SelectField>
-            <Button type="submit" variant="primary" shortcut="dns.query-run" loading={busy}>
+            <Button type="submit" variant="primary" shortcut="dns.query-run" loading={siteTest?.running}>
               Test sites
             </Button>
           </form>
-          {results.length === 0 ? (
+          {siteTest?.running && (
+            <p className="ui-field__hint" role="status">
+              DNS tests running in the background · {results.length} of {siteTest.input.names.length} complete
+            </p>
+          )}
+          {results.length === 0 ? !siteTest?.running && (
             <EmptyState
               title="No DNS tests run"
               description="Enter one or more domain names to compare their routing decision, resolver and path."
             />
           ) : (
             <div className="dns-site-results" role="region" aria-label="DNS site test results">
-              <p className="ui-field__hint" role="status">
+              {!siteTest?.running && <p className="ui-field__hint" role="status">
                 Tested {results.length} site{results.length === 1 ? "" : "s"}.
-              </p>
+              </p>}
               <ul className="dns-site-results__list">
                 {results.map((outcome) => (
                   <SiteResult key={`${outcome.name}-${outcome.qtype}`} outcome={outcome} />
@@ -691,7 +690,16 @@ export const DnsScreen = ({
           title="Active DNS pipeline"
           shortcut="dns.pipeline"
           description="Effective resolvers after your choices and profile DNS rules."
-          actions={<Button shortcut="dns.flush" loading={busy} onClick={flush}>Flush cache</Button>}
+          actions={
+            <>
+              <Button disabled={pendingAction !== null} loading={pendingAction === "refresh"}
+                onClick={() => void act("refresh", refreshStatus)}>
+                Refresh status
+              </Button>
+              <Button shortcut="dns.flush" disabled={pendingAction !== null} loading={pendingAction === "flush"}
+                onClick={flush}>Flush cache</Button>
+            </>
+          }
         >
           {status ? (
             <>
@@ -738,7 +746,7 @@ export const DnsScreen = ({
                           </td>
                           <td>
                             <Badge tone={server.path === "tunnel" ? "info" : "success"}>
-                              {server.path === "tunnel" ? "VLESS tunnel" : "Local network"}
+                              {server.path === "tunnel" ? "VPN tunnel" : "Local network"}
                             </Badge>
                           </td>
                           <td>

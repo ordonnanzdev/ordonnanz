@@ -111,7 +111,7 @@ pub struct DnsResolverPreset {
 pub const REMOTE_DNS_PRESETS: [DnsResolverPreset; 10] = [
     DnsResolverPreset {
         id: "auto",
-        label: "Automatic (profile DNS, encrypted for Vision)",
+        label: "Automatic (measure through the VPN)",
         address: "",
         protocol: "auto",
     },
@@ -172,7 +172,13 @@ pub const REMOTE_DNS_PRESETS: [DnsResolverPreset; 10] = [
 ];
 
 /// Local DNS presets for direct-routed names, in display order.
-pub const LOCAL_DNS_PRESETS: [DnsResolverPreset; 4] = [
+pub const LOCAL_DNS_PRESETS: [DnsResolverPreset; 5] = [
+    DnsResolverPreset {
+        id: "auto",
+        label: "Automatic (measure on the direct network)",
+        address: "local",
+        protocol: "auto",
+    },
     DnsResolverPreset {
         id: "system",
         label: "System DNS (captured before tunnel)",
@@ -206,9 +212,9 @@ pub const SYSTEM_LOCAL_TAG: &str = "local";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DnsPreferences {
-    /// Remote preset id or endpoint; `auto` follows the profile and automatic encrypted DNS.
+    /// Remote preset id or endpoint; `auto` can rank encrypted resolvers on the VPN path.
     pub remote: String,
-    /// Local preset id or UDP endpoint; `system` uses the captured system DNS servers.
+    /// Local preset id or UDP endpoint; `auto` measures physical resolvers and `system` uses captured DNS.
     pub local: String,
 }
 
@@ -651,6 +657,14 @@ pub struct PipelineOptions {
     pub serve_stale_secs: u64,
     /// Reject private, loopback, link-local and multicast answers.
     pub reject_private: bool,
+    /// Resolver tags to measure on the physical path, in fallback order.
+    pub automatic_local: Vec<String>,
+    /// Resolver tags to measure through the VPN, in fallback order.
+    pub automatic_remote: Vec<String>,
+    /// Country restriction for selected Local Automatic candidates, keyed by resolver tag.
+    pub regional_local: HashMap<String, String>,
+    /// Country explicitly selected by the applied routing policy.
+    pub preferred_local_country: Option<String>,
 }
 
 impl Default for PipelineOptions {
@@ -659,6 +673,10 @@ impl Default for PipelineOptions {
             cache_capacity: 4096,
             serve_stale_secs: 3 * 24 * 60 * 60,
             reject_private: false,
+            automatic_local: Vec::new(),
+            automatic_remote: Vec::new(),
+            regional_local: HashMap::new(),
+            preferred_local_country: None,
         }
     }
 }
@@ -763,6 +781,8 @@ struct ResolverState {
     cache: Cache,
     preferred_server: Option<String>,
     failed_until: HashMap<String, u64>,
+    probe_times: HashMap<String, Option<std::time::Duration>>,
+    local_country: Option<String>,
 }
 
 impl fmt::Debug for Pipeline {
@@ -828,12 +848,97 @@ impl Pipeline {
                 cache,
                 preferred_server: None,
                 failed_until: HashMap::new(),
+                probe_times: HashMap::new(),
+                local_country: None,
             }),
         })
     }
 
     fn state(&self) -> MutexGuard<'_, ResolverState> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn matches_country(&self, server: &Server, country: Option<&str>) -> bool {
+        let country = self.options.preferred_local_country.as_deref().or(country);
+        self.options
+            .regional_local
+            .get(&server.tag)
+            .is_none_or(|required| country == Some(required.as_str()))
+    }
+
+    /// Whether automatic local DNS needs to detect the direct connection's country.
+    pub fn needs_local_country_lookup(&self) -> bool {
+        !self.options.automatic_local.is_empty() && self.options.preferred_local_country.is_none()
+    }
+
+    fn measured_priority(&self, server: &Server) -> u8 {
+        if self.options.preferred_local_country.is_some()
+            && self.options.regional_local.contains_key(&server.tag)
+        {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// Resolvers opted into automatic latency checks for the current network country.
+    pub fn automatic_servers<'a>(
+        &'a self,
+        country: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a Server> {
+        self.servers.iter().filter(move |server| {
+            self.options.automatic_remote.contains(&server.tag)
+                || (self.options.automatic_local.contains(&server.tag)
+                    && self.matches_country(server, country))
+        })
+    }
+
+    /// Save a batch of timings and the observed country. A missing duration means a failed probe.
+    pub fn record_probe_times(
+        &self,
+        results: HashMap<String, Option<std::time::Duration>>,
+        country: Option<String>,
+    ) {
+        let mut state = self.state();
+        state.probe_times = results;
+        state.local_country = country;
+    }
+
+    /// Return the highest-ranked reachable automatic resolver on the requested path.
+    pub fn fastest_server(&self, route: RouteDisposition, now: u64) -> Option<&Server> {
+        let tags = match route {
+            RouteDisposition::Direct => &self.options.automatic_local,
+            RouteDisposition::Proxy => &self.options.automatic_remote,
+            RouteDisposition::Blocked => return None,
+        };
+        let state = self.state();
+        self.servers
+            .iter()
+            .filter(|server| {
+                tags.contains(&server.tag)
+                    && self.matches_country(server, state.local_country.as_deref())
+            })
+            .filter(|server| {
+                state
+                    .failed_until
+                    .get(&server.tag)
+                    .is_none_or(|until| *until <= now)
+            })
+            .filter_map(|server| {
+                state
+                    .probe_times
+                    .get(&server.tag)
+                    .copied()
+                    .flatten()
+                    .map(|time| (time, server))
+            })
+            .min_by_key(|(time, server)| (self.measured_priority(server), *time))
+            .map(|(_, server)| server)
+    }
+
+    /// Resolvers and split rules in this pipeline generation.
+    pub fn configuration(&self) -> (&[Server], &[Rule], Option<&str>) {
+        (&self.servers, &self.rules, self.final_server.as_deref())
     }
 
     /// Number of live entries in the pipeline cache.
@@ -1001,9 +1106,19 @@ impl Pipeline {
         // 4. Split rules choose the primary server; without a matching rule the route
         // selects the local or tunneled slot. Remaining servers on the same path are the
         // fallback list, and the system resolver is never consulted silently.
-        let primary = match self.matching_rule_server(&name) {
-            Some(server) => server,
-            None => self.route_primary(&name, route)?,
+        let rule_server = self.matching_rule_server(&name);
+        let primary = match (route, &rule_server) {
+            (Some(RouteDisposition::Blocked), _) | (_, None) => self.route_primary(&name, route)?,
+            (_, Some(server)) => server.clone(),
+        };
+        let automatic = if rule_server.as_deref() == Some(SYSTEM_LOCAL_TAG) {
+            &self.options.automatic_local
+        } else {
+            match (rule_server.is_none(), route) {
+                (true, Some(RouteDisposition::Direct)) => &self.options.automatic_local,
+                (true, Some(RouteDisposition::Proxy)) => &self.options.automatic_remote,
+                _ => &[] as &[String],
+            }
         };
         let primary_server = self
             .servers
@@ -1033,27 +1148,33 @@ impl Pipeline {
         let mut state = self.state();
         let epoch = state.epoch;
         state.failed_until.retain(|_, until| *until > now);
+        candidates.retain(|server| {
+            !self.options.regional_local.contains_key(&server.tag)
+                || (automatic.contains(&server.tag)
+                    && self.matches_country(server, state.local_country.as_deref()))
+        });
         // Try the recently successful server first and push recently failed servers to the
         // back so a dead primary resolver does not add a timeout to every new query.
-        let mut ordered: Vec<(u8, &Server)> = candidates
-            .into_iter()
-            .map(|server| {
-                let failed = state
-                    .failed_until
-                    .get(&server.tag)
-                    .is_some_and(|until| *until > now);
-                let preferred = state.preferred_server.as_deref() == Some(server.tag.as_str());
-                let rank = match (failed, preferred) {
-                    (false, true) => 0_u8,
-                    (false, false) => 1,
-                    (true, true) => 2,
-                    (true, false) => 3,
+        candidates.sort_by_key(|server| {
+            let failed = state.failed_until.contains_key(&server.tag);
+            if !automatic.is_empty() {
+                let (rank, time) = match state.probe_times.get(&server.tag) {
+                    Some(Some(time)) if automatic.contains(&server.tag) => {
+                        (self.measured_priority(server), *time)
+                    }
+                    Some(None) => (3, std::time::Duration::ZERO),
+                    _ if server.tag == primary => (2, std::time::Duration::ZERO),
+                    _ => (3, std::time::Duration::ZERO),
                 };
-                (rank, server)
-            })
-            .collect();
-        ordered.sort_by_key(|(rank, _)| *rank);
-        let candidates: Vec<&Server> = ordered.into_iter().map(|(_, server)| server).collect();
+                return (failed, rank, time);
+            }
+            let preferred = state.preferred_server.as_deref() == Some(server.tag.as_str());
+            // A name-specific rule must get the first attempt when its server is healthy.
+            let first = rule_server
+                .as_ref()
+                .map_or(preferred, |tag| server.tag == *tag);
+            (failed, u8::from(!first), std::time::Duration::ZERO)
+        });
 
         for server in candidates {
             let key = CacheKey {
@@ -1192,6 +1313,14 @@ impl Pipeline {
                 matched: "routing policy".to_string(),
             }),
             RouteDisposition::Direct => {
+                if self
+                    .options
+                    .automatic_local
+                    .iter()
+                    .any(|tag| tag == SYSTEM_LOCAL_TAG)
+                {
+                    return Ok(SYSTEM_LOCAL_TAG.to_string());
+                }
                 if let Some(server) = self.servers.iter().find(|server| is_local_slot(server)) {
                     return Ok(server.tag.clone());
                 }
@@ -1717,6 +1846,166 @@ mod tests {
         fn bootstrap(&self, _host: &str) -> Result<Vec<IpAddr>, DnsError> {
             Ok(vec!["203.0.113.53".parse().expect("ip")])
         }
+    }
+
+    #[test]
+    fn automatic_dns_ranks_only_successful_resolvers_on_the_queries_path() {
+        let config = PipelineConfig {
+            servers: [
+                ("local", "local", "direct"),
+                ("local-fast", "udp://192.0.2.53:53", "direct"),
+                ("local-failed", "udp://192.0.2.54:53", "direct"),
+                ("remote", "https://slow.example/dns-query", "proxy"),
+                ("remote-fast", "https://fast.example/dns-query", "proxy"),
+            ]
+            .into_iter()
+            .map(|(tag, address, detour)| Server {
+                tag: tag.to_string(),
+                address: address.to_string(),
+                detour: Some(detour.to_string()),
+            })
+            .collect(),
+            rules: vec![Rule {
+                server: "remote".to_string(),
+                domain_suffix: vec![".manual.example".to_string()],
+                ..Rule::default()
+            }],
+            final_server: Some("remote".to_string()),
+            options: PipelineOptions {
+                automatic_local: ["local", "local-fast", "local-failed"]
+                    .map(String::from)
+                    .to_vec(),
+                automatic_remote: ["remote", "remote-fast"].map(String::from).to_vec(),
+                ..PipelineOptions::default()
+            },
+            ..PipelineConfig::default()
+        };
+        let pipeline = Pipeline::new(config).expect("automatic DNS pipeline");
+        pipeline.record_probe_times(
+            HashMap::from([
+                (
+                    "local".to_string(),
+                    Some(std::time::Duration::from_millis(12)),
+                ),
+                (
+                    "local-fast".to_string(),
+                    Some(std::time::Duration::from_millis(4)),
+                ),
+                ("local-failed".to_string(), None),
+                (
+                    "remote".to_string(),
+                    Some(std::time::Duration::from_millis(40)),
+                ),
+                (
+                    "remote-fast".to_string(),
+                    Some(std::time::Duration::from_millis(2)),
+                ),
+            ]),
+            None,
+        );
+        let upstream = TagRecorder::new(&["local-failed"]);
+        for (domain, route, expected) in [
+            ("direct.example", RouteDisposition::Direct, "local-fast"),
+            ("proxied.example", RouteDisposition::Proxy, "remote-fast"),
+            ("a.manual.example", RouteDisposition::Proxy, "remote"),
+        ] {
+            let resolution = pipeline
+                .resolve_with_route(&question(domain), &upstream, 1, Some(route))
+                .expect("resolves on selected path");
+            assert_eq!(resolution.server.as_deref(), Some(expected));
+        }
+        let failing = TagRecorder::new(&["local-fast", "local-failed"]);
+        let resolution = pipeline
+            .resolve_with_route(
+                &question("fallback.example"),
+                &failing,
+                2,
+                Some(RouteDisposition::Direct),
+            )
+            .expect("same-path fallback");
+        assert_eq!(resolution.server.as_deref(), Some("local"));
+        assert_eq!(
+            *failing.queried.lock().expect("queries"),
+            ["local-fast", "local"]
+        );
+        assert_eq!(
+            pipeline
+                .fastest_server(RouteDisposition::Direct, 2)
+                .map(|server| server.tag.as_str()),
+            Some("local")
+        );
+    }
+
+    #[test]
+    fn regional_dns_applies_to_the_local_slot_and_ignores_out_of_country_results() {
+        let local = |tag: &str, address: &str| Server {
+            tag: tag.to_string(),
+            address: address.to_string(),
+            detour: Some("direct".to_string()),
+        };
+        let pipeline = Pipeline::new(PipelineConfig {
+            servers: vec![
+                local("local", "local"),
+                local("iran", "udp://192.0.2.1:53"),
+                local("germany", "udp://192.0.2.2:53"),
+            ],
+            rules: vec![Rule {
+                server: "local".to_string(),
+                domain_suffix: vec![".routed.example".to_string()],
+                ..Rule::default()
+            }],
+            options: PipelineOptions {
+                automatic_local: ["local", "iran", "germany"].map(String::from).to_vec(),
+                regional_local: HashMap::from([
+                    ("iran".to_string(), "IR".to_string()),
+                    ("germany".to_string(), "DE".to_string()),
+                ]),
+                ..PipelineOptions::default()
+            },
+            ..PipelineConfig::default()
+        })
+        .expect("regional pipeline");
+        let upstream = TagRecorder::new(&[]);
+        let timings = HashMap::from([
+            (
+                "local".to_string(),
+                Some(std::time::Duration::from_millis(40)),
+            ),
+            (
+                "iran".to_string(),
+                Some(std::time::Duration::from_millis(1)),
+            ),
+            (
+                "germany".to_string(),
+                Some(std::time::Duration::from_millis(20)),
+            ),
+        ]);
+        pipeline.record_probe_times(timings, Some("DE".to_string()));
+        let resolved = pipeline
+            .resolve_with_route(
+                &question("a.routed.example"),
+                &upstream,
+                1,
+                Some(RouteDisposition::Direct),
+            )
+            .expect("local slot respects measured region");
+        assert_eq!(resolved.server.as_deref(), Some("germany"));
+        assert_eq!(
+            pipeline
+                .fastest_server(RouteDisposition::Direct, 1)
+                .map(|server| server.tag.as_str()),
+            Some("germany")
+        );
+        assert!(matches!(
+            pipeline.resolve_with_route(
+                &question("b.routed.example"),
+                &upstream,
+                1,
+                Some(RouteDisposition::Blocked)
+            ),
+            Err(DnsError::Blocked { .. })
+        ));
+        assert_eq!(*upstream.queried.lock().expect("queries"), ["germany"]);
     }
 
     fn split_pipeline() -> Pipeline {

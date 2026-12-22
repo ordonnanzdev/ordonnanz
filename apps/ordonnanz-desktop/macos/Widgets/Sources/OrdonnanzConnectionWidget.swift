@@ -8,6 +8,9 @@ import WidgetKit
 struct ConnectionEntry: TimelineEntry {
     let date: Date
     let snapshot: SurfaceSnapshot
+    var picker: GroupPickerPage? = nil
+
+    var refreshWindow: ClosedRange<Date> { snapshot.refreshWindow(from: date) }
 }
 
 struct ConnectionProvider: TimelineProvider {
@@ -17,16 +20,17 @@ struct ConnectionProvider: TimelineProvider {
 
     func getSnapshot(in context: Context, completion: @escaping (ConnectionEntry) -> Void) {
         let snapshot = context.isPreview ? SurfaceSnapshot.preview : NativeSurfaceStore.loadSnapshot()
-        completion(ConnectionEntry(date: Date(), snapshot: snapshot))
+        let picker = context.family == .systemSmall && !context.isPreview
+            ? NativeSurfaceStore.groupPicker(snapshot) : nil
+        completion(ConnectionEntry(date: Date(), snapshot: snapshot, picker: picker))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ConnectionEntry>) -> Void) {
         let now = Date()
         let snapshot = NativeSurfaceStore.loadSnapshot(now: now)
-        let entry = ConnectionEntry(date: now, snapshot: snapshot)
-        let minutes = min(60, max(5, snapshot.refreshMinutes))
-        let next = now.addingTimeInterval(Double(minutes) * 60)
-        completion(Timeline(entries: [entry], policy: .after(next)))
+        let picker = context.family == .systemSmall ? NativeSurfaceStore.groupPicker(snapshot) : nil
+        let entry = ConnectionEntry(date: now, snapshot: snapshot, picker: picker)
+        completion(Timeline(entries: [entry], policy: .after(entry.refreshWindow.upperBound)))
     }
 }
 
@@ -62,11 +66,82 @@ struct OrdonnanzConnectionWidgetView: View {
             case .systemLarge:
                 largeContent
             default:
-                smallContent
+                if let picker = entry.picker, picker.page >= 0 {
+                    pickerList(picker)
+                } else {
+                    smallContent
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .widgetURL(deepLink)
+    }
+
+    private func pickerList(_ picker: GroupPickerPage) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                if picker.group != nil {
+                    Button(intent: BrowseGroupIntent(page: 0)) {
+                        Image(systemName: "chevron.backward").frame(width: 18, height: 19)
+                    }
+                    .accessibilityLabel(NativeSurfaceCopy.group)
+                }
+                Text(picker.group ?? NativeSurfaceCopy.group)
+                    .fontWeight(.semibold)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+                Button(intent: BrowseGroupIntent(page: -1)) {
+                    Image(systemName: "xmark").frame(width: 19, height: 19)
+                }
+                .accessibilityLabel(NativeSurfaceCopy.close)
+            }
+            .foregroundStyle(WidgetPalette.accent)
+            ForEach(picker.rows, id: \.self) { name in
+                let intent = picker.group == nil
+                    ? BrowseGroupIntent(group: name)
+                    : BrowseGroupIntent(group: picker.group, profile: name)
+                Button(intent: intent) {
+                    HStack(spacing: 4) {
+                        if picker.group == nil {
+                            Image(systemName: "folder").foregroundStyle(WidgetPalette.accent)
+                        }
+                        Text(name).truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        if picker.group == nil {
+                            Image(systemName: "chevron.forward").foregroundStyle(WidgetPalette.muted)
+                        } else if name == snapshot.selectedProfile {
+                            Image(systemName: "checkmark").foregroundStyle(WidgetPalette.accent)
+                        }
+                    }
+                    .padding(.horizontal, 5)
+                    .frame(maxWidth: .infinity, minHeight: 19)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(WidgetPalette.surface))
+                }
+                .help(name)
+            }
+            Spacer(minLength: 0)
+            if picker.pages > 1 {
+                HStack {
+                    Button(intent: BrowseGroupIntent(group: picker.group, page: max(0, picker.page - 1))) {
+                        Image(systemName: "chevron.backward").frame(width: 24, height: 18)
+                    }
+                    .disabled(picker.page == 0)
+                    .accessibilityLabel(NativeSurfaceCopy.previousPage)
+                    Spacer(minLength: 0)
+                    Text("\(picker.page + 1) / \(picker.pages)").monospacedDigit()
+                    Spacer(minLength: 0)
+                    Button(intent: BrowseGroupIntent(group: picker.group, page: picker.page + 1)) {
+                        Image(systemName: "chevron.forward").frame(width: 24, height: 18)
+                    }
+                    .disabled(picker.page + 1 == picker.pages)
+                    .accessibilityLabel(NativeSurfaceCopy.nextPage)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 11, weight: .medium, design: .rounded))
+        .lineLimit(1)
+        .foregroundStyle(WidgetPalette.text)
     }
 
     private var smallContent: some View {
@@ -74,6 +149,7 @@ struct OrdonnanzConnectionWidgetView: View {
             HStack(alignment: .center, spacing: 4) {
                 header
                 Spacer(minLength: 2)
+                refreshButton
                 WidgetCornerIcon(snapshot: snapshot, size: 22)
             }
             Spacer(minLength: 0)
@@ -94,8 +170,16 @@ struct OrdonnanzConnectionWidgetView: View {
                     trafficMetric("arrow.down", snapshot.bytesDown, label: NativeSurfaceCopy.download)
                 }
             }
-            if snapshot.hasTimestamp {
-                updatedLabel(fontSize: 9)
+            HStack(spacing: 4) {
+                if snapshot.hasTimestamp {
+                    Text(snapshot.updatedAt, style: .relative)
+                        .font(.system(size: 9))
+                        .foregroundStyle(WidgetPalette.muted)
+                        .lineLimit(1)
+                        .accessibilityLabel(NativeSurfaceCopy.updated)
+                }
+                Spacer(minLength: 0)
+                countdown(compact: true)
             }
             smallActions
         }
@@ -104,7 +188,7 @@ struct OrdonnanzConnectionWidgetView: View {
 
     private var mediumContent: some View {
         HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 header
                 if snapshot.hasTimestamp {
                     updatedLabel(fontSize: 9)
@@ -141,7 +225,9 @@ struct OrdonnanzConnectionWidgetView: View {
             .frame(maxWidth: 118, alignment: .leading)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
+                    countdown(compact: false)
                     Spacer(minLength: 0)
+                    refreshButton
                     WidgetCornerIcon(snapshot: snapshot, size: 22)
                 }
                 profilePicker(maxProfiles: 10, columns: 2, fontSize: 8.5)
@@ -159,6 +245,8 @@ struct OrdonnanzConnectionWidgetView: View {
                 if snapshot.hasTimestamp {
                     updatedLabel(fontSize: 10)
                 }
+                countdown(compact: false)
+                refreshButton
                 WidgetCornerIcon(snapshot: snapshot, size: 30)
             }
             HStack(alignment: .top, spacing: 12) {
@@ -204,6 +292,40 @@ struct OrdonnanzConnectionWidgetView: View {
             }
         }
         .padding(2)
+    }
+
+    private var refreshButton: some View {
+        Button(intent: RefreshStatusIntent()) {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(WidgetPalette.text)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(WidgetPalette.surface))
+                .overlay(Circle().stroke(WidgetPalette.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(NativeSurfaceCopy.refresh)
+        .help(NativeSurfaceCopy.refresh)
+    }
+
+    private func countdown(compact: Bool) -> some View {
+        HStack(spacing: 3) {
+            if compact {
+                Image(systemName: "timer")
+            } else {
+                Text(NativeSurfaceCopy.nextCheck)
+                    .minimumScaleFactor(0.75)
+            }
+            Text(timerInterval: entry.refreshWindow, countsDown: true, showsHours: false)
+                .monospacedDigit()
+                .frame(width: 34)
+                .multilineTextAlignment(.trailing)
+        }
+        .font(.system(size: compact ? 9 : 10, weight: .medium))
+        .foregroundStyle(WidgetPalette.muted)
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+        .help(NativeSurfaceCopy.nextCheck)
     }
 
     private var header: some View {
@@ -280,16 +402,9 @@ struct OrdonnanzConnectionWidgetView: View {
 
     @ViewBuilder
     private func profilePicker(maxProfiles: Int, columns: Int, fontSize: CGFloat) -> some View {
-        if snapshot.isStaleOrUnavailable {
-            Text(NativeSurfaceCopy.staleHint)
-                .font(.system(size: fontSize, weight: .medium))
-                .foregroundStyle(WidgetPalette.muted)
-                .lineLimit(2)
-        } else if !snapshot.allowActions {
-            Text(NativeSurfaceCopy.manageInApp)
-                .font(.system(size: fontSize, weight: .medium))
-                .foregroundStyle(WidgetPalette.muted)
-                .lineLimit(2)
+        if snapshot.isStaleOrUnavailable || !snapshot.allowActions {
+            // The action column already shows the recovery hint.
+            EmptyView()
         } else if !snapshot.showProfileName {
             Text(NativeSurfaceCopy.manageInApp)
                 .font(.system(size: fontSize, weight: .medium))
@@ -325,7 +440,7 @@ struct OrdonnanzConnectionWidgetView: View {
         let rows = stride(from: 0, to: profiles.count, by: columns).map { start in
             Array(profiles[start..<min(start + columns, profiles.count)])
         }
-        return VStack(alignment: .leading, spacing: 3) {
+        return VStack(alignment: .leading, spacing: family == .systemMedium ? 1 : 3) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 HStack(spacing: 4) {
                     ForEach(row, id: \.self) { name in
@@ -377,6 +492,23 @@ struct OrdonnanzConnectionWidgetView: View {
     private var smallActions: some View {
         if snapshot.isStaleOrUnavailable || !snapshot.allowActions {
             compactHint
+        } else if entry.picker != nil {
+            HStack(spacing: 5) {
+                Button(intent: BrowseGroupIntent(page: 0)) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                        Text(NativeSurfaceCopy.group)
+                        Image(systemName: "chevron.down")
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 22)
+                    .foregroundStyle(WidgetPalette.text)
+                    .background(Capsule().fill(WidgetPalette.surface))
+                }
+                .buttonStyle(.plain)
+                primaryToggleButton(compact: true, iconOnly: true)
+                    .help(snapshot.isConnected ? NativeSurfaceCopy.disconnect : NativeSurfaceCopy.connect)
+            }
         } else {
             primaryToggleButton(compact: true)
         }
@@ -394,11 +526,11 @@ struct OrdonnanzConnectionWidgetView: View {
     }
 
     @ViewBuilder
-    private func primaryToggleButton(compact: Bool) -> some View {
+    private func primaryToggleButton(compact: Bool, iconOnly: Bool = false) -> some View {
         if snapshot.isConnected {
             Button(intent: DisconnectConnectionIntent()) {
                 if compact {
-                    compactButtonLabel("power", title: NativeSurfaceCopy.disconnect)
+                    compactButtonLabel("power", title: iconOnly ? nil : NativeSurfaceCopy.disconnect)
                 } else {
                     widgetButtonLabel(NativeSurfaceCopy.disconnect, systemImage: "power")
                 }
@@ -408,7 +540,7 @@ struct OrdonnanzConnectionWidgetView: View {
         } else {
             Button(intent: ConnectConnectionIntent()) {
                 if compact {
-                    compactButtonLabel("power", title: NativeSurfaceCopy.connect)
+                    compactButtonLabel("power", title: iconOnly ? nil : NativeSurfaceCopy.connect)
                 } else {
                     widgetButtonLabel(NativeSurfaceCopy.connect, systemImage: "power")
                 }

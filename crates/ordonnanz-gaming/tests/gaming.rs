@@ -782,6 +782,35 @@ fn linux_pause_crash_recovers_previous_state() {
     assert!(begin_pause(&control, &store, &[PauseTarget::Launcher], 0, 15).is_err());
 }
 
+// Companion test invoked in a separate console-subsystem process by the
+// runner test below. A normal test launch may itself have a console.
+#[cfg(windows)]
+#[test]
+fn windows_report_console_attachment() {
+    let attached = std::fs::OpenOptions::new()
+        .write(true)
+        .open(r"\\.\CONOUT$")
+        .is_ok();
+    println!("console attached = {attached}");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_background_command_has_no_console_and_returns_output() {
+    let output = SystemPauseRunner
+        .run(
+            std::env::current_exe().unwrap().to_str().unwrap(),
+            &[
+                "--exact".into(),
+                "windows_report_console_attachment".into(),
+                "--nocapture".into(),
+            ],
+            None,
+        )
+        .unwrap();
+    assert!(output.contains("console attached = false"));
+}
+
 #[test]
 fn windows_pause_failure_rolls_back_and_verifies_restore() {
     let state = Arc::new(Mutex::new(RunnerState {

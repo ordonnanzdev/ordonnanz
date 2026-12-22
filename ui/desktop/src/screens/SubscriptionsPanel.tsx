@@ -25,6 +25,7 @@ import { describeFailure } from "./SettingsScreen";
 
 export interface SubscriptionsPanelProps {
   initial?: SubscriptionListResponse;
+  initialUrl?: string;
   defaultAllowPrivate?: boolean;
   onProfilesChanged?: (group?: string) => void | Promise<void>;
   mode?: "all" | "add" | "group";
@@ -123,6 +124,7 @@ const SubscriptionCard = ({
 
 export const SubscriptionsPanel = ({
   initial,
+  initialUrl = "",
   defaultAllowPrivate = false,
   onProfilesChanged,
   mode = "all",
@@ -135,7 +137,7 @@ export const SubscriptionsPanel = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(initialUrl);
   const [interval, setIntervalSecs] = useState(3600);
   const [allowPrivate, setAllowPrivate] = useState(defaultAllowPrivate);
   const [enabled, setEnabled] = useState(true);
@@ -269,7 +271,7 @@ export const SubscriptionsPanel = ({
         ? "Leave Provider URL blank to keep the current link."
         : "A new subscription creates its own group and fetches profiles from the provider."}</p>
       <div className="settings-fields">
-        <TextField label="Name" shortcut="profiles.subscription-name" value={name} readOnly={editing} maxLength={64} onChange={(event) => setName(event.target.value)} />
+        <TextField label="Name" autoFocus={mode === "add"} shortcut="profiles.subscription-name" value={name} readOnly={editing} maxLength={64} onChange={(event) => setName(event.target.value)} />
         <TextField
           label="Provider URL"
           shortcut="profiles.subscription-url"
@@ -290,13 +292,18 @@ export const SubscriptionsPanel = ({
         />
       </div>
       <div className="settings-fields">
-        <Switch checked={enabled} onChange={setEnabled} label="Auto-update enabled" shortcut="profiles.subscription-auto-update" />
+        <Switch
+          checked={enabled} onChange={setEnabled} showState label="Auto-update"
+          hint="Refresh this subscription automatically at the interval above."
+          shortcut="profiles.subscription-auto-update"
+        />
         <Switch
           checked={allowPrivate}
+          showState
           onChange={setAllowPrivate}
           shortcut="profiles.subscription-allow-private"
-          label="Allow private/loopback destinations"
-          hint="Required only for local test providers; keep off for public providers."
+          label="Allow local subscription servers"
+          hint="Turn on for a provider hosted on this computer or local network. Leave off for public subscriptions."
         />
       </div>
       <div className="settings-fields">
@@ -354,7 +361,7 @@ export const SubscriptionsPanel = ({
       </Panel>}
 
       {mode !== "group" && (
-        <Panel title={mode === "add" ? undefined : "Add subscription"} shortcut="profiles.subscriptions-add">
+        <Panel title={mode === "add" ? undefined : "Add subscription"}>
           {settingsFields}
           <DialogActions dismiss={onClose && <Button disabled={busy} onClick={onClose}>Cancel</Button>}
             actions={<Button variant="primary" shortcut="profiles.subscription-add" loading={busy}

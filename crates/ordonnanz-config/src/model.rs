@@ -276,6 +276,11 @@ pub struct Outbound {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow: Option<String>,
 
+    /// How this VLESS profile carries UDP. If omitted, Vision uses XUDP and ordinary
+    /// VLESS uses length-prefixed datagrams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_encoding: Option<VlessPacketEncoding>,
+
     /// VLESS inner encryption. Use `none` or paste the complete provider value
     /// beginning with `mlkem768x25519plus.native.1rtt.` and including its public key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,6 +297,18 @@ pub struct Outbound {
     /// Unknown fields, preserved on read-modify-write.
     #[serde(flatten)]
     pub extensions: BTreeMap<String, serde_json::Value>,
+}
+
+/// UDP mode for a VLESS profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VlessPacketEncoding {
+    /// Do not send UDP through this profile.
+    Disabled,
+    /// Use the ordinary VLESS UDP association.
+    LengthPrefixed,
+    /// Carry datagrams in a single XUDP Mux session.
+    Xudp,
 }
 
 /// TLS parameters for an outbound.

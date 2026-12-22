@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 ///
 /// On macOS this is a stable per-user system runtime socket so the persistent LaunchDaemon
 /// can own it across app launches and reboots.
-pub fn helper_socket_path(control_socket: &Path) -> PathBuf {
+pub fn helper_socket_path(_control_socket: &Path) -> PathBuf {
     if let Some(value) =
         std::env::var_os("ORDONNANZ_HELPER_SOCKET").filter(|value| !value.is_empty())
     {
@@ -23,11 +23,11 @@ pub fn helper_socket_path(control_socket: &Path) -> PathBuf {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(uid) = current_uid() {
-            return PathBuf::from(format!("/var/run/ordonnanz/helper-{uid}.sock"));
-        }
+        let uid = current_uid();
+        PathBuf::from(format!("/var/run/ordonnanz/helper-{uid}.sock"))
     }
-    control_socket.with_file_name("helper.sock")
+    #[cfg(not(target_os = "macos"))]
+    _control_socket.with_file_name("helper.sock")
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -35,14 +35,11 @@ const HELPER_LABEL_PREFIX: &str = "org.ordonnanz.tun-helper";
 #[cfg(all(target_os = "macos", not(test)))]
 const HELPER_INSTALL_PATH: &str = "/Library/PrivilegedHelperTools/org.ordonnanz.tun-helper";
 
-#[cfg(all(target_os = "macos", not(test)))]
-fn current_uid() -> Option<u32> {
-    use std::process::Command;
-    let output = Command::new("/usr/bin/id").arg("-u").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+#[cfg(target_os = "macos")]
+fn current_uid() -> u32 {
+    // SAFETY: getuid has no arguments or preconditions. Never fall back to a
+    // different helper socket when the system is too busy to launch a process.
+    unsafe { libc::getuid() }
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -154,12 +151,36 @@ fn helper_installed_current(
         && plist.contains(&format!("<string>{uid}</string>"))
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
-pub fn ensure_helper_running(socket_path: &Path) -> Result<(), String> {
+#[cfg(any(target_os = "macos", test))]
+fn allow_setup(explicit: bool, plist_missing: bool, socket_missing: bool) -> bool {
+    explicit || (plist_missing && socket_missing)
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_helper(socket_path: &Path, timeout: std::time::Duration) -> bool {
     use std::os::unix::net::UnixStream;
-    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    let deadline = Instant::now() + timeout;
+    loop {
+        if UnixStream::connect(socket_path).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Reuse the installed service. Only first setup or explicit repair may elevate.
+#[cfg(all(target_os = "macos", not(test)))]
+pub fn ensure_helper_running(socket_path: &Path, explicit: bool) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SETUP.lock().map_err(|_| "TUN helper setup unavailable")?;
     let executable = std::env::current_exe()
         .map_err(|_| "cannot locate the desktop app executable".to_string())?;
     let bundle_helper = executable
@@ -172,7 +193,7 @@ pub fn ensure_helper_running(socket_path: &Path) -> Result<(), String> {
                 .to_string(),
         );
     }
-    let uid = current_uid().ok_or_else(|| "cannot determine the current user id".to_string())?;
+    let uid = current_uid();
     let stable_helper = HELPER_INSTALL_PATH;
     let label = helper_label(uid);
     let plist_path = helper_plist_path(uid);
@@ -180,8 +201,7 @@ pub fn ensure_helper_running(socket_path: &Path) -> Result<(), String> {
     let socket_text = socket_path.to_string_lossy();
     let bundle_text = bundle_helper.to_string_lossy();
 
-    if UnixStream::connect(socket_path).is_ok()
-        && helper_installed_current(
+    if helper_installed_current(
             &bundle_helper,
             stable_helper,
             &plist_path,
@@ -189,8 +209,23 @@ pub fn ensure_helper_running(socket_path: &Path) -> Result<(), String> {
             &socket_text,
             uid,
         )
+        // launchd may still be recreating the socket. A failed connection
+        // alone is never permission to unload the running network service.
+        && wait_for_helper(socket_path, Duration::from_secs(5))
     {
         return Ok(());
+    }
+
+    let missing = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if !allow_setup(
+        explicit,
+        missing(Path::new(&plist_path)),
+        missing(socket_path),
+    ) {
+        return Err("The installed TUN helper is not ready or needs an update. Retry, or use Permissions → Install TUN helper once while disconnected.".into());
     }
 
     let plist = launch_daemon_plist(&label, stable_helper, &socket_text, uid, &log_path);
@@ -225,12 +260,8 @@ pub fn ensure_helper_running(socket_path: &Path) -> Result<(), String> {
             }
         });
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if UnixStream::connect(socket_path).is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    if wait_for_helper(socket_path, Duration::from_secs(10)) {
+        return Ok(());
     }
     let detail = redacted_helper_log(Path::new(&log_path), socket_path);
     Err(match detail {
@@ -314,12 +345,7 @@ pub fn open_local_network_settings() -> Result<(), String> {
 }
 
 #[cfg(all(target_os = "macos", test))]
-fn current_uid() -> Option<u32> {
-    None
-}
-
-#[cfg(all(target_os = "macos", test))]
-pub fn ensure_helper_running(_socket_path: &Path) -> Result<(), String> {
+pub fn ensure_helper_running(_socket_path: &Path, _explicit: bool) -> Result<(), String> {
     Ok(())
 }
 
@@ -332,7 +358,7 @@ pub fn open_local_network_settings() -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn ensure_helper_running(_socket_path: &Path) -> Result<(), String> {
+pub fn ensure_helper_running(_socket_path: &Path, _explicit: bool) -> Result<(), String> {
     Ok(())
 }
 
@@ -352,4 +378,48 @@ fn shell_quote(value: &str) -> String {
 #[cfg(all(target_os = "macos", not(test)))]
 fn apple_script_quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_never_reinstalls_an_existing_helper_on_probe_failure() {
+        for (plist_missing, socket_missing) in [(false, false), (false, true), (true, false)] {
+            assert!(!allow_setup(false, plist_missing, socket_missing));
+            assert!(allow_setup(true, plist_missing, socket_missing));
+        }
+        assert!(allow_setup(false, true, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reconnect_waits_for_launchd_to_restore_the_socket() {
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+        let socket = std::env::temp_dir().join(format!("ord-wait-{}.sock", std::process::id()));
+        assert!(!wait_for_helper(&socket, Duration::ZERO));
+        let path = socket.clone();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            UnixListener::bind(path).unwrap()
+        });
+        assert!(wait_for_helper(&socket, Duration::from_secs(3)));
+        drop(server.join().unwrap());
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn helper_uses_the_same_uid_as_launchd_configuration() {
+        let id = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .unwrap();
+        assert_eq!(
+            current_uid().to_string(),
+            String::from_utf8(id.stdout).unwrap().trim()
+        );
+    }
 }

@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../theme";
 import { UiModeProvider } from "../uiMode";
@@ -19,6 +19,35 @@ const source = `{
 }`;
 
 describe("routing profiles editor", () => {
+  it("describes catalog-only rules by tag in the draft summary", () => {
+    const summary = summarizeRouting(JSON.stringify({ route: { rules: [
+      { geosite: ["geosite-google@ads"], outbound: "reject" },
+      { geoip: ["geoip-phishing"], outbound: "reject" },
+    ] } }));
+    expect(summary?.rules.map(rule => rule.summary)).toEqual(["geosite=geosite-google@ads", "geoip=geoip-phishing"]);
+  });
+
+  it.each(["Windows", "Macintosh", "Linux", "Other"])("shows only relevant recommendations on %s", userAgent => {
+    vi.stubGlobal("navigator", { userAgent });
+    try {
+      const html = renderToStaticMarkup(
+        <ThemeProvider><I18nProvider><RoutingScreen initialSource={source} /></I18nProvider></ThemeProvider>,
+      );
+      expect(html.indexOf("Recommendations")).toBeGreaterThan(html.indexOf("Bypass lists"));
+      expect(html.indexOf("Recommendations")).toBeLessThan(html.indexOf("Routing profile editor"));
+      for (const label of ["Google Ads", "Other ad networks", "App telemetry", "Select all", "Add to draft"]) {
+        expect(html).toContain(label);
+      }
+      expect(html.includes("Windows Update")).toBe(userAgent === "Windows");
+      expect(html.includes("Windows telemetry")).toBe(userAgent === "Windows");
+      expect(html.includes("Apple software downloads")).toBe(userAgent === "Macintosh");
+      expect(html.includes("macOS telemetry")).toBe(userAgent === "Macintosh");
+      expect(html.includes("Linux distribution")).toBe(userAgent === "Linux");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("parses JSONC routing summaries with rules/final/outbounds", () => {
     const summary = summarizeRouting(source);
     expect(summary?.final).toBe("proxy");

@@ -834,6 +834,16 @@ fn throne_link(kind: &str, name: &str, outbound_json: &str) -> Result<String, St
             if let Some(flow) = field_str(&outbound, &["flow"]) {
                 params.push(("flow".to_string(), flow.to_string()));
             }
+            let packet_encoding = match field_str(&outbound, &["network"]) {
+                Some("tcp") => "disabled",
+                Some("udp") => return Err("UDP-only VLESS profiles are not supported".into()),
+                _ => match outbound.get("packet_encoding") {
+                    None | Some(Value::Null) => "xudp",
+                    Some(Value::String(value)) => value,
+                    Some(_) => return Err("invalid VLESS packet encoding".into()),
+                },
+            };
+            params.push(("packetEncoding".into(), packet_encoding.into()));
             let transport = throne_transport(&outbound)?;
             push_transport_query(transport.as_ref(), &mut params);
             Ok(format!(
@@ -1196,7 +1206,24 @@ mod tests {
         assert!(link.contains("pbk=public-key-value"));
         assert!(link.contains("sid=0123"));
         assert!(link.contains("fp=chrome"));
-        assert!(import_share_link(&link).is_ok());
+        assert_eq!(
+            import_share_link(&link)
+                .expect("import VLESS")
+                .config
+                .outbounds[0]
+                .packet_encoding,
+            Some(ordonnanz_config::VlessPacketEncoding::Xudp)
+        );
+        let tcp_only = vless.replace(r#""flow":"xtls-rprx-vision""#, r#""network":"tcp""#);
+        let link = throne_link("vless", "TCP only", &tcp_only).expect("make TCP-only link");
+        assert_eq!(
+            import_share_link(&link)
+                .expect("import VLESS")
+                .config
+                .outbounds[0]
+                .packet_encoding,
+            Some(ordonnanz_config::VlessPacketEncoding::Disabled)
+        );
 
         let trojan = r#"{"type":"trojan","server":"example.com","server_port":443,"password":"secret","tls":{"enabled":true,"server_name":"example.com"},"transport":{"type":"ws","path":"/ws","headers":{"Host":"cdn.example.com"}}}"#;
         let link = throne_link("trojan", "My Trojan", trojan).expect("trojan link");

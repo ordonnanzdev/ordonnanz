@@ -364,7 +364,8 @@ fn served_control_socket_handles_lifecycle_routes_config_and_logs() {
         .resolve_route("cdn.local.example", "tcp", 443)
         .expect("route");
     assert_eq!(direct.outbound, "direct");
-    assert_eq!(direct.rule, Some(0));
+    // The default private-direct policy occupies rule zero.
+    assert_eq!(direct.rule, Some(1));
     assert_eq!(direct.stage, "domain");
     assert_eq!(direct.generation, 1);
     let final_route = client
@@ -378,8 +379,17 @@ fn served_control_socket_handles_lifecycle_routes_config_and_logs() {
 
     let dns = client.dns_status().expect("dns");
     assert_eq!(dns.mode, "captured-local");
-    assert_eq!(dns.servers.len(), 1);
-    assert_eq!(dns.servers[0].tag, "test");
+    assert_eq!(
+        dns.servers.first().map(|server| server.tag.as_str()),
+        Some("test")
+    );
+    let encrypted_servers = ordonnanz_dns::public_encrypted_dns_servers();
+    assert_eq!(dns.servers.len(), 1 + encrypted_servers.len());
+    for (actual, expected) in dns.servers.iter().skip(1).zip(encrypted_servers) {
+        assert_eq!(actual.tag, expected.tag);
+        assert_eq!(actual.address, expected.address);
+        assert_eq!(actual.path, "tunnel");
+    }
     assert_eq!(dns.final_server.as_deref(), Some("test"));
     assert_eq!(dns.generation, 1);
     assert!(dns.udp_dns_available);
@@ -590,6 +600,18 @@ fn served_daemon_nonblocking_up_reports_starting_and_completes_in_background() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+
+    assert!(
+        client
+            .logs(false, None)
+            .expect("connection logs")
+            .iter()
+            .any(|entry| {
+                entry.message.starts_with("connection startup: ")
+                    && entry.message.ends_with(" ms, next=active")
+            }),
+        "the completed startup step is available through the control API"
+    );
 
     assert_api_error(
         client.up(&UpRequest {
@@ -2262,6 +2284,12 @@ fn served_daemon_persists_validates_backs_up_and_restores_typed_settings() {
     desired.connection.tun_tcp_buffer_kib = 32;
     desired.connection.tun_tcp_queue_chunks = 8;
     desired.connection.tun_poll_interval_ms = 20;
+    desired.connection.tun_stream_buffer_mib = 8;
+    desired.connection.tun_adaptive_jitter = false;
+    desired.connection.tun_priority = serde_json::from_str(
+        r#"{"order":"upload_download_playback","strength":"equal","normal_interval":1}"#,
+    )
+    .unwrap();
     desired.connection.ipv6_policy = "block".to_string();
     desired
         .connection
@@ -2881,7 +2909,7 @@ fn served_daemon_streams_status_logs_events_traffic_and_connections() {
     // Logs stream emits entries written after it opened.
     let log_cursor = client.logs(false, None).expect("logs").len();
     let mut log_stream = client
-        .stream_logs(Some(log_cursor), true, 20, Some(2))
+        .stream_logs(Some(log_cursor), true, 20, Some(4))
         .expect("log stream");
     let log_client = client.clone();
     let log_actor = std::thread::spawn(move || {
@@ -2892,19 +2920,26 @@ fn served_daemon_streams_status_logs_events_traffic_and_connections() {
         });
         let _ = log_client.down(&DownRequest { force: Some(true) });
     });
-    let first_log: ordonnanz_control::daemon::LogEntry = log_stream
-        .next_json()
-        .expect("log frame")
-        .expect("log frame");
-    let second_log: ordonnanz_control::daemon::LogEntry = log_stream
-        .next_json()
-        .expect("log frame")
-        .expect("log frame");
+    let mut messages = Vec::new();
+    for _ in 0..4 {
+        let Some(log) = log_stream
+            .next_json::<ordonnanz_control::daemon::LogEntry>()
+            .expect("log frame")
+        else {
+            break;
+        };
+        let activated = log.message.contains("profile `work` activated");
+        messages.push(log.message);
+        if activated {
+            break;
+        }
+    }
     log_actor.join().expect("log actor");
     assert!(
-        first_log.message.contains("profile `work` activated")
-            || second_log.message.contains("profile `work` activated"),
-        "{first_log:?} {second_log:?}"
+        messages
+            .iter()
+            .any(|message| message.contains("profile `work` activated")),
+        "{messages:?}"
     );
 
     // Events stream emits state-change entries with a since cursor.
@@ -3368,6 +3403,7 @@ fn served_daemon_runs_validates_and_cancels_network_test_jobs() {
     let token = "synthetic-test-token";
     let url_job = client
         .create_test(&ordonnanz_control::daemon::TestRequest {
+            network_path: None,
             kind: "url".to_string(),
             url: Some(format!("http://example.com/check?token={token}")),
             timeout_secs: Some(5),
@@ -3431,6 +3467,7 @@ fn served_daemon_runs_validates_and_cancels_network_test_jobs() {
 
     let services = client
         .create_test(&ordonnanz_control::daemon::TestRequest {
+            network_path: None,
             kind: "services".to_string(),
             services: vec!["dns".to_string(), "canary".to_string()],
             ..Default::default()
@@ -3495,6 +3532,7 @@ fn served_daemon_runs_validates_and_cancels_network_test_jobs() {
 
     let running = client
         .create_test(&ordonnanz_control::daemon::TestRequest {
+            network_path: None,
             kind: "url".to_string(),
             url: Some("http://127.0.0.1:9/".to_string()),
             timeout_secs: Some(30),
@@ -3597,13 +3635,14 @@ fn served_daemon_traces_routes_and_queries_the_dns_pipeline() {
         .expect("trace direct rule");
     assert_eq!(trace.generation, 1);
     assert_eq!(trace.outbound, "direct");
-    assert_eq!(trace.rule, Some(0));
+    // The default private-direct policy occupies rule zero.
+    assert_eq!(trace.rule, Some(1));
     assert_eq!(trace.stage, "domain");
     assert!(!trace.final_answer);
     assert!(trace.candidates >= 1);
     assert!(trace.rules_checked >= 1);
     assert!(
-        trace.matches.iter().any(|matched| matched.rule == 0
+        trace.matches.iter().any(|matched| matched.rule == 1
             && matched.outbound == "direct"
             && matched.stage == "domain"
             && matched.result == "hit"),
@@ -4108,6 +4147,15 @@ fn served_daemon_counts_live_local_proxy_traffic_in_status_and_traffic() {
     loop {
         let status = client.status().expect("status");
         if status.bytes_up >= 4 && status.bytes_down >= 4 {
+            let routes = status
+                .session_bytes_by_decision
+                .as_ref()
+                .expect("route totals");
+            assert!(
+                routes.direct.up >= 4 && routes.direct.down >= 4,
+                "{routes:?}"
+            );
+            assert_eq!(routes.proxy, Default::default());
             let pq = status
                 .post_quantum
                 .as_ref()
@@ -4173,6 +4221,14 @@ fn served_daemon_counts_live_local_proxy_traffic_in_status_and_traffic() {
         .expect("down");
     let down_status = client.status().expect("status after down");
     assert!(down_status.post_quantum.is_none());
+    let routes = down_status
+        .session_bytes_by_decision
+        .as_ref()
+        .expect("last session route totals");
+    assert!(
+        routes.direct.up >= 4 && routes.direct.down >= 4,
+        "{routes:?}"
+    );
     let persisted: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(fixture.directory.join("state/daemon-state.json"))
             .expect("persisted state"),
@@ -4218,6 +4274,7 @@ fn served_daemon_counts_live_local_proxy_traffic_in_status_and_traffic() {
         })
         .expect("reconnect direct profile");
     let fresh = client.status().expect("fresh session status");
+    assert_eq!(fresh.session_bytes_by_decision, Some(Default::default()));
     assert_eq!(fresh.bytes_up, 0, "session uploaded resets on each connect");
     assert_eq!(
         fresh.bytes_down, 0,
@@ -4374,6 +4431,7 @@ fn served_daemon_formats_and_atomically_updates_profile_documents() {
 
 #[test]
 fn served_daemon_serves_macos_network_extension_ipc_session_lifecycle() {
+    use ordonnanz_control::daemon::{ProfileTestPath, TestRequest};
     use ordonnanz_platform::ne_ipc::{HEADER_LEN, MessageKind, decode_frame, encode_frame};
     use std::io::{Read as _, Write as _};
 
@@ -4386,14 +4444,16 @@ fn served_daemon_serves_macos_network_extension_ipc_session_lifecycle() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve closed port");
         listener.local_addr().expect("closed port address").port()
     };
-    std::fs::write(
-        profiles.join("work.ordn"),
-        profile_text(true).replace(
-            "\"server_port\": 9",
-            &format!("\"server_port\": {closed_port}"),
-        ),
-    )
-    .expect("profile");
+    let mut profile: serde_json::Value = serde_json::from_str(&profile_text(true)).unwrap();
+    profile["outbounds"][0]["server_port"] = closed_port.into();
+    std::fs::write(profiles.join("work.ordn"), profile.to_string()).expect("profile");
+    let mut second = profile["outbounds"][0].clone();
+    second["tag"] = "secondary".into();
+    profile["outbounds"].as_array_mut().unwrap().push(second);
+    profile["route"]["rules"].as_array_mut().unwrap().push(
+        serde_json::json!({"outbound": "secondary", "domain_suffix": [".secondary.invalid"]}),
+    );
+    std::fs::write(profiles.join("routed.ordn"), profile.to_string()).expect("routed profile");
     let socket = directory.join("control.sock");
     let ne_socket = directory.join("ne.sock");
     let mut child = Command::new(env!("CARGO_BIN_EXE_ordonnanzd"))
@@ -4489,6 +4549,22 @@ fn served_daemon_serves_macos_network_extension_ipc_session_lifecycle() {
     drop(bad);
     assert_eq!(client.status().expect("status").state, "idle");
 
+    let mut routed = std::os::unix::net::UnixStream::connect(&ne_socket).expect("connect ne");
+    routed
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    routed
+        .write_all(&encode_frame(MessageKind::Start, 1, b"routed").expect("frame"))
+        .expect("start routed profile");
+    let unsupported = read_frame(&mut routed);
+    assert_eq!(unsupported.kind, MessageKind::Error);
+    assert_eq!(
+        unsupported.payload,
+        b"this connection mode cannot activate the profile's outbound routing"
+    );
+    drop(routed);
+    assert_eq!(client.status().expect("status").state, "idle");
+
     // A valid profile sends Ack, activates the daemon session and stops cleanly on Stop.
     let mut good = std::os::unix::net::UnixStream::connect(&ne_socket).expect("connect ne");
     good.set_read_timeout(Some(Duration::from_secs(5)))
@@ -4496,13 +4572,51 @@ fn served_daemon_serves_macos_network_extension_ipc_session_lifecycle() {
     good.write_all(&encode_frame(MessageKind::Start, 1, b"work").expect("frame"))
         .expect("start");
     let ack = read_frame(&mut good);
-    assert_eq!(ack.kind, MessageKind::Ack);
+    assert_eq!(
+        ack.kind,
+        MessageKind::Ack,
+        "{}",
+        String::from_utf8_lossy(&ack.payload)
+    );
     assert_eq!(
         std::str::from_utf8(&ack.payload).expect("ack server IP"),
         "127.0.0.1",
         "Ack carries the resolved outbound server IP for the excluded route"
     );
     assert_eq!(client.status().expect("status").state, "active");
+
+    // Both URL entry points use the prepared exit, whose local port is intentionally closed.
+    for (profile, network_path, expected) in [
+        (
+            Some("work".into()),
+            Some(ProfileTestPath::Vpn),
+            "Profile dial failed. Check the server and profile settings.",
+        ),
+        (
+            None,
+            None,
+            "Profile dial failed. Check the server and profile settings.",
+        ),
+        (
+            Some("work".into()),
+            Some(ProfileTestPath::Direct),
+            "Direct testing is unavailable in this connection mode.",
+        ),
+    ] {
+        let job = client
+            .create_test(&TestRequest {
+                profile,
+                network_path,
+                kind: "url".into(),
+                url: Some("http://check.native-test.invalid/".into()),
+                timeout_secs: Some(2),
+                ..TestRequest::default()
+            })
+            .expect("queue Native VPN test");
+        let outcome = wait_test_terminal(&client, job.id);
+        assert_eq!(outcome.error.as_deref(), Some(expected), "{outcome:?}");
+        assert_eq!(client.status().unwrap().state, "active");
+    }
 
     let dns_query = [0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
     let mut udp_packet = vec![0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0];
@@ -4860,4 +4974,158 @@ fn served_daemon_tests_outbound_server_reachability() {
         "EINVAL",
         64,
     );
+}
+
+#[test]
+fn connected_profile_tests_only_use_the_explicit_network_path() {
+    use ordonnanz_control::daemon::{ImportRequest, ProfileTestPath, TestRequest};
+    use std::io::{BufRead, BufReader, Write};
+
+    let fixture = start_daemon("tpath");
+    let client = DaemonClient::new(fixture.socket.clone());
+    let proxy_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("local proxy port")
+        .local_addr()
+        .expect("address")
+        .port();
+    let mut settings = client.settings().expect("settings").settings;
+    settings.connection.mode = "local-proxy".into();
+    settings.connection.proxy_port = proxy_port;
+    client.update_settings(&settings).expect("proxy mode");
+
+    let active = std::net::TcpListener::bind("127.0.0.1:0").expect("active VPN endpoint");
+    let direct = std::net::TcpListener::bind("127.0.0.1:0").expect("direct test endpoint");
+    let unavailable = std::net::TcpListener::bind("127.0.0.1:0").expect("unused test endpoint");
+    let unavailable_address = unavailable.local_addr().unwrap().to_string();
+    drop(unavailable);
+    for (name, server) in [
+        ("active", active.local_addr().unwrap().to_string()),
+        ("direct-test", direct.local_addr().unwrap().to_string()),
+        ("vpn-test", "nested.invalid:4242".to_string()),
+        ("unavailable", unavailable_address),
+    ] {
+        let result = client
+            .import_profile(&ImportRequest {
+                source: format!("http://{server}"),
+                name: Some(name.into()),
+                group: None,
+            })
+            .expect("import");
+        assert!(result.valid);
+    }
+
+    let read_connect = |socket: std::net::TcpStream, expected: &str| {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).expect("CONNECT request");
+        assert_eq!(line, expected);
+        loop {
+            line.clear();
+            assert!(socket.read_line(&mut line).expect("CONNECT headers") > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        socket
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .expect("CONNECT reply");
+        socket
+    };
+    let reply_to_probe = |mut socket: BufReader<std::net::TcpStream>| {
+        let mut line = String::new();
+        socket.read_line(&mut line).expect("probe");
+        assert_eq!(line, "GET /status HTTP/1.1\r\n");
+        socket
+            .get_mut()
+            .write_all(b"HTTP/1.1 204 Test\r\nContent-Length: 0\r\n\r\n")
+            .expect("probe reply");
+    };
+    let accept = |listener: std::net::TcpListener| {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket
+                        .set_nonblocking(false)
+                        .expect("blocking fixture stream");
+                    break socket;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "test endpoint was not contacted");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("test endpoint accept failed: {error}"),
+            }
+        }
+    };
+    let direct_worker = std::thread::spawn(move || {
+        reply_to_probe(read_connect(
+            accept(direct),
+            "CONNECT check.invalid:80 HTTP/1.1\r\n",
+        ));
+    });
+    let vpn_worker = std::thread::spawn(move || {
+        let outer = read_connect(
+            accept(active.try_clone().unwrap()),
+            "CONNECT nested.invalid:4242 HTTP/1.1\r\n",
+        );
+        assert!(outer.buffer().is_empty());
+        reply_to_probe(read_connect(
+            outer.into_inner(),
+            "CONNECT check.invalid:80 HTTP/1.1\r\n",
+        ));
+        reply_to_probe(read_connect(
+            accept(active),
+            "CONNECT check.invalid:80 HTTP/1.1\r\n",
+        ));
+    });
+    let request = |profile: &str, path| TestRequest {
+        profile: Some(profile.into()),
+        network_path: Some(path),
+        url: Some("http://check.invalid/status".into()),
+        timeout_secs: Some(3),
+        ..TestRequest::default()
+    };
+    assert!(
+        client
+            .create_test(&request("vpn-test", ProfileTestPath::Vpn))
+            .is_err()
+    );
+    let connected = client
+        .up(&UpRequest {
+            profile: Some("active".into()),
+            wait: Some(true),
+        })
+        .expect("active");
+    assert_eq!(connected.state, "active");
+    for (profile, path) in [
+        ("direct-test", ProfileTestPath::Direct),
+        ("vpn-test", ProfileTestPath::Vpn),
+        ("active", ProfileTestPath::Vpn),
+    ] {
+        let queued = client
+            .create_test(&request(profile, path))
+            .expect("queue explicit test");
+        let result = wait_test_terminal(&client, queued.id);
+        assert_eq!(result.status, "pass", "{result:?}");
+        assert_eq!(result.result.unwrap().status_code, Some(204));
+        assert_eq!(client.status().unwrap().profile.as_deref(), Some("active"));
+    }
+    let queued = client
+        .create_test(&request("unavailable", ProfileTestPath::Direct))
+        .expect("queue unreachable direct test");
+    let result = wait_test_terminal(&client, queued.id);
+    assert_eq!(result.status, "fail");
+    assert_eq!(
+        result.error.as_deref(),
+        Some("Could not reach the profile server over direct internet.")
+    );
+    assert_eq!(client.status().unwrap().profile.as_deref(), Some("active"));
+    direct_worker.join().unwrap();
+    vpn_worker.join().unwrap();
 }

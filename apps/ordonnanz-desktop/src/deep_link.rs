@@ -12,6 +12,7 @@ const SCREENS: &[&str] = &[
     "profiles",
     "logs",
     "connections",
+    "gaming",
     "testing",
     "routing",
     "route-tester",

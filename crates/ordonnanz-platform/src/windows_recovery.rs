@@ -52,6 +52,9 @@ pub struct WindowsRecoveryState {
     /// Whether the persistent Windows Filtering Platform guard filters were installed.
     #[serde(default)]
     pub wfp_guard: bool,
+    /// Keep a disconnected guard when recovering the previous tunnel.
+    #[serde(default)]
+    pub kill_switch: bool,
     /// Optional Windows OS bypass prefixes routed outside the tunnel.
     #[serde(default)]
     pub bypass_prefixes: Vec<String>,
@@ -76,6 +79,7 @@ impl WindowsRecoveryState {
             firewall_guard: false,
             firewall_profiles: None,
             wfp_guard: false,
+            kill_switch: false,
             bypass_prefixes: Vec::new(),
             strict_route: false,
         }
@@ -352,6 +356,7 @@ mod tests {
                 ("Public".to_string(), "Allow".to_string()),
             ]),
             wfp_guard: true,
+            kill_switch: true,
             bypass_prefixes: vec!["192.168.0.0/16".to_string()],
             strict_route: true,
         };

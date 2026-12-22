@@ -27,9 +27,26 @@ describe("connection diagnostics", () => {
       { at: 100, kind: "reconnect", detail: "profile=work reason=network changed" },
       { at: 101, kind: "reconnected", detail: "profile=work attempts=1" },
     ];
-    const findings = diagnoseConnection(active, logs, events);
+    const findings = diagnoseConnection({ ...active, since: 99 }, logs, events);
     expect(findings.some((finding) => finding.title === "Tunnel is active")).toBe(true);
     expect(findings.some((finding) => finding.title === "Network change detected")).toBe(true);
+  });
+
+  it("keeps historical reconnect failures out of active findings", () => {
+    const events: EventEntry[] = [
+      { at: 98, kind: "reconnect_failed", detail: "VPN server connection timed out — check helper authorization, macOS route/DNS permissions and network connectivity" },
+      { at: 99, kind: "reconnect_failed", detail: "Tunnel DNS check failed" },
+    ];
+    expect(diagnoseConnection(active, [], events).map((finding) => finding.title)).toEqual(["Tunnel is active"]);
+  });
+
+  it("does not mistake the reconnect hint for a firewall failure", () => {
+    const status = { ...active, state: "error", last_exit_reason:
+      "Tunnel DNS check failed. Check the resolver or increase its timeout — check helper authorization, macOS route/DNS permissions and network connectivity" };
+    const titles = diagnoseConnection(status, [], []).map((finding) => finding.title);
+    expect(titles).toContain("Tunnel DNS check did not get an answer");
+    expect(titles).not.toContain("Route or firewall setup failed");
+    expect(titles).not.toContain("Server connection timed out");
   });
 
   it("explains helper authorization, offline network and server failures", () => {

@@ -54,6 +54,11 @@ export interface TestingScreenProps {
 
 const SERVICE_CHOICES = ["dns", "stun", "canary", "latency", "exit_ip", "services"];
 
+// The daemon keeps its own history. Hide results from this desktop session only.
+let dismissedJobs: ReadonlySet<string> = new Set();
+
+const jobKey = (job: TestJobView) => JSON.stringify([job.id, job.created_at, job.kind]);
+
 export const TestingScreen = ({
   active = true,
   initial,
@@ -63,6 +68,8 @@ export const TestingScreen = ({
 }: TestingScreenProps) => {
   const { t } = useI18n();
   const [jobs, setJobs] = useState<TestJobView[]>(initial?.jobs ?? []);
+  const [dismissed, setDismissed] = useState(dismissedJobs);
+  const visibleJobs = useMemo(() => jobs.filter((job) => !dismissed.has(jobKey(job))), [jobs, dismissed]);
   const [concurrency, setConcurrency] = useState(initial?.concurrency ?? 4);
   const [kind, setKind] = useState("url");
   const [url, setUrl] = useState(defaultUrl);
@@ -111,8 +118,8 @@ export const TestingScreen = ({
   }, [jobs, initial, active]);
 
   const selected = useMemo(
-    () => jobs.find((job) => job.id === selectedId) ?? jobs[jobs.length - 1] ?? null,
-    [jobs, selectedId],
+    () => visibleJobs.find((job) => job.id === selectedId) ?? visibleJobs.at(-1) ?? null,
+    [visibleJobs, selectedId],
   );
 
   const act = async (operation: () => Promise<void>) => {
@@ -153,6 +160,15 @@ export const TestingScreen = ({
       notify(`Cancelled test #${id}.`);
       await refresh();
     });
+
+  const clearFinishedJobs = (candidates: TestJobView[]) => {
+    const next = new Set(dismissedJobs);
+    for (const job of candidates) {
+      if (isTerminalTest(job.status)) next.add(jobKey(job));
+    }
+    dismissedJobs = next;
+    setDismissed(next);
+  };
 
   if (loading) {
     return <Panel title={t("nav.testing")}><p role="status">Loading network tests…</p></Panel>;
@@ -245,8 +261,11 @@ export const TestingScreen = ({
       </Panel>
 
       <div className="testing-layout">
-        <Panel title={`Test jobs (${jobs.length})`} shortcut="testing.jobs" description="Queued, running and finished tests.">
-          {jobs.length === 0 ? (
+        <Panel title={`Test jobs (${visibleJobs.length})`} shortcut="testing.jobs"
+          description="Queued, running and finished tests. Clearing finished jobs removes them from this desktop view."
+          actions={visibleJobs.some((job) => isTerminalTest(job.status)) &&
+            <Button onClick={() => clearFinishedJobs(visibleJobs)}>Clear finished jobs</Button>}>
+          {visibleJobs.length === 0 ? (
             <EmptyState title="No test jobs yet" description="Run a URL, exit IP or service test to inspect results." />
           ) : (
             <div className="log-table-wrap">
@@ -263,7 +282,7 @@ export const TestingScreen = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {jobs.map((job) => (
+                  {visibleJobs.map((job) => (
                     <tr key={job.id} className={job.id === selected?.id ? "profiles-row--selected" : undefined}>
                       <td>
                         <button
@@ -278,10 +297,11 @@ export const TestingScreen = ({
                       <td><StatusBadge status={job.status} /></td>
                       <td><TruncatedText text={outcomeSummary(job)} maxChars={90} /></td>
                       <td>
-                        {!isTerminalTest(job.status) && (
-                          <Button size="sm" disabled={busy} onClick={() => cancelTest(job.id)}>
-                            Cancel
-                          </Button>
+                        {isTerminalTest(job.status) ? (
+                          <Button size="sm" aria-label={`Clear test job #${job.id}`}
+                            onClick={() => clearFinishedJobs([job])}>Clear</Button>
+                        ) : (
+                          <Button size="sm" disabled={busy} onClick={() => cancelTest(job.id)}>Cancel</Button>
                         )}
                       </td>
                     </tr>

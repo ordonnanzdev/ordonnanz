@@ -22,6 +22,8 @@ import { describeFailure } from "./SettingsScreen";
 import { shouldPoll } from "../polling";
 import { formatLogLine, formatLogTime, logSourceLabels, serializeLogs, type LogFormat, type LogsTab, type LogScope } from "./logExport";
 
+import { DiagnosticsExportDialog } from "./DiagnosticsExportDialog";
+
 const LEVEL_ORDER: Record<string, number> = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
 
 export interface LogFilters {
@@ -176,6 +178,7 @@ export const LogsScreen = ({
   const [confirmClear, setConfirmClear] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [exportScope, setExportScope] = useState<LogScope>(initialTab);
   const [exportFormat, setExportFormat] = useState<LogFormat>("txt");
   const [exportFiltered, setExportFiltered] = useState(true);
@@ -479,6 +482,7 @@ export const LogsScreen = ({
               {paused ? "Resume" : "Pause"}
             </Button>
             <Button shortcut="logs.export" onClick={openExport}>Export logs</Button>
+            <Button onClick={() => setDiagnosticsOpen(true)}>Export diagnostics report</Button>
             <CopyButton label="Copy logs" hint="Copy all matching entries from this tab"
               disabled={!matchingSources[tab].length} getText={() => serializeLogs(matchingSources, tab, "txt")} />
             <Button shortcut="logs.clear" variant="danger" onClick={() => setConfirmClear(true)}>
@@ -543,6 +547,7 @@ export const LogsScreen = ({
           onChange={(value) => setTab(value as "logs" | "routing" | "events")}
         />
       </Panel>
+      {diagnosticsOpen && <DiagnosticsExportDialog onClose={() => setDiagnosticsOpen(false)} />}
       <Dialog
         open={exportOpen}
         title="Export logs"

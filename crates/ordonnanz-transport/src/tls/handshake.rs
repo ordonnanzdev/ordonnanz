@@ -941,9 +941,7 @@ pub(super) fn parse_certificate(der: &[u8]) -> Result<ParsedCertificate, TlsErro
         })?;
         CertificatePublicKey::MlDsa65(Box::new(key))
     } else {
-        return Err(TlsError::Certificate(
-            "unsupported server certificate key algorithm".to_string(),
-        ));
+        return Err(TlsError::UnsupportedCertificateKey);
     };
 
     Ok(ParsedCertificate {

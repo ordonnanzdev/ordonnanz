@@ -5,6 +5,7 @@
 //! never turns missing measurements into zeros, and refuses any improvement claim without
 //! a sealed and verified evidence bundle.
 
+pub mod catalog;
 pub mod discovery;
 pub mod evidence;
 pub mod measure;

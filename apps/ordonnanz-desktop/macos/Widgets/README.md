@@ -9,7 +9,8 @@
   in medium/large families (selected profile highlighted; selecting persists the target
   profile and switches when connected) plus quick actions: Connect/Disconnect for the
   selected profile and Open app. Interactive widgets and `containerBackground` require
-  macOS 14.
+  macOS 14. The circular arrow requests the latest status in every size. The
+  countdown uses the timeline's requested refresh date. WidgetKit can delay it.
 - **Control** (macOS 26+): Control Center and menu bar toggle with `ControlWidgetToggle` and
   `SetConnectionIntent`. The type is annotated `@available(macOS 26.0, *)` and included
   conditionally in `WidgetBundle`; the extension deployment target stays macOS 14.0.
@@ -22,12 +23,23 @@
 
 ## Data contract
 
+The small widget opens **Group** and then shows four profiles per page.
+`BrowseGroupIntent` stores only the navigation cursor in `small-picker.json`.
+All small widgets share it. Browsing cannot change the VPN. A profile tap
+checks group membership and queues the existing selection command.
+The worker checks the profile and permissions again before switching.
+
+The host publishes `profile-groups.json` separately from the traffic snapshot.
+It maps nonempty group names to valid profile names, up to 2,048 input rows
+and 256 KiB. Hiding names or disabling widget actions clears the index.
+The regular snapshot stays bounded to 12 names for the medium and large widgets.
+
 The host worker or headless surfaces agent (`apps/ordonnanz-desktop/src/native_surfaces.rs`)
 writes a bounded `status.json` and polls `commands/*.json` inside:
 
 `~/Library/Containers/org.ordonnanz.desktop.widgets/Data/Library/Application Support/org.ordonnanz.desktop/native-surfaces/`
 
-The sandboxed extension resolves the same directory through `NSHomeDirectory()` (an App Group
+The sandboxed extension resolves the same directory through `URL.applicationSupportDirectory` (an App Group
 key `OrdonnanzAppGroup` in Info.plist can switch both sides later when release provisioning
 adds one). The snapshot/command/pending files contain no credentials, UUIDs, keys, subscription URLs,
 packet data or DNS queries. The snapshot also carries bounded session/lifetime byte
@@ -51,7 +63,10 @@ daemon bridge to confirm state before updating the snapshot.
 ## Shared action layer and headless execution
 
 App Intents live in `macos/Shared/Sources/NativeSurfaceActions.swift` and are compiled into
-the widget extension together with `macos/Widgets/Sources/*.swift`. They enqueue one
+the widget extension together with `macos/Widgets/Sources/*.swift`.
+`RefreshStatusIntent` reloads the widget timeline without sending any connection
+command. While active, the worker publishes a snapshot every second. Traffic
+alone does not trigger a WidgetKit reload. Connection intents enqueue one
 bounded command file and throw a user-visible error when the surface snapshot is stale,
 unavailable or actions are disabled, so callers never get a fake success.
 

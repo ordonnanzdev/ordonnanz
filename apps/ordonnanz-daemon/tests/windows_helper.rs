@@ -287,47 +287,6 @@ fn start_daemon(
     process
 }
 
-fn start_probe_dns() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("probe DNS binds");
-    let address = socket.local_addr().expect("probe DNS address");
-    let answer: Ipv4Addr = "203.0.113.53".parse().expect("probe DNS answer");
-    std::thread::spawn(move || {
-        let mut buffer = [0_u8; 512];
-        loop {
-            let Ok((length, peer)) = socket.recv_from(&mut buffer) else {
-                return;
-            };
-            if length < 12 {
-                continue;
-            }
-            let mut cursor = 12;
-            while cursor < length {
-                let label = usize::from(buffer[cursor]);
-                cursor += 1;
-                if label == 0 {
-                    break;
-                }
-                cursor += label;
-            }
-            let question_end = cursor + 4;
-            if question_end > length {
-                continue;
-            }
-            let mut response = Vec::with_capacity(64);
-            response.extend_from_slice(&buffer[0..2]);
-            response.extend_from_slice(&[0x81, 0x80, 0x00, 0x01, 0x00, 0x01]);
-            response.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-            response.extend_from_slice(&buffer[12..question_end]);
-            response.extend_from_slice(&[
-                0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
-            ]);
-            response.extend_from_slice(&answer.octets());
-            let _ = socket.send_to(&response, peer);
-        }
-    });
-    address
-}
-
 fn start_probe_stun() -> SocketAddr {
     const MAGIC_COOKIE: u32 = 0x2112_A442;
     let socket = UdpSocket::bind("127.0.0.1:0").expect("probe STUN binds");
@@ -589,10 +548,13 @@ fn profile_text(mock: SocketAddr, dns_upstream: SocketAddr) -> String {
     )
 }
 
-fn probe_arguments(dns_probe: SocketAddr, stun: SocketAddr, canary: &str) -> Vec<String> {
+fn probe_arguments(stun: SocketAddr, canary: &str) -> Vec<String> {
     vec![
         "--probe-dns".to_string(),
-        dns_probe.to_string(),
+        // Match the desktop's raw port-53 probe shape without contacting a real service.
+        "192.0.2.53:53".to_string(),
+        "--canary-domain".to_string(),
+        "canary.example".to_string(),
         "--probe-stun".to_string(),
         stun.to_string(),
         "--probe-canary".to_string(),
@@ -649,10 +611,9 @@ fn windows_tun_session_carries_flows_observes_ledger_and_restores_host_state() {
     let mock = start_mock_vless();
     let answer: Ipv4Addr = "192.0.2.55".parse().expect("fixture answer");
     let (dns_upstream, dns_hits) = start_mock_dns(answer);
-    let probe_dns = start_probe_dns();
     let stun = start_probe_stun();
     let profile = profile_text(mock, dns_upstream);
-    let probes = probe_arguments(probe_dns, stun, "192.0.2.1:4444");
+    let probes = probe_arguments(stun, "192.0.2.1:4444");
     let mut daemon = start_daemon("main", &helper.pipe, &profile, &probes, "6");
     let client = DaemonClient::new(PathBuf::from(&daemon.pipe));
 
@@ -682,6 +643,10 @@ fn windows_tun_session_carries_flows_observes_ledger_and_restores_host_state() {
         })
         .unwrap_or_else(|error| panic!("up failed: {error}\n{}", daemon.logs()));
     assert_eq!(status.state, "active", "probes passed before activation");
+    assert!(
+        dns_hits.load(Ordering::SeqCst) > 0,
+        "startup DNS used the profile resolver despite the external port-53 probe target"
+    );
     let active_state = host_state();
     assert!(
         active_state.contains("adapter=True;route=True;v6=True;addr=True"),
@@ -890,11 +855,10 @@ fn windows_probe_failure_is_not_reported_active_and_restores_host_state() {
     let mock = start_mock_vless();
     let answer: Ipv4Addr = "192.0.2.56".parse().expect("fixture answer");
     let (dns_upstream, _dns_hits) = start_mock_dns(answer);
-    let probe_dns = start_probe_dns();
     let stun = start_probe_stun();
     let profile = profile_text(mock, dns_upstream);
     // A closed loopback port makes the canary probe fail deterministically.
-    let probes = probe_arguments(probe_dns, stun, "127.0.0.1:9");
+    let probes = probe_arguments(stun, "127.0.0.1:9");
     let daemon = start_daemon("fail", &helper.pipe, &profile, &probes, "3");
     let client = DaemonClient::new(PathBuf::from(&daemon.pipe));
     let result = client.up(&UpRequest {

@@ -198,6 +198,14 @@ export const TLS_FINGERPRINT_OPTIONS: ProfileFieldOption[] = [
 export const VLESS_FLOW_OPTIONS: ProfileFieldOption[] = [
   { value: "", label: "None (plain stream)", description: "No Vision flow; use this for XHTTP and most profiles." },
   { value: "xtls-rprx-vision", label: "Vision (xtls-rprx-vision)", description: "Requires raw TCP transport and a server that supports Vision." },
+  { value: "xtls-rprx-vision-udp443", label: "Vision with UDP port 443", description: "Allows traffic such as QUIC when the server also permits it." },
+];
+
+const VLESS_PACKET_ENCODINGS: ProfileFieldOption[] = [
+  { value: "", label: "Automatic", description: "Uses XUDP for Vision and ordinary UDP forwarding for other VLESS profiles." },
+  { value: "xudp", label: "XUDP", description: "Carries UDP when your server supports XUDP." },
+  { value: "length-prefixed", label: "Ordinary VLESS UDP", description: "Use for servers that expect a standard VLESS UDP association." },
+  { value: "disabled", label: "Disabled", description: "Use this profile for TCP traffic only." },
 ];
 
 export const SHADOWSOCKS_METHOD_OPTIONS: ProfileFieldOption[] = [
@@ -375,7 +383,7 @@ export const outboundBaseFields = (): ProfileFieldMeta[] => [
 ];
 
 const PROTOCOL_FIELD_KEYS: Record<string, string[]> = {
-  vless: ["uuid", "flow", "encryption"],
+  vless: ["uuid", "flow", "packet_encoding", "encryption"],
   vmess: ["uuid", "encryption"],
   trojan: ["password"],
   shadowsocks: ["method", "password"],
@@ -414,6 +422,7 @@ export const protocolFields = (kind: string, outbound: JsonObject): ProfileField
       return [
         field("uuid", "UUID", "VLESS user ID from your provider. Treat it like a password.", "password", { ltr: true, placeholder: "00112233-4455-6677-8899-aabbccddeeff" }),
         field("flow", "Flow", "VLESS flow option. Choose Vision only when your server requires it and the transport is raw TCP; otherwise keep it off.", "select", { options: VLESS_FLOW_OPTIONS }),
+        field("packet_encoding", "UDP forwarding", "Keep Automatic unless your provider specifies a UDP mode. A server may restrict UDP even when the profile allows it.", "select", { options: VLESS_PACKET_ENCODINGS }),
         field("encryption", "VLESS Encryption", "Leave this blank unless your provider gives you a native 1-RTT value. Paste the entire value, including the public key, and leave Flow unset.", "text", { ltr: true, placeholder: "mlkem768x25519plus.native.1rtt.…" }),
       ];
     case "vmess":
@@ -476,9 +485,12 @@ export const tlsFields = (outbound: JsonObject): ProfileFieldMeta[] => {
     ),
   ];
   if (mode === "none") return fields;
+  const fingerprintOptions = outbound.type === "vless"
+    ? [...TLS_FINGERPRINT_OPTIONS, { value: "random", label: "Random browser", description: "The core picks a supported browser profile and reuses it until restart." }]
+    : TLS_FINGERPRINT_OPTIONS;
   fields.push(
     field("server_name", "SNI / server name", "Server name sent during the TLS handshake and used for certificate checks. Required for TLS and REALITY.", "text", { ltr: true, placeholder: "dl.google.com" }),
-    field("fingerprint", "TLS fingerprint", "Browser-like handshake shape. Match your provider's recommendation; Chrome is most common.", "select", { options: TLS_FINGERPRINT_OPTIONS }),
+    field("fingerprint", "TLS fingerprint", "Browser-like handshake shape. Match your provider's recommendation; Chrome is most common.", "select", { options: fingerprintOptions }),
   );
   if (mode === "reality") {
     fields.push(

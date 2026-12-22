@@ -1,8 +1,8 @@
-import { Fragment, useState } from "react";
+import { Fragment } from "react";
 import { Badge, Button, StatusBadge } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
 import { ActionPopover } from "../components/ActionPopover";
-import { routingApi, type OutboundTestResponse } from "../daemonApi";
+import { clearOutboundTest, outboundTestKey, runOutboundTest, useOutboundTests } from "../outboundTests";
 import {
   OUTBOUND_KIND_OPTIONS,
   readOutboundFieldValue,
@@ -17,12 +17,6 @@ import {
   routingOutbounds,
   routingGroupsUsingOutbound,
 } from "../routingConfig";
-import { describeFailure } from "./SettingsScreen";
-
-interface RowTestState {
-  result?: OutboundTestResponse;
-  error?: string;
-}
 
 const TLS_LABELS: Record<string, string> = {
   none: "No TLS",
@@ -63,35 +57,8 @@ export const RoutingOutboundsTable = ({
   onEdit,
   onChange,
 }: RoutingOutboundsTableProps) => {
-  const [testingKey, setTestingKey] = useState<string | null>(null);
-  const [tests, setTests] = useState<Record<string, RowTestState>>({});
+  const tests = useOutboundTests();
   const outbounds = routingOutbounds(config);
-
-  const testOutbound = async (outbound: JsonObject, key: string) => {
-    const server = readString(outbound.server).trim();
-    const port = Number(readOutboundFieldValue(outbound, "server_port").trim());
-    if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
-      setTests((current) => ({
-        ...current,
-        [key]: { error: "Set a server address and port between 1 and 65535 before testing." },
-      }));
-      return;
-    }
-    setTestingKey(key);
-    setTests((current) => {
-      const next = { ...current };
-      delete next[key];
-      return next;
-    });
-    try {
-      const result = await routingApi.testOutbound({ server, port, timeout_secs: 5 });
-      setTests((current) => ({ ...current, [key]: { result } }));
-    } catch (failure) {
-      setTests((current) => ({ ...current, [key]: { error: describeFailure(failure) } }));
-    } finally {
-      setTestingKey((current) => (current === key ? null : current));
-    }
-  };
 
   return (
     <div
@@ -121,11 +88,11 @@ export const RoutingOutboundsTable = ({
             const usage = routingOutboundUsage(config, tag);
             const groups = routingGroupsUsingOutbound(config, tag);
             const key = String(index) + ":" + tag;
-            const rowTest = tests[key];
             const serverAddress = readString(outbound.server).trim();
-            const portText = readOutboundFieldValue(outbound, "server_port").trim();
-            const canTest = Boolean(serverAddress) && Number(portText) >= 1 && Number(portText) <= 65535;
-            const busy = testingKey === key;
+            const port = Number(readOutboundFieldValue(outbound, "server_port").trim());
+            const canTest = Boolean(serverAddress) && Number.isInteger(port) && port >= 1 && port <= 65535;
+            const rowTest = canTest ? tests.get(outboundTestKey(serverAddress, port)) : undefined;
+            const busy = rowTest?.running === true;
             const shownRules = usage.ruleIndexes.slice(0, 4);
             return (
               <Fragment key={key}>
@@ -180,10 +147,13 @@ export const RoutingOutboundsTable = ({
                         loading={busy}
                         disabled={disabled || busy || !canTest}
                         aria-label={"Test outbound " + (tag || String(index + 1))}
-                        onClick={() => void testOutbound(outbound, key)}
+                        onClick={() => void runOutboundTest(serverAddress, port)}
                       >
                         Test
                       </Button>
+                      {rowTest && !busy && <Button size="sm"
+                        aria-label={"Clear test result for outbound " + (tag || String(index + 1))}
+                        onClick={() => clearOutboundTest(serverAddress, port)}>Clear test result</Button>}
                       <Button
                         size="sm"
                         variant="danger"
@@ -197,20 +167,20 @@ export const RoutingOutboundsTable = ({
                     </ActionPopover>
                   </td>
                 </tr>
-                {(busy || rowTest) && (
+                {rowTest && (
                   <tr className="routing-outbound-test-row" data-outbound-test-index={index}>
                     <td colSpan={6}>
                       <div
                         className="routing-outbound-test"
                         role="status"
                         aria-live="polite"
-                        data-status={busy ? "pending" : rowTest?.error ? "error" : rowTest?.result?.status ?? "pending"}
+                        data-status={busy ? "pending" : rowTest.error ? "error" : rowTest.result?.status ?? "pending"}
                       >
                         {busy ? (
-                          <span>Testing server {serverAddress || "address"}:{portText || "port"} from the daemon…</span>
-                        ) : rowTest?.error ? (
+                          <span>Testing server <bdi>{serverAddress}:{port}</bdi> in the background…</span>
+                        ) : rowTest.error ? (
                           <span className="routing-field-error">{rowTest.error}</span>
-                        ) : rowTest?.result ? (
+                        ) : rowTest.result ? (
                           <>
                             <StatusBadge status={rowTest.result.status === "reachable" ? "Reachable" : "Failed"} />
                             <span dir="ltr">

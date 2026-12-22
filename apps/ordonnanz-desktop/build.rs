@@ -27,6 +27,7 @@ fn build_network_extension_bridge() {
         Err(error) => panic!("cannot read CARGO_MANIFEST_DIR: {error}"),
     };
     let sources = [
+        "macos/DockVisibility.swift",
         "macos/NetworkExtension/TunnelManager.swift",
         "macos/NetworkExtension/NetworkExtensionIPC.swift",
         "macos/NetworkExtension/NetworkExtensionBridge.swift",
@@ -201,6 +202,8 @@ fn verify_widget_actions(metadata: &Path) {
         "DisconnectConnectionIntent",
         "ToggleConnectionIntent",
         "SelectProfileIntent",
+        "RefreshStatusIntent",
+        "BrowseGroupIntent",
         "SetConnectionIntent",
     ] {
         let identifier = command_stdout(

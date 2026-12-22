@@ -1,13 +1,22 @@
 //! Single-instance activation for the desktop launcher.
 //!
-//! Invariants: the primary desktop process owns the owner-only `desktop.sock`
-//! beside the control socket; a second launcher invocation sends `show` over that socket
-//! and exits without spawning another daemon or window. Stale sockets or non-socket paths
-//! are replaced safely. On non-Unix targets or an unusable runtime directory the process
-//! falls back to a normal launch rather than blocking startup.
+//! A second launch signals the primary to show its window before it starts a core or
+//! webview. Unix uses an owner-only socket beside the control socket. Windows uses an
+//! auto-reset event in the interactive session. Unavailable activation allows normal startup.
+
+/// Result of claiming desktop activation for the configured core.
+pub enum Launch {
+    /// This process owns the activation listener.
+    Primary(ActivationListener),
+    /// The existing desktop was notified and this launcher can exit.
+    Secondary,
+    /// Activation was unavailable and the launcher can start normally.
+    Unavailable,
+}
 
 #[cfg(unix)]
 mod imp {
+    use super::Launch;
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,16 +25,6 @@ mod imp {
 
     const INSTANCE_SOCKET_NAME: &str = "desktop.sock";
     const REQUEST: &[u8] = b"show\n";
-
-    /// Result of claiming the per-user activation socket.
-    pub enum Launch {
-        /// This process is the primary instance and owns the activation listener.
-        Primary(ActivationListener),
-        /// Another instance is already running and was asked to show its window.
-        Secondary,
-        /// The activation socket could not be used; continue as a normal launch.
-        Unavailable,
-    }
 
     /// Bound activation socket owned by the primary desktop process.
     pub struct ActivationListener {
@@ -60,7 +59,7 @@ mod imp {
     }
 
     /// Resolve the activation socket path next to the control socket.
-    pub fn socket_path(control_socket: &Path) -> PathBuf {
+    pub fn endpoint(control_socket: &Path) -> PathBuf {
         control_socket
             .parent()
             .map(|parent| parent.join(INSTANCE_SOCKET_NAME))
@@ -163,4 +162,99 @@ mod imp {
     }
 }
 
-pub use imp::{Launch, claim, cleanup, socket_path};
+#[cfg(windows)]
+mod imp {
+    use super::Launch;
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::path::{Path, PathBuf};
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
+    };
+    use windows::core::PCWSTR;
+
+    /// Keeps the activation event alive until the desktop process exits.
+    pub struct ActivationListener(OwnedHandle);
+
+    impl ActivationListener {
+        fn wait(&self, timeout_ms: u32) -> bool {
+            // SAFETY: the owned event handle remains valid throughout the wait.
+            (unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), timeout_ms) })
+                == WAIT_OBJECT_0
+        }
+
+        /// Wait for launcher activations without polling or starting a subprocess.
+        pub fn spawn<F>(self, show: F)
+        where
+            F: Fn() + Send + 'static,
+        {
+            let _ = std::thread::Builder::new()
+                .name("ordonnanz-desktop-activation".to_string())
+                .spawn(move || {
+                    while self.wait(INFINITE) {
+                        show();
+                    }
+                });
+        }
+    }
+
+    /// Keep separate control endpoints isolated within the interactive Windows session.
+    pub fn endpoint(control_pipe: &Path) -> PathBuf {
+        let mut hash = DefaultHasher::new();
+        control_pipe
+            .as_os_str()
+            .to_ascii_lowercase()
+            .hash(&mut hash);
+        PathBuf::from(format!(r"Local\OrdonnanzDesktop-{:016x}", hash.finish()))
+    }
+
+    /// Create the activation event or signal the desktop that already owns it.
+    pub fn claim(endpoint: &Path) -> Launch {
+        let name: Vec<_> = endpoint.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the event name is a live NUL-terminated UTF-16 string. Default
+        // security attributes use the caller's DACL and make the handle non-inheritable.
+        let Ok(raw) = (unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())) }) else {
+            return Launch::Unavailable;
+        };
+        // SAFETY: read the status of the immediately preceding CreateEventW call.
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // SAFETY: the successful call returned a new owned handle, even for an existing event.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw.0) };
+        if already_exists {
+            // SAFETY: the handle refers to the same live event and was opened with event access.
+            let _ = unsafe { SetEvent(HANDLE(handle.as_raw_handle())) };
+            Launch::Secondary
+        } else {
+            Launch::Primary(ActivationListener(handle))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn repeated_launches_signal_the_primary_without_creating_another_listener() {
+            let scoped_pipe =
+                PathBuf::from(format!("ordonnanz-instance-test-{}", std::process::id()));
+            let name = endpoint(&scoped_pipe);
+            let Launch::Primary(primary) = claim(&name) else {
+                panic!("first launch must own the event");
+            };
+            assert!(!primary.wait(0));
+            for _ in 0..10 {
+                assert!(matches!(claim(&name), Launch::Secondary));
+            }
+            assert!(primary.wait(1000));
+            assert!(!primary.wait(0));
+            drop(primary);
+            assert!(matches!(claim(&name), Launch::Primary(_)));
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use imp::cleanup;
+pub use imp::{ActivationListener, claim, endpoint};

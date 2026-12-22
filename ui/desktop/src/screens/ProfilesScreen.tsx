@@ -1,8 +1,12 @@
 import { notify } from "../notifications";
+import {
+  cancelProfileTests, clearFinishedProfileTests, clearProfileTestResult,
+  hasFinishedProfileTest, useProfileTests, type ProfileTestResult,
+} from "../profileTests";
 import { useEffect, useState } from "react";
 import {
   networkApi, profilesApi, settingsApi,
-  type ExportResponse, type ImportResponse, type ProfileGroupView, type ProfileGroupsResponse,
+  type ExportResponse, type ProfileGroupView, type ProfileGroupsResponse,
   type SubscriptionListResponse, type TrafficUsageResponse,
 } from "../daemonApi";
 import type { ProfileView } from "../bridge/types";
@@ -10,15 +14,16 @@ import { useI18n } from "../i18n";
 import { useUiMode } from "../uiMode";
 import { shouldPoll } from "../polling";
 import {
-  Badge, Button, Dialog, DialogActions, EmptyState, ErrorBanner, Panel,
+  Button, Dialog, DialogActions, EmptyState, ErrorBanner, Panel,
   SelectField, StatusBadge, TextAreaField, TextField,
 } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
 import { SharePanel } from "../share";
 import { ClientImportPanel } from "./ClientImportPanel";
 import { ActionPopover } from "../components/ActionPopover";
+import { ProfileImportDialog } from "./ProfileImportDialog";
 import { ProfileEditorDialog } from "./ProfileEditorDialog";
-import { ProfileTestsDialog } from "./ProfileTestsDialog";
+import { ProfileTestChecks, ProfileTestsDialog } from "./ProfileTestsDialog";
 import { ProfilesTable, profileColumns, type ProfileColumn } from "./ProfilesTable";
 import { describeFailure } from "./SettingsScreen";
 import { SubscriptionsPanel } from "./SubscriptionsPanel";
@@ -33,9 +38,11 @@ export interface ProfilesScreenProps {
 }
 
 type ProfileModal =
-  | { kind: "add" | "subscription" | "import" | "external" | "group" }
+  | { kind: "add" | "import" | "external" | "group" | "test-results" }
+  | { kind: "subscription" }
   | { kind: "edit" | "move" | "copy" | "delete" | "export"; profile: ProfileView }
-  | { kind: "test"; profiles: string[] };
+  | { kind: "test"; profiles: string[] }
+  | { kind: "test-result"; name: string };
 
 const newProfile = JSON.stringify({
   config_version: 1,
@@ -43,79 +50,36 @@ const newProfile = JSON.stringify({
   route: { final: "proxy" },
 }, null, 2);
 
-function ProfileImportDialog({ group, onImported, onClose }: {
-  group: string;
-  onImported: (message: string) => void;
-  onClose: () => void;
-}) {
-  const [source, setSource] = useState("");
-  const [manualName, setManualName] = useState<string | null>(null);
-  const [suggestion, setSuggestion] = useState("");
-  const [result, setResult] = useState<ImportResponse>();
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const name = manualName ?? suggestion;
-
-  useEffect(() => {
-    const input = source.trim();
-    if (!input.includes("://") || input.startsWith("{")) return;
-    let current = true;
-    const timer = window.setTimeout(() => {
-      void profilesApi.previewLink(input).then(
-        (preview) => { if (current) setSuggestion(preview.name); },
-        () => { if (current) setSuggestion(""); },
-      );
-    }, 250);
-    return () => { current = false; window.clearTimeout(timer); };
-  }, [source]);
-
-  const save = async () => {
-    setBusy(true);
-    setError("");
-    try {
-      const response = await profilesApi.import(source.trim(), name.trim() || undefined, group);
-      setResult(response);
-      if (response.valid) {
-        onImported(`Imported ${response.name ?? "profile"} into ${group}.`);
-        setSource("");
-        setSuggestion("");
-        setManualName(null);
-        if (!response.diagnostics.length && !response.losses.length) onClose();
-      }
-    } catch (failure) {
-      setError(describeFailure(failure));
-    } finally {
-      setBusy(false);
-    }
-  };
-
+function ProfileTestCell({ result, onDetails }: { result?: ProfileTestResult; onDetails: () => void }) {
+  if (!result) return <span className="profiles-test-summary">Not tested</span>;
+  const passed = result.checks.filter((check) => check.status === "pass").length;
+  const singleCheck = result.total === 1 ? result.checks[0] : undefined;
+  const status = result.status === "finished" ? (
+    passed === result.total ? "Passed" : result.checks.some((check) => check.status === "fail") ? "Failed" : "Incomplete"
+  ) : {
+    queued: "Queued", running: "Running", interrupted: "Interrupted", cancelled: "Cancelled",
+  }[result.status];
+  const tone = status === "Passed" ? "success" : status === "Failed" ? "danger" : status === "Cancelled" ? "neutral" : "warning";
+  const summary = singleCheck?.summary ?? (result.total > 1 && result.status !== "queued"
+    ? result.status === "running" ? `${result.checks.length}/${result.total} checks complete` : `${passed}/${result.total} checks passed`
+    : undefined);
   return (
-    <Dialog open title="Import profile" onClose={() => { if (!busy) onClose(); }}
-      footer={<DialogActions dismiss={
-        <Button disabled={busy} onClick={onClose}>Cancel</Button>
-      } actions={
-        <Button shortcut="profiles.import-run" loading={busy} disabled={!source.trim()} variant="primary" onClick={() => { void save(); }}>Import &amp; validate</Button>
-      } />}>
-      <TextAreaField label="Share link or JSONC configuration" shortcut="profiles.import-source" ltr rows={5}
-        value={source} disabled={busy} onChange={(event) => {
-          setSuggestion("");
-          setSource(event.target.value);
-        }} hint={`The profile will be saved in ${group}.`} />
-      <TextField label="Profile name" shortcut="profiles.import-name" value={name} disabled={busy}
-        onChange={(event) => setManualName(event.target.value)}
-        hint="The name is filled from the pasted link when available. You can edit it before importing." />
-      {error && <ErrorBanner message={error} />}
-      {result && (
-        <div role="status">
-          <StatusBadge status={result.valid ? "pass" : "fail"} />
-          <ul className="profiles-diagnostics">
-            {result.diagnostics.map(({ code, message }, index) => <li key={index}><Badge>{code}</Badge> {message}</li>)}
-            {result.losses.map(({ severity, reason }, index) => <li key={result.diagnostics.length + index}><Badge>{severity}</Badge> {reason}</li>)}
-          </ul>
-        </div>
-      )}
-    </Dialog>
+    <div className="profiles-test-cell">
+      <StatusBadge status={status} tone={tone} />
+      {summary && <TruncatedText className="profiles-test-summary" text={summary} maxChars={65} />}
+      {(result.checks.length > 0 || result.error) && <Button size="sm" onClick={onDetails}>Details</Button>}
+    </div>
   );
+}
+
+function ProfileTestDetails({ result }: { result: ProfileTestResult }) {
+  return <>
+    {result.status === "queued" && <p role="status">This profile is queued.</p>}
+    {result.status === "running" && <p role="status">This profile is being tested.</p>}
+    {result.status === "cancelled" && <p role="status">Tests cancelled.</p>}
+    {result.error && <ErrorBanner message={result.error} />}
+    <ProfileTestChecks result={result} />
+  </>;
 }
 
 function ProfileActionDialog({ kind, profile, localGroups, onClose, onChanged }: {
@@ -211,7 +175,13 @@ export function ProfilesScreen({
   const [savedColumns, setSavedColumns] = useState(initialColumns);
   const [testUrl, setTestUrl] = useState<string>();
   const [error, setError] = useState("");
-  const [results, setResults] = useState<Record<string, string>>({});
+  const tests = useProfileTests();
+  const selectedResult = modal?.kind === "test-result" ? tests.results.get(modal.name) : undefined;
+  const allTestResults = modal?.kind === "test-results" ? profiles.flatMap(({ name }) => {
+    const result = tests.results.get(name);
+    return result ? [{ name, result }] : [];
+  }) : [];
+  const columns = profileColumns(savedColumns, isAdvanced);
 
   const refresh = async (newSelection?: string) => {
     const [nextProfiles, nextGroups, nextTraffic] = await Promise.all([
@@ -243,11 +213,7 @@ export function ProfilesScreen({
   }, [initialProfiles]);
 
   const reportChanged = (message: string, changedProfile?: string) => {
-    if (changedProfile) setResults((previous) => {
-      const next = { ...previous };
-      delete next[changedProfile];
-      return next;
-    });
+    if (changedProfile) clearProfileTestResult(changedProfile);
     notify(message);
     void refresh().catch((failure) => setError(describeFailure(failure)));
   };
@@ -275,6 +241,7 @@ export function ProfilesScreen({
   const destination = selectedGroup && !subscription ? selectedGroup : "local";
   const visible = selectedGroup === null ? profiles : profiles.filter((profile) => profile.group === selectedGroup);
   const testable = visible.filter((profile) => profile.valid).map((profile) => profile.name);
+  const completedTests = visible.filter((profile) => hasFinishedProfileTest(tests.results.get(profile.name)));
   const usage = new Map(traffic?.profiles.map((row) => [row.profile, row]));
   const close = () => setModal(null);
   const openTest = (profilesToTest: string[]) => setModal({ kind: "test", profiles: profilesToTest });
@@ -303,12 +270,17 @@ export function ProfilesScreen({
       case "outbound":
         return <TruncatedText text={profile.outbound ?? "—"} maxChars={32} dir="ltr" />;
       case "test":
-        return results[profile.name] ? <TruncatedText text={results[profile.name]} maxChars={65} /> : "—";
+        return <ProfileTestCell result={tests.results.get(profile.name)}
+          onDetails={() => setModal({ kind: "test-result", name: profile.name })} />;
       case "actions":
         return (
           <ActionPopover label={`Actions for ${profile.name}`} rowActions>
             {!managed && <Button size="sm" onClick={() => setModal({ kind: "edit", profile })}>Edit profile</Button>}
-            <Button size="sm" disabled={!profile.valid} onClick={() => openTest([profile.name])}>Test profile</Button>
+            <Button size="sm" disabled={!profile.valid || tests.running} onClick={() => openTest([profile.name])}>Test profile</Button>
+            {hasFinishedProfileTest(tests.results.get(profile.name)) &&
+              <Button size="sm" onClick={() => clearFinishedProfileTests([profile.name])}>Clear test result</Button>}
+            {!columns.includes("test") && tests.results.has(profile.name) &&
+              <Button size="sm" onClick={() => setModal({ kind: "test-result", name: profile.name })}>View test result</Button>}
             {managed ? (
               <Button size="sm" onClick={() => setModal({ kind: "copy", profile })}>Copy to local group</Button>
             ) : (
@@ -329,13 +301,18 @@ export function ProfilesScreen({
         <div className="profiles-toolbar">
           <ActionPopover label="Add" shortcut="profiles.add">
             <Button size="sm" disabled={subscription} onClick={() => setModal({ kind: "add" })}>Add profile</Button>
-            <Button size="sm" onClick={() => setModal({ kind: "subscription" })}>Add subscription</Button>
             <Button size="sm" onClick={() => setModal({ kind: "group" })}>New local group</Button>
             {subscription && <p className="ui-field__hint">Select a local group to add profiles.</p>}
           </ActionPopover>
           {!subscription && <Button shortcut="profiles.import-toggle" onClick={() => setModal({ kind: "import" })}>Import profile</Button>}
+          <Button shortcut="profiles.subscriptions-add" onClick={() => setModal({ kind: "subscription" })}>Add subscription</Button>
           <Button shortcut="profiles.client-import" onClick={() => setModal({ kind: "external" })}>Import from other VPN apps</Button>
-          <Button shortcut="profiles.test" disabled={!testable.length} onClick={() => openTest(testable)}>Test profiles</Button>
+          <Button shortcut="profiles.test" disabled={!testable.length || tests.running} onClick={() => openTest(testable)}>Test profiles</Button>
+          {completedTests.length > 0 && (
+            <Button onClick={() => clearFinishedProfileTests(completedTests.map((profile) => profile.name))}>
+              {selectedGroup === null ? "Clear test results" : "Clear group results"}
+            </Button>
+          )}
           <Button shortcut="profiles.refresh" loading={busy} onClick={() => {
             setBusy(true); setError("");
             void refresh().catch((failure) => setError(describeFailure(failure))).finally(() => setBusy(false));
@@ -353,23 +330,36 @@ export function ProfilesScreen({
           <SubscriptionsPanel key={selectedGroup} mode="group" group={selectedGroup} initial={initialSubscriptions}
             onProfilesChanged={refresh} />
         )}
+        {tests.error && <ErrorBanner message={tests.error} />}
+        {tests.running && (
+          <div className="profiles-test-progress">
+            <div className="profiles-test-progress__body">
+              <strong role="status">{tests.cancelling ? "Cancelling profile tests…" : "Profile tests running in the background"}</strong>
+              <progress max={tests.total} value={tests.completed} aria-label="Profile test progress" />
+              <span className="profiles-test-summary">{tests.completed} of {tests.total} profiles complete</span>
+            </div>
+            <Button size="sm" disabled={tests.cancelling} onClick={cancelProfileTests}>Cancel tests</Button>
+          </div>
+        )}
         {loading ? <p role="status">Loading profiles…</p> : visible.length === 0 ? (
           <EmptyState title="No profiles in this group" description={subscription
             ? "Use Update now to fetch profiles from the subscription." : "Use Add or Import profile to save a configuration."} />
         ) : (
-          <ProfilesTable profiles={visible} columns={profileColumns(savedColumns, isAdvanced)} saving={savingColumns}
-            onColumns={(columns) => { void saveColumns(columns); }} cell={cell} />
+          <ProfilesTable profiles={visible} columns={columns} saving={savingColumns}
+            onColumns={(columns) => { void saveColumns(columns); }}
+            onTestDetails={() => setModal({ kind: "test-results" })} cell={cell} />
         )}
       </Panel>
-      {modal?.kind === "subscription" && (
-        <Dialog open title="Add subscription" size="wide" onClose={close}>
-          <SubscriptionsPanel mode="add" onClose={close} initial={initialSubscriptions} onProfilesChanged={async (name) => {
-            await refresh(name);
-            if (name) { notify(`Subscription ${name} added.`); close(); }
-          }} />
-        </Dialog>
+      {(modal?.kind === "import" || modal?.kind === "subscription") && (
+        <ProfileImportDialog
+          group={destination}
+          initialMode={modal.kind}
+          initialSubscriptions={initialSubscriptions}
+          onImported={(name) => reportChanged(`Imported ${name ?? "profile"} into ${destination}.`)}
+          onSubscriptionAdded={refresh}
+          onClose={close}
+        />
       )}
-      {modal?.kind === "import" && <ProfileImportDialog group={destination} onImported={reportChanged} onClose={close} />}
       {modal?.kind === "external" && (
         <Dialog open title="Import from other VPN apps" size="wide" onClose={close} footer={<Button onClick={close}>Close</Button>}>
           <ClientImportPanel embedded onImported={() => reportChanged("Profile list refreshed.")} />
@@ -387,8 +377,32 @@ export function ProfilesScreen({
           onChanged={(message) => reportChanged(message, modal.kind === "delete" ? modal.profile.name : undefined)} />
       )}
       {modal?.kind === "test" && (
-        <ProfileTestsDialog profiles={modal.profiles} defaultUrl={testUrl} onClose={close}
-          onResult={(name, summary) => setResults((previous) => ({ ...previous, [name]: summary }))} />
+        <ProfileTestsDialog profiles={modal.profiles} defaultUrl={testUrl} onClose={close} />
+      )}
+      {modal?.kind === "test-results" && (
+        <Dialog open title="All profile test results" onClose={close}
+          footer={<Button onClick={close}>Close</Button>}>
+          {allTestResults.length === 0 ? (
+            <EmptyState title="No test results yet" description="Use Test profiles or Test profile to run a check." />
+          ) : allTestResults.map(({ name, result }) => (
+            <section key={name} className="profiles-test-result-section">
+              <h3 className="profiles-test-detail"><bdi>{name}</bdi></h3>
+              <ProfileTestDetails result={result} />
+            </section>
+          ))}
+        </Dialog>
+      )}
+      {modal?.kind === "test-result" && selectedResult && (
+        <Dialog open title="Profile test details" onClose={close}
+          footer={<DialogActions dismiss={<Button onClick={close}>Close</Button>} actions={
+            hasFinishedProfileTest(selectedResult) && <Button onClick={() => {
+              clearFinishedProfileTests([modal.name]);
+              close();
+            }}>Clear test result</Button>
+          } />}>
+          <strong className="profiles-test-detail"><bdi>{modal.name}</bdi></strong>
+          <ProfileTestDetails result={selectedResult} />
+        </Dialog>
       )}
       {modal?.kind === "group" && (
         <Dialog open title="New local group" onClose={() => { if (!busy) close(); }} footer={<DialogActions dismiss={

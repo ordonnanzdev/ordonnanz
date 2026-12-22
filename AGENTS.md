@@ -6,6 +6,23 @@ OpenCode and other agents should start in the workspace root. Use the project sk
 below. If discovery is unavailable, read the linked files directly. Use the workspace checkout with its documented submodules. Keep Ordonnanz within
 five GitHub repositories and obtain explicit authorization before adding one.
 
+- Keep operational data out of `docs/`, `website/` and their generated exports.
+  Use synthetic examples and summarize test results with their scope and limitations.
+  Store retained operational records in a Git-ignored local directory. Never include
+  live connection or probe endpoints, deployed configurations, credentials, raw logs
+  or packet captures in documentation or site output. Apply this rule to every agent
+  contribution and check both the source and generated output before publication.
+- For desktop installers, including local builds, follow the
+  [custom installer procedure](skills/ordonnanz-release/SKILL.md#custom-desktop-installers).
+  Deliver the current Windows NSIS setup or macOS distribution PKG with the
+  setup introduction and Live Update support. Never substitute a legacy bundle.
+  For unsigned local macOS handoffs, include the preparation script beside the
+  PKG and document it as the recommended option after checksum verification.
+- Never leave a launchable previous app in Applications, even in a hidden folder.
+  Keep at most one user-removable ZIP outside Applications. For macOS widget
+  fixes, verify the running extension path and displayed status using the
+  [installer checks](skills/ordonnanz-release/SKILL.md#custom-desktop-installers).
+  Preserve live sessions and system-managed packages during cleanup.
 - Before every push, pull request, tag, release, deployment or external artifact upload,
   follow [security review](skills/ordonnanz-security-review/SKILL.md) on the exact
   outgoing revisions and artifacts. Trace code structure and trust boundaries, inspect
@@ -129,6 +146,11 @@ cargo run -p ordonnanz-cli -- check FILE [--format json]
   guides, tutorials and blog posts live in `website/content/`, `website/src/pages/` and
   `website/blog/`; verify with `npm --prefix website run build`.
 - Update `CHANGELOG.md` and the matching book page with any user-visible change.
+- The app currently supports English only. Write all new and updated UI copy in
+  English and verify the English left-to-right (LTR) layout. Existing translation
+  strings or direction helpers do not imply support for other languages.
+  Internationalization (i18n) and multilingual support for both LTR and
+  right-to-left (RTL) layouts are planned for a future release.
 - For user-facing features and controls, include plain-language explanations and beginner
   tips: say what the control does, what the result means, and any prerequisite or limitation
   in simple terms instead of leaving beginners to infer from technical labels alone.

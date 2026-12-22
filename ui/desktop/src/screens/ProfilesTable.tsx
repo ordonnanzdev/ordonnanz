@@ -8,10 +8,10 @@ const labels = {
 };
 export type ProfileColumn = keyof typeof labels;
 const required: ProfileColumn[] = ["profile", "group"];
-const defaults: ProfileColumn[] = ["profile", "group", "status", "traffic", "test", "actions"];
+const defaults: ProfileColumn[] = ["profile", "test", "group", "status", "traffic", "actions"];
 
 export function profileColumns(saved?: string[], advanced = false): ProfileColumn[] {
-  if (!saved?.length) return advanced ? [...defaults.slice(0, 4), "outbound", "test", "actions"] : [...defaults];
+  if (!saved?.length) return advanced ? [...defaults.slice(0, -1), "outbound", "actions"] : [...defaults];
   const columns = [...new Set(saved.filter((key): key is ProfileColumn => Object.hasOwn(labels, key)))];
   return [...columns, ...required.filter((key) => !columns.includes(key))];
 }
@@ -24,11 +24,12 @@ export function reorderProfileColumn(columns: ProfileColumn[], from: ProfileColu
   return next;
 }
 
-export function ProfilesTable({ profiles, columns, saving, onColumns, cell }: {
+export function ProfilesTable({ profiles, columns, saving, onColumns, onTestDetails, cell }: {
   profiles: ProfileView[];
   columns: ProfileColumn[];
   saving: boolean;
   onColumns: (columns: ProfileColumn[]) => void;
+  onTestDetails: () => void;
   cell: (profile: ProfileView, column: ProfileColumn) => ReactNode;
 }) {
   const [showOptions, setShowOptions] = useState(false);
@@ -41,6 +42,8 @@ export function ProfilesTable({ profiles, columns, saving, onColumns, cell }: {
   return (
     <div>
       <div className="profiles-toolbar">
+        <Button size="sm" aria-label="All profile test details" aria-haspopup="dialog"
+          onClick={onTestDetails}>Details</Button>
         <Button size="sm" shortcut="profiles.columns" aria-haspopup="dialog"
           onClick={() => setShowOptions(true)}>Columns</Button>
       </div>
@@ -66,7 +69,7 @@ export function ProfilesTable({ profiles, columns, saving, onColumns, cell }: {
           })}
         </div>
       </Dialog>
-      <div className="profiles-table-wrap" data-shortcut="profiles.table">
+      <div className="profiles-table-wrap" data-shortcut="profiles.table" tabIndex={0} role="region" aria-label="Profiles table">
         <table className="ui-table profiles-table">
           <caption className="ui-visually-hidden">Profiles in the selected group</caption>
           <colgroup>{columns.map((column) => <col key={column} className={`profiles-table__column--${column}`} />)}</colgroup>

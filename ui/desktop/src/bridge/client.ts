@@ -122,7 +122,7 @@ export const installUpdate = (offerId: string): Promise<void> =>
 export const saveUpdateInstaller = (offerId: string): Promise<string> =>
   invokeHost("save_update_installer", { offerId });
 
-export const saveLogExport = (scope: "logs" | "routing" | "events" | "all", format: "txt" | "csv" | "json", content: string): Promise<string> =>
+export const saveLogExport = (scope: "logs" | "routing" | "events" | "all" | "diagnostics", format: "txt" | "csv" | "json", content: string): Promise<string> =>
   invokeHost("save_log_export", { scope, format, content });
 export const daemonUp = (profile?: string | null): Promise<StatusResponse> =>
   invokeHost("daemon_up", { profile: profile ?? null });
@@ -192,10 +192,15 @@ export const windowsHelperStart = (): Promise<string> =>
 
 export const nativeExtensionStatus = (): Promise<NativeExtensionStatus> =>
   invokeHost("native_extension_status");
+export const nativeRemoveScopedIpv6Route = (interfaceName: string, gateway: string): Promise<void> =>
+  invokeHost("native_remove_scoped_ipv6_route", { interface: interfaceName, gateway });
+
 export const nativeOpenSystemSettings = (): Promise<void> =>
   invokeHost("native_open_system_settings");
 export const nativeInstallTunHelper = (): Promise<string> =>
   invokeHost("native_install_tun_helper");
+export const previousMacVersion = (remove: boolean): Promise<boolean> =>
+  invokeHost("previous_mac_version", { remove });
 export const nativeRequestLocalNetworkPermission = (): Promise<void> =>
   invokeHost("native_request_local_network_permission");
 export const nativeOpenLocalNetworkSettings = (): Promise<void> =>
@@ -250,6 +255,7 @@ export interface CorePathTarget {
   label: string;
   file: string;
   configured: boolean;
+  can_remove?: boolean;
 }
 
 export interface CoreInstallStatus {
@@ -270,11 +276,17 @@ export interface CoreInstallStatus {
   source_dir: string | null;
   source_missing: string[];
   can_install: boolean;
+  can_uninstall?: boolean;
 }
 
 export const coreInstallStatus = (): Promise<CoreInstallStatus> =>
   invokeHost("core_install_status");
 export const coreInstall = (): Promise<CoreInstallStatus> =>
   invokeHost("core_install_core");
+export const coreUninstall = (): Promise<CoreInstallStatus> =>
+  invokeHost("core_uninstall_core");
 export const coreConfigurePath = (shell?: string | null): Promise<CoreInstallStatus> =>
   invokeHost("core_configure_path", { shell: shell ?? null });
+
+export const coreRemovePath = (shell: string): Promise<CoreInstallStatus> =>
+  invokeHost("core_remove_path", { shell });

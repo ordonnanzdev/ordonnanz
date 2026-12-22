@@ -25,6 +25,8 @@ import { formatMapTime, platformName } from "./RoutingSystemScreen";
 
 export const processRoleLabel = (role: string): string => {
   switch (role) {
+    case "tunnel-session":
+      return "Tunnel session";
     case "daemon":
       return "Daemon core";
     case "desktop":

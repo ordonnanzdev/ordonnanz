@@ -1,4 +1,5 @@
 import { notify } from "../notifications";
+import { createBackgroundTests } from "../backgroundTests";
 import { useEffect, useMemo, useState } from "react";
 import { routingApi, statusApi, type BypassJobView, type BypassPresetView, type DiagnosticView } from "../daemonApi";
 import { useI18n } from "../i18n";
@@ -12,7 +13,8 @@ import {
   serializeRoutingConfig,
 } from "../routingConfig";
 import { RoutingCoreVisualEditor } from "./RoutingCoreEditor";
-import { Badge, Button, Dialog, DialogActions, ErrorBanner, Panel, StatusBadge, TextAreaField, TextField } from "../components/ui";
+import { RoutingRecommendations } from "./RoutingRecommendations";
+import { Badge, Button, Dialog, DialogActions, ErrorBanner, moveTabSelection, Panel, StatusBadge, TextAreaField, TextField } from "../components/ui";
 import { JsoncEditor } from "../components/JsoncEditor";
 import { TruncatedText } from "../components/TruncatedText";
 import { describeFailure } from "./SettingsScreen";
@@ -32,7 +34,7 @@ export interface RoutingSummary {
 
 const describeRule = (rule: Record<string, unknown>): string => {
   const parts: string[] = [];
-  for (const key of ["domain", "domain_suffix", "domain_keyword", "ip_cidr", "network", "protocol", "process_name"]) {
+  for (const key of ["domain", "domain_suffix", "domain_keyword", "ip_cidr", "geosite", "geoip", "network", "protocol", "process_name"]) {
     const value = rule[key];
     if (Array.isArray(value) && value.length) parts.push(`${key}=${value.join(",")}`);
     else if (typeof value === "string" && value) parts.push(`${key}=${value}`);
@@ -106,10 +108,13 @@ export interface RoutingScreenProps {
   onOpenDns?: () => void;
 }
 
+type RouteValidation = { valid: boolean; diagnostics: DiagnosticView[] };
+const routeValidations = createBackgroundTests<string, RouteValidation>(1);
+
 interface RoutingScreenSession {
   source: string;
   savedSource: string;
-  validation: { valid: boolean; diagnostics: DiagnosticView[] } | null;
+  validation: RouteValidation | null;
   presets: BypassPresetView[];
   bypassSource: string;
   bypassJob: BypassJobView | null;
@@ -147,7 +152,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
   const [savedSource, setSavedSource] = useState(
     initialSource ?? restored?.savedSource ?? "",
   );
-  const [validation, setValidation] = useState(
+  const [savedValidation, setValidation] = useState(
     initialValidation ?? restored?.validation ?? null,
   );
   const [presets, setPresets] = useState<BypassPresetView[]>(
@@ -157,7 +162,11 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
   const [bypassJob, setBypassJob] = useState<BypassJobView | null>(
     initialBypassJob ?? restored?.bypassJob ?? null,
   );
-  const [busy, setBusy] = useState(restored?.bypassJob?.status === "running");
+  const [mutationBusy, setBusy] = useState(restored?.bypassJob?.status === "running");
+  const validationTest = routeValidations.useTests().get("current");
+  const draftValidation = validationTest?.input === source ? validationTest : undefined;
+  const validation = draftValidation ? draftValidation.result ?? null : savedValidation;
+  const busy = mutationBusy || validationTest?.running === true;
   const [error, setError] = useState<string | null>(restored?.error ?? null);
   const [confirmApply, setConfirmApply] = useState(false);
   const dirty = source !== savedSource;
@@ -170,16 +179,21 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
     setModeError(null);
     if (next === "ui" && !parseRoutingConfig(source)) {
       setModeError("Fix JSON syntax errors in Advanced JSON before switching to the visual editor.");
+      document.getElementById("routing-editor-mode-json")?.focus({ preventScroll: true });
       return;
     }
     setMode(next);
   };
 
+  const updateDraft = (next: JsonObject) => {
+    setSource(editProfileJsonc(source, next));
+    setModeError(null);
+    setValidation(null);
+  };
+
   const updateVisualConfig = (next: JsonObject) => {
     try {
-      setSource(editProfileJsonc(source, next));
-      setModeError(null);
-      setValidation(null);
+      updateDraft(next);
     } catch (failure) {
       setModeError(failure instanceof Error ? failure.message : "Edit this section in Advanced JSON.");
     }
@@ -190,7 +204,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
     routingScreenSession = {
       source,
       savedSource,
-      validation,
+      validation: savedValidation,
       presets,
       bypassSource,
       bypassJob,
@@ -200,7 +214,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
     useSession,
     source,
     savedSource,
-    validation,
+    savedValidation,
     presets,
     bypassSource,
     bypassJob,
@@ -266,14 +280,17 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
     }
   };
 
-  const validate = () =>
-    void act(async () => {
-      const config = parseConfig();
-      if (config === null) return;
+  const validate = () => {
+    if (busy) return;
+    setError(null);
+    const config = parseConfig();
+    if (config === null) return;
+    void routeValidations.run("current", source, async () => {
       const response = await statusApi.apply(config, true);
-      setValidation({ valid: response.valid, diagnostics: response.diagnostics });
       notify(response.valid ? "Routing configuration validates cleanly." : "Validation found errors; nothing was applied.");
+      return { valid: response.valid, diagnostics: response.diagnostics };
     });
+  };
 
   const applyBypassJob = (job: BypassJobView) => {
     if (job.status === "error") {
@@ -286,6 +303,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
       return;
     }
     const rendered = JSON.stringify(response.config, null, 2);
+    routeValidations.clearFinished("current");
     setSource(rendered);
     if (response.applied) setSavedSource(rendered);
     setValidation({ valid: response.valid, diagnostics: response.diagnostics });
@@ -368,6 +386,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
       const config = parseConfig();
       if (config === null) return;
       const response = await statusApi.apply(config, false);
+      routeValidations.clearFinished("current");
       setValidation({ valid: response.valid, diagnostics: response.diagnostics });
       if (response.applied) {
         setSavedSource(source);
@@ -387,7 +406,9 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
     <div className="routing-screen">
       <div className="routing-feedback" aria-live="polite">
         {error && <ErrorBanner message={error} />}
+        {draftValidation?.error && <ErrorBanner message={draftValidation.error} />}
       </div>
+      <div className="routing-quick-options">
       <Panel
         title="Bypass lists"
         shortcut="routing.bypass"
@@ -478,6 +499,9 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
         </div>
       </Panel>
 
+      <RoutingRecommendations config={parsedConfig} busy={busy} onChange={updateDraft} />
+      </div>
+
       <div className="routing-layout">
         <Panel
           title="Routing profile editor"
@@ -505,6 +529,10 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
                 Reset changes
               </Button>
               <Button shortcut="routing.validate" loading={busy} onClick={validate}>Validate route</Button>
+              {!busy && (validation || draftValidation?.error) && <Button onClick={() => {
+                if (draftValidation) routeValidations.clearFinished("current");
+                setValidation(null);
+              }}>Clear validation</Button>}
               <Button shortcut="routing.apply" variant="primary" loading={busy} disabled={busy || !dirty} onClick={() => setConfirmApply(true)}>
                 {t("common.apply")}
               </Button>
@@ -512,13 +540,15 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
           }
         >
           <div className="routing-mode-bar">
-            <div className="ui-tabs__list routing-mode-tabs" role="tablist" aria-label="Routing editor mode">
+            <div className="ui-tabs__list routing-mode-tabs" role="tablist" aria-label="Routing editor mode"
+              onKeyDown={moveTabSelection}>
               <button
                 type="button"
                 role="tab"
                 id="routing-editor-mode-ui"
                 aria-selected={mode === "ui"}
                 aria-controls="routing-editor-panel"
+                tabIndex={mode === "ui" ? 0 : -1}
                 data-shortcut="routing.tab.visual"
                 className={"ui-tabs__tab" + (mode === "ui" ? " ui-tabs__tab--active" : "")}
                 onClick={() => switchMode("ui")}
@@ -531,6 +561,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
                 id="routing-editor-mode-json"
                 aria-selected={mode === "json"}
                 aria-controls="routing-editor-panel"
+                tabIndex={mode === "json" ? 0 : -1}
                 data-shortcut="routing.tab.json"
                 className={"ui-tabs__tab" + (mode === "json" ? " ui-tabs__tab--active" : "")}
                 onClick={() => switchMode("json")}
@@ -616,7 +647,8 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
           <div className="routing-validation-row">
             <div className="editor-validation" role="status" aria-live="polite">
               <span>
-                {!source.trim()
+                {draftValidation?.running ? "Validating the routing draft in the background…"
+                  : !source.trim()
                   ? "No routing document loaded yet."
                   : !parsedConfig
                     ? "Document has syntax errors or is not parsed yet; run validation to see diagnostics."

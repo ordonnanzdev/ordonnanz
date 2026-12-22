@@ -3,10 +3,9 @@
 //!
 //! On macOS the only distributable system-wide packet tunnel is a Network Extension
 //! (`NEPacketTunnelProvider`) signed as a system extension; this module provides the
-//! command-backed backend used by a privileged helper or native integration tests. It
-//! strips and adds the 4-byte `utun` address-family header, issues `route`/`ifconfig`/
-//! `networksetup`/`pfctl` actions through a [`CommandRunner`], and records the installed
-//! state. The privileged utun test is `#[ignore]` and must be run as root on macOS.
+//! backend used by a privileged helper or native integration tests. It handles the 4-byte
+//! `utun` address-family header, runs route and PF commands, and sets DNS through
+//! SystemConfiguration. The privileged utun test is `#[ignore]` and requires root.
 
 use std::ffi::CString;
 use std::io;
@@ -714,7 +713,9 @@ const PF_ANCHOR_STATEMENT: &str = "anchor \"ordonnanz\"";
 pub fn pf_rules(interface: &str, permits: &[SocketAddr]) -> String {
     let mut rules =
         String::from("table <ordonnanz_direct> persist\nblock drop all\npass on lo0 all\n");
-    rules.push_str(&format!("pass out on {interface} all\n"));
+    rules.push_str(&format!(
+        "pass out on {interface} all keep state (if-bound)\n"
+    ));
     rules.push_str("pass out quick proto { tcp udp } to <ordonnanz_direct> keep state\n");
     for permit in permits {
         if permit.port() == 0 {
@@ -988,14 +989,21 @@ impl MacosNetwork {
     }
 }
 
-/// A [`Platform`] implementation for macOS using command-backed routes, DNS and PF.
+#[path = "macos_dns.rs"]
+mod dns;
+
+/// A [`Platform`] implementation using macOS routes, SystemConfiguration DNS and PF.
 pub struct MacosPlatform<R = SystemRunner> {
     runner: R,
     network: MacosNetwork,
     physical_interface: Option<String>,
     physical_gateway: Option<IpAddr>,
     state: PlatformState,
-    dns_snapshots: Mutex<Vec<(String, Vec<String>)>>,
+    dns_capture: dns::DnsCapture,
+    test_socket_permits: std::collections::BTreeSet<(u32, u16, SocketAddr, bool)>,
+    holding_profile_switch: bool,
+    persistent_kill_switch: bool,
+    defer_direct_during_switch: bool,
 }
 
 impl MacosPlatform<SystemRunner> {
@@ -1024,7 +1032,11 @@ impl<R: CommandRunner> MacosPlatform<R> {
                 ipv6: Ipv6Policy::Block,
                 ..PlatformState::default()
             },
-            dns_snapshots: Mutex::new(Vec::new()),
+            dns_capture: dns::DnsCapture::default(),
+            test_socket_permits: Default::default(),
+            holding_profile_switch: false,
+            persistent_kill_switch: false,
+            defer_direct_during_switch: false,
         }
     }
 
@@ -1120,6 +1132,45 @@ impl<R: CommandRunner> MacosPlatform<R> {
         Ok(())
     }
 
+    /// Revoke the session's transport exceptions in one PF update before removing routes.
+    ///
+    /// # Errors
+    ///
+    /// A failed firewall update retains the permit list so cleanup can retry.
+    pub fn revoke_transport_permits(&mut self) -> Result<(), PlatformError> {
+        if self.state.permits.is_empty() {
+            return Ok(());
+        }
+        let permits = std::mem::take(&mut self.state.permits);
+        if let Err(error) = self.refresh_pf() {
+            self.state.permits = permits;
+            return Err(error);
+        }
+        let mut removed = std::collections::BTreeSet::new();
+        for server in permits {
+            if removed.insert(server.ip()) {
+                self.delete_permit_route(server);
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_permit_route(&self, server: SocketAddr) {
+        let args = match self.physical_interface.as_deref() {
+            Some(physical) => permit_route_args("delete", server, physical, self.physical_gateway),
+            None => {
+                let mut args = vec!["-n".to_string(), "delete".to_string()];
+                if server.is_ipv6() {
+                    args.push("-inet6".to_string());
+                }
+                args.extend(["-host".to_string(), server.ip().to_string()]);
+                args
+            }
+        };
+        // A network change can already have removed this host route.
+        let _ = self.run("route", &args, None);
+    }
+
     /// Permit direct-bypass traffic to one destination address in PF.
     ///
     /// # Errors
@@ -1164,71 +1215,214 @@ impl<R: CommandRunner> MacosPlatform<R> {
             .map_err(|error| PlatformError::Refused(format!("{program}: {error}")))
     }
 
-    fn set_dns_servers(&self, servers: &[IpAddr]) -> Result<(), PlatformError> {
-        let listing = self.run(
-            "networksetup",
-            &["-listallnetworkservices".to_string()],
-            None,
-        )?;
-        let services: Vec<String> = listing
-            .lines()
-            .skip(1)
-            .map(str::trim)
-            .filter(|name| !name.is_empty() && !name.starts_with('*'))
-            .map(str::to_string)
-            .collect();
-        if servers.is_empty() {
-            let snapshots = match self.dns_snapshots.lock() {
-                Ok(guard) => guard.clone(),
-                Err(poisoned) => poisoned.into_inner().clone(),
-            };
-            for service in &services {
-                let original = snapshots
-                    .iter()
-                    .find(|(name, _)| name == service)
-                    .map(|(_, values)| values.clone())
-                    .unwrap_or_default();
-                let mut args = vec!["-setdnsservers".to_string(), service.clone()];
-                if original.is_empty() {
-                    args.push("Empty".to_string());
+    /// Reserve DNS recovery ownership before a helper session changes the network.
+    ///
+    /// # Errors
+    /// Returns an error if another helper owns DNS or stale DNS cannot be recovered.
+    pub fn reserve_dns_capture(&mut self) -> Result<(), PlatformError> {
+        self.dns_capture
+            .acquire()
+            .map_err(|error| PlatformError::Refused(format!("DNS ownership: {error}")))
+    }
+
+    /// Release DNS ownership after all saved addresses have been restored.
+    pub fn release_dns_capture_reservation(&mut self) {
+        self.dns_capture.release();
+    }
+
+    /// Restore the DNS server addresses changed by the current tunnel.
+    ///
+    /// # Errors
+    /// Returns an error if macOS cannot restore or apply the saved DNS settings.
+    pub fn restore_dns_capture(&mut self) -> Result<(), PlatformError> {
+        self.dns_capture
+            .restore()
+            .map_err(|error| PlatformError::Refused(format!("DNS restoration: {error}")))?;
+        self.state.dns_capture.clear();
+        Ok(())
+    }
+
+    /// Set a temporary PF permit for one user, protocol, source port and remote endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tunnel guard or physical interface is unavailable, the request
+    /// is invalid or PF cannot install the replacement rules.
+    pub fn set_test_socket_permit(
+        &mut self,
+        uid: u32,
+        source_port: u16,
+        destination: SocketAddr,
+        udp: bool,
+        enabled: bool,
+    ) -> Result<(), PlatformError> {
+        let permit = (uid, source_port, destination, udp);
+        let guarded_dns = self.holding_profile_switch
+            && self.persistent_kill_switch
+            && udp
+            && destination.port() == 53;
+        if (!self.state.drop_rule && !guarded_dns)
+            || self.physical_interface.is_none()
+            || (self.persistent_kill_switch && !guarded_dns)
+        {
+            return Err(PlatformError::Refused(
+                "the tunnel firewall is unavailable".into(),
+            ));
+        }
+        if source_port < 1024
+            || destination.port() == 0
+            || destination.ip().is_loopback()
+            || destination.ip().is_multicast()
+            || destination.ip().is_unspecified()
+        {
+            return Err(PlatformError::Refused("invalid test socket permit".into()));
+        }
+        let changed = if enabled {
+            if self.test_socket_permits.len() >= 128 && !self.test_socket_permits.contains(&permit)
+            {
+                return Err(PlatformError::Refused(
+                    "test socket permit limit reached".into(),
+                ));
+            }
+            self.test_socket_permits.insert(permit)
+        } else {
+            self.test_socket_permits.remove(&permit)
+        };
+        if changed {
+            if let Err(error) = self.replace_pf_anchor() {
+                if enabled {
+                    self.test_socket_permits.remove(&permit);
                 } else {
-                    args.extend(original);
+                    self.test_socket_permits.insert(permit);
                 }
-                let _ = self.run("networksetup", &args, None)?;
+                return Err(error);
             }
-            if let Ok(mut guard) = self.dns_snapshots.lock() {
-                guard.clear();
-            }
+        }
+        Ok(())
+    }
+
+    /// Keep a labelled PF block across connection and helper restarts.
+    pub fn configure_persistent_kill_switch(&mut self, enabled: bool) {
+        self.persistent_kill_switch = enabled;
+        if enabled {
+            self.defer_direct_during_switch = true;
+        }
+    }
+
+    /// Reuse an already loaded persistent block without re-enabling PF.
+    pub fn adopt_persistent_kill_switch(&mut self) {
+        self.configure_persistent_kill_switch(true);
+        self.holding_profile_switch = true;
+    }
+
+    /// Remove all DNS bootstrap socket permits while preserving the persistent block.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when PF cannot update the anchor or close a DNS state.
+    pub fn clear_kill_switch_bootstrap(&mut self) -> Result<(), PlatformError> {
+        if self.test_socket_permits.is_empty() {
             return Ok(());
         }
-        let needs_snapshot = match self.dns_snapshots.lock() {
-            Ok(guard) => guard.is_empty(),
-            Err(poisoned) => poisoned.into_inner().is_empty(),
-        };
-        if needs_snapshot {
-            let mut snapshots = Vec::with_capacity(services.len());
-            for service in &services {
-                let output = self.run(
-                    "networksetup",
-                    &["-getdnsservers".to_string(), service.clone()],
-                    None,
-                )?;
-                snapshots.push((service.clone(), parse_networksetup_dns(&output)));
-            }
-            if let Ok(mut guard) = self.dns_snapshots.lock() {
-                *guard = snapshots;
-            }
+        let permits = std::mem::take(&mut self.test_socket_permits);
+        if let Err(error) = self.replace_pf_anchor() {
+            self.test_socket_permits = permits;
+            return Err(error);
         }
-        for service in &services {
-            let mut args = vec!["-setdnsservers".to_string(), service.clone()];
-            args.extend(servers.iter().map(ToString::to_string));
-            let _ = self.run("networksetup", &args, None)?;
+        self.close_profile_switch_states(
+            permits.into_iter().map(|(_, _, endpoint, _)| endpoint.ip()),
+        )
+    }
+
+    /// End existing host connections when first turning on the system-wide block.
+    ///
+    /// # Errors
+    ///
+    /// Returns a PF error if previously established states could not be cleared.
+    pub fn close_existing_connections(&self) -> Result<(), PlatformError> {
+        for subnet in ["0.0.0.0/0", "::/0"] {
+            self.run("pfctl", &["-k".into(), subnet.into()], None)?;
+        }
+        Ok(())
+    }
+
+    /// Replace the session anchor with a block that can survive tunnel teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when PF cannot install the block.
+    pub fn hold_profile_switch(&mut self) -> Result<(), PlatformError> {
+        let already_guarded = self.state.drop_rule || self.holding_profile_switch;
+        self.holding_profile_switch = true;
+        if already_guarded {
+            self.replace_pf_anchor()
+        } else {
+            let result = self.refresh_pf();
+            if result.is_err() {
+                self.holding_profile_switch = false;
+            }
+            result
+        }
+    }
+
+    /// Keep direct bypass disabled when creating the replacement tunnel.
+    pub fn defer_profile_switch_direct(&mut self) {
+        self.defer_direct_during_switch = true;
+    }
+
+    /// Publish direct permits only once the replacement tunnel is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when PF cannot update the direct table or anchor.
+    pub fn finish_profile_switch_direct(
+        &mut self,
+        destinations: &[IpAddr],
+    ) -> Result<(), PlatformError> {
+        let args = ["-a", PF_ANCHOR, "-t", "ordonnanz_direct", "-T", "flush"].map(str::to_owned);
+        self.run("pfctl", &args, None)?;
+        for ip in destinations {
+            self.allow_direct_destination(*ip)?;
+        }
+        self.defer_direct_during_switch = false;
+        if let Err(error) = self.replace_pf_anchor() {
+            self.defer_direct_during_switch = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Close existing PF states to destinations previously permitted by this tunnel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when PF cannot remove one of these states.
+    pub fn close_profile_switch_states(
+        &self,
+        destinations: impl IntoIterator<Item = IpAddr>,
+    ) -> Result<(), PlatformError> {
+        let destinations: std::collections::BTreeSet<_> = destinations
+            .into_iter()
+            .chain(self.state.permits.iter().map(|permit| permit.ip()))
+            .chain(
+                self.test_socket_permits
+                    .iter()
+                    .map(|(_, _, permit, _)| permit.ip()),
+            )
+            .filter(|ip| !ip.is_loopback())
+            .collect();
+        for ip in destinations {
+            let subnet = if ip.is_ipv4() { "0.0.0.0/0" } else { "::/0" };
+            self.run(
+                "pfctl",
+                &["-k".into(), subnet.into(), "-k".into(), ip.to_string()],
+                None,
+            )?;
         }
         Ok(())
     }
 
     fn refresh_pf(&self) -> Result<(), PlatformError> {
-        let interface = self.interface()?;
         let active = self.run("pfctl", &["-sr".to_string()], None)?;
         if !pf_main_has_anchor(&active) {
             let conf = std::fs::read_to_string(PF_CONF)
@@ -1240,11 +1434,58 @@ impl<R: CommandRunner> MacosPlatform<R> {
                 Some(&main_rules),
             )?;
         }
-        let rules = pf_rules(&interface, &self.state.permits);
+        self.replace_pf_anchor()?;
+        let _ = self.run("pfctl", &["-E".to_string()], None)?;
+        Ok(())
+    }
+
+    fn replace_pf_anchor(&self) -> Result<(), PlatformError> {
+        const DIRECT_RULE: &str =
+            "pass out quick proto { tcp udp } to <ordonnanz_direct> keep state\n";
+        let mut rules = if self.holding_profile_switch {
+            "pass quick on lo0 all\n".to_string()
+        } else {
+            let interface = self.interface()?;
+            let rules = pf_rules(&interface, &self.state.permits);
+            let rules = if self.defer_direct_during_switch {
+                rules.replace(DIRECT_RULE, "")
+            } else {
+                rules
+            };
+            if self.persistent_kill_switch {
+                rules
+                    .replace("block drop all\n", "")
+                    .replace("pass on lo0 all", "pass quick on lo0 all")
+                    .replace("pass out on ", "pass out quick on ")
+            } else {
+                rules
+            }
+        };
+        if let Some(physical) = &self.physical_interface {
+            use std::fmt::Write as _;
+            for (uid, source_port, destination, udp) in &self.test_socket_permits {
+                let family = if destination.is_ipv4() {
+                    "inet"
+                } else {
+                    "inet6"
+                };
+                let protocol = if *udp { "udp" } else { "tcp" };
+                let _ = writeln!(
+                    rules,
+                    "pass out quick on {physical} {family} proto {protocol} from any port {source_port} to {} port {} user {uid} keep state",
+                    destination.ip(),
+                    destination.port(),
+                );
+            }
+        }
+        if self.persistent_kill_switch {
+            rules.push_str("block drop quick all label \"ordonnanz-kill-switch\"\n");
+        } else if self.holding_profile_switch {
+            rules.push_str("block drop quick all\n");
+        }
         let mut args = pf_anchor_args("-f");
         args.push("-".to_string());
         let _ = self.run("pfctl", &args, Some(&rules))?;
-        let _ = self.run("pfctl", &["-E".to_string()], None)?;
         Ok(())
     }
 }
@@ -1281,9 +1522,12 @@ impl<R: CommandRunner> Platform for MacosPlatform<R> {
                 "macOS resolver settings cannot capture a port other than 53 without a Network Extension".to_string(),
             ));
         }
-        if !ports.is_empty() {
-            self.set_dns_servers(&[IpAddr::from([127, 0, 0, 1])])?;
+        if ports.is_empty() {
+            return self.restore_dns_capture();
         }
+        self.dns_capture
+            .install()
+            .map_err(|error| PlatformError::Refused(format!("DNS capture: {error}")))?;
         self.state.dns_capture = ports.to_vec();
         Ok(())
     }
@@ -1303,10 +1547,7 @@ impl<R: CommandRunner> Platform for MacosPlatform<R> {
             let _ = self.run("route", &args, None)?;
             self.state.blocked_families.clear();
         }
-        if !self.state.dns_capture.is_empty() {
-            self.set_dns_servers(&[])?;
-            self.state.dns_capture.clear();
-        }
+        self.restore_dns_capture()?;
         self.state.routed_families.clear();
         Ok(())
     }
@@ -1314,19 +1555,6 @@ impl<R: CommandRunner> Platform for MacosPlatform<R> {
     fn remove_permit(&mut self) -> Result<(), PlatformError> {
         let permit = self.state.permits.pop();
         if let Some(server) = permit {
-            let args = match self.physical_interface.as_deref() {
-                Some(physical) => {
-                    permit_route_args("delete", server, physical, self.physical_gateway)
-                }
-                None => {
-                    let mut args = vec!["-n".to_string(), "delete".to_string()];
-                    if server.is_ipv6() {
-                        args.push("-inet6".to_string());
-                    }
-                    args.extend(["-host".to_string(), server.ip().to_string()]);
-                    args
-                }
-            };
             // The old route may already be gone after a network switch; PF must still be
             // refreshed so the old permit is removed.
             if !self
@@ -1335,7 +1563,7 @@ impl<R: CommandRunner> Platform for MacosPlatform<R> {
                 .iter()
                 .any(|entry| entry.ip() == server.ip())
             {
-                let _ = self.run("route", &args, None);
+                self.delete_permit_route(server);
             }
             self.refresh_pf()?;
         }
@@ -1750,13 +1978,15 @@ impl<R: CommandRunner> MacosSystemProxy<R> {
 
     /// Disable enabled proxy endpoints on every network service that points at `host:port`.
     ///
+    /// Returns whether any matching endpoint was disabled.
+    ///
     /// This is a best-effort recovery path for an interrupted session whose in-memory
     /// snapshot was lost: it only touches endpoints already pointing at the stale listener.
     ///
     /// # Errors
     ///
     /// Returns the first command failure after attempting every matching endpoint.
-    pub fn clear_matching(&self, host: &str, port: u16) -> io::Result<()> {
+    pub fn clear_matching(&self, host: &str, port: u16) -> io::Result<bool> {
         if host.trim().is_empty() || port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1766,6 +1996,7 @@ impl<R: CommandRunner> MacosSystemProxy<R> {
         let services = self.services()?;
         parallel_map(&services, PROXY_COMMAND_WORKERS, |service| {
             let mut first_error = None;
+            let mut cleared = false;
             for (get_flag, set_state_flag) in [
                 ("-getwebproxy", "-setwebproxystate"),
                 ("-getsecurewebproxy", "-setsecurewebproxystate"),
@@ -1785,6 +2016,8 @@ impl<R: CommandRunner> MacosSystemProxy<R> {
                                 if first_error.is_none() {
                                     first_error = Some(error);
                                 }
+                            } else {
+                                cleared = true;
                             }
                         }
                     }
@@ -1797,10 +2030,10 @@ impl<R: CommandRunner> MacosSystemProxy<R> {
             }
             match first_error {
                 Some(error) => Err(error),
-                None => Ok(()),
+                None => Ok(cleared),
             }
         })
-        .map(|_| ())
+        .map(|services| services.into_iter().any(|cleared| cleared))
     }
 
     /// Whether a proxy snapshot is currently applied by this controller.
@@ -1837,6 +2070,107 @@ mod tests {
             }
             Ok(String::new())
         }
+    }
+
+    #[test]
+    fn persistent_kill_switch_limits_idle_dns_to_the_reserved_socket() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut platform = MacosPlatform::with_runner(RecordingRunner {
+            calls: Arc::clone(&calls),
+            services: "",
+        });
+        platform.adopt_persistent_kill_switch();
+        platform.set_physical_interface("en0");
+        platform.replace_pf_anchor().expect("idle block");
+        let resolver = "192.0.2.53:53".parse().unwrap();
+        assert!(
+            platform
+                .set_test_socket_permit(501, 42553, resolver, false, true)
+                .is_err()
+        );
+        assert!(
+            platform
+                .set_test_socket_permit(501, 42553, "192.0.2.53:443".parse().unwrap(), true, true)
+                .is_err()
+        );
+        platform
+            .set_test_socket_permit(501, 42553, resolver, true, true)
+            .unwrap();
+        platform.clear_kill_switch_bootstrap().unwrap();
+        let calls = calls.lock().unwrap();
+        let rules: Vec<_> = calls
+            .iter()
+            .filter_map(|call| call.stdin.as_deref())
+            .collect();
+        assert_eq!(rules.len(), 3);
+        assert!(rules.iter().all(|rules| rules.contains("block drop quick all label \"ordonnanz-kill-switch\"")));
+        assert!(!rules[0].contains("192.0.2.53"));
+        assert!(
+            rules[1].contains(
+                "on en0 inet proto udp from any port 42553 to 192.0.2.53 port 53 user 501"
+            )
+        );
+        assert!(!rules[2].contains("192.0.2.53"));
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.args == ["-k", "0.0.0.0/0", "-k", "192.0.2.53"])
+        );
+    }
+
+    #[test]
+    fn persistent_kill_switch_allows_the_tunnel_without_a_direct_bypass_lane() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut platform = MacosPlatform::with_runner(RecordingRunner {
+            calls: Arc::clone(&calls),
+            services: "",
+        });
+        platform.set_interface("utun9");
+        platform.set_physical_interface("en0");
+        platform.configure_persistent_kill_switch(true);
+        platform
+            .install_transport_permits(&["192.0.2.9:443".parse().unwrap()])
+            .unwrap();
+        let calls = calls.lock().unwrap();
+        let rules = calls
+            .iter()
+            .rev()
+            .find_map(|call| call.stdin.as_deref())
+            .unwrap();
+        assert!(rules.contains("pass out quick on utun9 all keep state (if-bound)"));
+        assert!(rules.contains("to 192.0.2.9 port 443"));
+        assert!(!rules.contains("to <ordonnanz_direct>"));
+        assert!(rules.ends_with("block drop quick all label \"ordonnanz-kill-switch\"\n"));
+    }
+
+    #[test]
+    fn profile_switch_keeps_the_replacement_anchor_free_of_direct_bypass_until_ready() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut platform = MacosPlatform::with_runner(RecordingRunner {
+            calls: Arc::clone(&calls),
+            services: "",
+        });
+        platform.set_interface("utun9");
+        platform.defer_profile_switch_direct();
+        platform.replace_pf_anchor().expect("replacement guard");
+        let ip = "192.0.2.9".parse().expect("address");
+        platform
+            .finish_profile_switch_direct(&[ip])
+            .expect("publish direct");
+        let calls = calls.lock().expect("calls");
+        let rule_loads: Vec<_> = calls
+            .iter()
+            .filter_map(|call| call.stdin.as_deref())
+            .collect();
+        assert_eq!(rule_loads.len(), 2);
+        assert!(rule_loads[0].contains("pass out on utun9 all keep state (if-bound)"));
+        assert!(!rule_loads[0].contains("to <ordonnanz_direct>"));
+        assert!(rule_loads[1].contains("to <ordonnanz_direct>"));
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.args.ends_with(&["add".into(), "192.0.2.9".into()]))
+        );
     }
 
     #[test]
@@ -1889,6 +2223,44 @@ mod tests {
         assert!(pf_updates[0].contains("192.0.2.3 port 8443"));
         assert!(pf_updates[0].contains("2001:db8::3 port 443"));
         assert_eq!(calls[4].program, "pfctl");
+        drop(calls);
+        platform.runner.calls.lock().unwrap().clear();
+        platform.revoke_transport_permits().unwrap();
+        platform.revoke_transport_permits().unwrap();
+        assert!(platform.state().permits.is_empty());
+        let calls = platform.runner.calls.lock().unwrap();
+        let updates: Vec<_> = calls
+            .iter()
+            .filter_map(|call| call.stdin.as_deref())
+            .collect();
+        assert_eq!(updates.len(), 1);
+        assert!(!updates[0].contains("192.0.2.3"));
+        assert!(!updates[0].contains("2001:db8::3"));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(
+                    |call| call.program == "route" && call.args.iter().any(|arg| arg == "delete")
+                )
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn failed_cleanup_retains_transport_permits_for_retry() {
+        struct FailPf;
+        impl CommandRunner for FailPf {
+            fn run(&self, program: &str, _: &[String], _: Option<&str>) -> io::Result<String> {
+                assert_eq!(program, "pfctl");
+                Err(io::Error::other("PF unavailable"))
+            }
+        }
+        let mut platform = MacosPlatform::with_runner(FailPf);
+        let server = "192.0.2.3:443".parse().unwrap();
+        platform.state.permits.push(server);
+        assert!(platform.revoke_transport_permits().is_err());
+        assert_eq!(platform.state.permits, [server]);
     }
 
     #[test]
@@ -2141,7 +2513,7 @@ default            192.168.50.1       UGScIg                en1
             rules.contains("pass out quick proto { tcp udp } to <ordonnanz_direct> keep state\n")
         );
         assert!(rules.contains("pass on lo0 all\n"));
-        assert!(rules.contains("pass out on utun7 all\n"));
+        assert!(rules.contains("pass out on utun7 all keep state (if-bound)\n"));
         assert!(
             rules.contains("pass out quick proto { tcp udp } to 203.0.113.9 port 443 keep state\n")
         );
@@ -2169,7 +2541,7 @@ default            192.168.50.1       UGScIg                en1
         platform.set_physical_interface("en0");
         let plan = TunnelPlan {
             families: vec![Family::V4],
-            dns_capture: vec![53],
+            dns_capture: vec![],
             server: SocketAddr::from(([203, 0, 113, 9], 443)),
             ipv6: Ipv6Policy::Block,
         };
@@ -2178,7 +2550,6 @@ default            192.168.50.1       UGScIg                en1
         assert!(state.drop_rule);
         assert_eq!(state.routed_families, vec![Family::V4]);
         assert_eq!(state.blocked_families, vec![Family::V6]);
-        assert_eq!(state.dns_capture, vec![53]);
         assert_eq!(state.permits, vec![plan.server]);
 
         let recorded = calls.lock().expect("lock");
@@ -2190,8 +2561,6 @@ default            192.168.50.1       UGScIg                en1
                 .iter()
                 .any(|call| call.program == "route" && call.args == blackhole_route_args("add"))
         );
-        assert!(recorded.iter().any(|call| call.program == "networksetup"
-            && call.args == vec!["-setdnsservers", "Wi-Fi", "127.0.0.1"]));
     }
 
     #[test]
@@ -2354,7 +2723,7 @@ default            192.168.50.1       UGScIg                en1
             calls: Arc::clone(&calls),
             fail_flag: None,
         });
-        proxy.clear_matching("10.0.0.1", 3128).expect("clear stale");
+        assert!(proxy.clear_matching("10.0.0.1", 3128).expect("clear stale"));
         {
             let calls = calls.lock().expect("lock");
             assert!(calls.iter().any(|call| call.args
@@ -2373,7 +2742,7 @@ default            192.168.50.1       UGScIg                en1
             );
         }
         calls.lock().expect("lock").clear();
-        proxy.clear_matching("127.0.0.1", 2090).expect("no match");
+        assert!(!proxy.clear_matching("127.0.0.1", 2090).expect("no match"));
         assert!(
             !calls
                 .lock()

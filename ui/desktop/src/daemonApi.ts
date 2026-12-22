@@ -24,8 +24,17 @@ export interface AppearanceSettings {
 }
 export interface LocaleSettings { language: string; direction: string; }
 export interface WindowSettings {
+  dock_visibility?: "always" | "when_visible" | "never";
   close_to_tray: boolean; start_minimized: boolean; keep_core_running_in_background: boolean;
   auto_reconnect: boolean; tray_actions: string[];
+}
+export interface TunPriority {
+  order:
+    | "playback_upload_download" | "playback_download_upload"
+    | "upload_playback_download" | "upload_download_playback"
+    | "download_playback_upload" | "download_upload_playback";
+  strength: "strong" | "moderate" | "equal";
+  normal_interval: 1 | 2 | 4;
 }
 export interface ConnectionSettings {
   mode: string; proxy_port: number; allow_lan: boolean; mtu: number; ipv6_policy: string;
@@ -33,10 +42,16 @@ export interface ConnectionSettings {
   tun_tcp_buffer_kib?: number;
   tun_tcp_queue_chunks?: number;
   tun_poll_interval_ms?: number;
+  tun_adaptive_jitter?: boolean;
+  tun_stream_buffer_mib?: number;
+  tun_priority?: TunPriority;
   macos_tun_dns_timeout_secs?: number;
   linux_networkmanager_connectivity_workaround: boolean;
   windows_bypass_prefixes?: string[];
   strict_route?: boolean;
+  reconnect_on_network_change?: boolean;
+  kill_switch?: boolean;
+  private_direct?: boolean;
 }
 export interface TestingSettings {
   url: string; timeout_secs: number; concurrency: number; service_checks: string[];
@@ -134,10 +149,15 @@ export interface ImportResponse {
 export interface ProfileLinkPreview { name: string; source: string; losses: LossView[]; }
 export interface CheckResponse { valid: boolean; diagnostics: DiagnosticView[]; }
 export interface ExportResponse { name: string; format: string; content: string; }
-export interface TestRequest { profile?: string; kind: string; url?: string | null; timeout_secs?: number | null; services?: string[]; }
+export type ProfileTestPath = "direct" | "vpn";
+export interface TestRequest {
+  profile?: string; kind: string; url?: string | null; timeout_secs?: number | null; services?: string[];
+  network_path?: ProfileTestPath;
+}
 export interface ServiceResultView { name: string; status: string; detail: string; }
 export interface TestResultView {
-  connect_ms?: number | null;
+  reused_connection?: boolean;
+  connect_ms?: number | null; tls_ms?: number | null; response_ms?: number | null;
   latency_ms: number | null; status_code: number | null; exit_ip: string | null;
   download_bps: number | null; upload_bps: number | null; service_results: ServiceResultView[]; detail: string;
 }
@@ -192,6 +212,9 @@ export interface ImportedClientProfileView {
 }
 export interface ImportFromClientResponse {
   source_id: string; profiles: ImportedClientProfileView[]; deleted_files: string[]; notes: string[];
+}
+export interface OrphanCleanupAction {
+  kind: string; target: string; result: "stop_requested" | "cleared" | "skipped" | "failed"; detail: string;
 }
 export interface NetworkMapResponse {
   platform: string; hostname: string; generated_at: number;
@@ -417,8 +440,29 @@ export const routingApi = {
     daemonRequest<OutboundTestResponse>("POST", "/v1/outbounds/test", request),
 };
 
+// Share only running snapshots. A refresh after changing network state must start a
+// new collection after the current one finishes, even if the current one fails.
+const coalesceSnapshot = <T>(collect: () => Promise<T>) => {
+  let pending: Promise<T> | undefined;
+  const request = (afterPending = false): Promise<T> => {
+    if (pending) {
+      return afterPending ? pending.then(() => request(), () => request()) : pending;
+    }
+    pending = collect().finally(() => { pending = undefined; });
+    return pending;
+  };
+  return request;
+};
+
+const collectMonitoring = coalesceSnapshot(
+  () => daemonRequest<SystemMonitoringResponse>("GET", "/v1/system/monitoring"),
+);
+const collectNetworkMap = coalesceSnapshot(
+  () => daemonRequest<NetworkMapResponse>("GET", "/v1/network/map"),
+);
+
 export const systemApi = {
-  monitoring: () => daemonRequest<SystemMonitoringResponse>("GET", "/v1/system/monitoring"),
+  monitoring: () => collectMonitoring(),
 };
 
 export const importApi = {
@@ -447,6 +491,71 @@ export const networkApi = {
   connections: () => daemonRequest<ConnectionsResponse>("GET", "/v1/connections"),
   traffic: () => daemonRequest<TrafficSnapshot>("GET", "/v1/traffic"),
   trafficUsage: () => daemonRequest<TrafficUsageResponse>("GET", "/v1/traffic/usage"),
-  systemMap: () => daemonRequest<NetworkMapResponse>("GET", "/v1/network/map"),
+  systemMap: () => collectNetworkMap(),
+  refreshSystemMap: () => collectNetworkMap(true),
+  cleanupOrphans: (targets: OrphanFindingView[]) =>
+    daemonRequest<{ actions: OrphanCleanupAction[] }>("POST", "/v1/network/orphans/cleanup", { targets }),
   balancerStatus: () => daemonRequest<BalancerStatusResponse>("GET", "/v1/routes/balancers"),
+};
+
+export type OptimizerProfile = "auto" | "balanced" | "gaming" | "developer" | "work" | "streaming" | "custom";
+export type ActivityGroup = "gaming" | "communication" | "ai" | "development" | "social" | "streaming" | "downloads";
+export interface GameTitle {
+  geo_tags?: string[];
+  group?: ActivityGroup;
+  native?: boolean;
+  publisher?: string | null;
+  id: string; name: string; game: boolean; service: string; region: string; running: boolean;
+}
+export interface GameFlow {
+  geo_match?: "geoip" | "geosite" | null;
+  source?: "app" | "web";
+  focus?: "standard" | "responsive" | "media";
+  id: number; title: string; transport: string; destination: string; outbound: string;
+  priority: boolean; interactive?: boolean; first_reply_ms: number | null; stage: string | null;
+  bytes_up: number; bytes_down: number; region_hint: string | null;
+}
+export interface GamePreference {
+  id: string; region: string; ping_ms: number | null; priority: boolean;
+}
+export type DownloadAction = "compare" | "direct" | "remove" | "domain_direct" | "domain_remove";
+export interface DomainRoute {
+  token: string; title: string; category: string; host: string; subdomains: boolean; enabled: boolean;
+}
+export interface DownloadRoute {
+  domain_direct?: boolean;
+  category?: string;
+  direct_status?: string | null;
+  vpn_status?: string | null;
+  policy?: "blocked" | "direct" | "rule" | "unavailable" | null;
+  token: string; title: string; host: string; address: string;
+  checking: boolean; tested: boolean; cooldown: boolean; fresh: boolean;
+  vpn_ms: number | null; direct_ms: number | null;
+  recommended: boolean; outbound: string | null;
+}
+export interface GamingStatus {
+  geo_loaded?: string[];
+  geo_loading?: string | null;
+  geo_error?: string | null;
+  profile?: OptimizerProfile;
+  service_keepalive?: boolean;
+  downloads?: DownloadRoute[];
+  domain_routes?: DomainRoute[];
+  session?: string;
+  preferences?: Record<string, GamePreference>;
+  available: boolean; active: boolean; enabled: boolean; measured_groups: boolean; update_seconds: number;
+  titles: GameTitle[]; flows: GameFlow[];
+}
+export const gamingApi = {
+  loadGeo: (enabled: boolean, load_geo: string) =>
+    daemonRequest<GamingStatus>("PUT", "/v1/gaming", {enabled, load_geo}),
+  preset: (enabled: boolean, profile: OptimizerProfile) =>
+    daemonRequest<GamingStatus>("PUT", "/v1/gaming", {enabled, profile}),
+  download: (enabled: boolean, token: string, action: DownloadAction) =>
+    daemonRequest<GamingStatus>("PUT", "/v1/gaming", {enabled, download: {token, action}}),
+  status: () => daemonRequest<GamingStatus>("GET", "/v1/gaming"),
+  save: (enabled: boolean, preference: GamePreference) =>
+    daemonRequest<GamingStatus>("PUT", "/v1/gaming", {enabled, preference}),
+  configure: (enabled: boolean, pause_updates?: boolean) =>
+    daemonRequest<GamingStatus>("PUT", "/v1/gaming", { enabled, pause_updates }),
 };

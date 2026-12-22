@@ -59,7 +59,7 @@ const networkTestAction = (
 export const PAGE_SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
   // Connection page
   pageAction("connection", "section-status", "Sections", "Connection status", "Jump to the connection status and connect controls.", "1", "connection.status", "section"),
-  pageAction("connection", "section-tests", "Sections", "Advanced connection tests", "Open or close the advanced connection tests.", "2", "connection.tests"),
+  pageAction("connection", "section-tests", "Sections", "Test", "Jump to the Test panel.", "2", "connection.profile-test", "section"),
   pageAction("connection", "section-traffic", "Sections", "Traffic", "Jump to session and lifetime traffic totals.", "3", "connection.traffic", "section"),
   pageAction("connection", "section-identity", "Sections", "Mode and identity", "Jump to the active mode, resolver and local proxy details.", "4", "connection.identity", "section"),
   pageAction("connection", "section-readiness", "Sections", "Backend readiness", "Jump to capability flags reported by the daemon.", "5", "connection.readiness", "section"),
@@ -88,13 +88,13 @@ export const PAGE_SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
   pageAction("connection", "hide-tip", "Actions", "Hide this mode tip", "Dismiss the current connection mode tip.", "h", "connection.hide-tip"),
 
   // Profiles page
-  pageAction("profiles", "add", "Actions", "Add menu", "Open choices for a profile, subscription or local group.", "1", "profiles.add"),
+  pageAction("profiles", "add", "Actions", "Add menu", "Open choices for a profile or local group.", "1", "profiles.add"),
   pageAction("profiles", "columns", "Actions", "Table columns", "Show, hide or reorder profile table columns.", "2", "profiles.columns"),
   pageAction("profiles", "test", "Actions", "Test profiles", "Open testing for profiles in the current group.", "4", "profiles.test"),
   pageAction("profiles", "list", "Sections", "Profiles list", "Jump to the profiles list and tools.", "3", "profiles.list", "section"),
   pageAction("profiles", "client-import", "Actions", "Import from other VPN apps", "Open the installed-app import dialog.", "5", "profiles.client-import"),
   pageAction("profiles", "subscriptions-list", "Sections", "Subscriptions list", "Jump to stored subscriptions.", "6", "profiles.subscriptions-list", "section"),
-  pageAction("profiles", "subscriptions-add", "Sections", "Add subscription", "Jump to the add subscription form.", "7", "profiles.subscriptions-add", "section"),
+  pageAction("profiles", "subscriptions-add", "Actions", "Add subscription", "Open the add subscription form.", "7", "profiles.subscriptions-add"),
   pageAction("profiles", "table", "Sections", "Profile table", "Focus the profile table.", "8", "profiles.table", "section"),
   pageAction("profiles", "groups", "Sections", "Profile groups", "Jump to the profile group selector.", "g", "profiles.groups", "section"),
   pageAction("profiles", "import-toggle", "Actions", "Import profile", "Open the share link or JSONC import dialog.", "i", "profiles.import-toggle"),
@@ -111,8 +111,8 @@ export const PAGE_SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
   pageAction("profiles", "subscription-name", "Add subscription", "Subscription name", "Focus the subscription name field.", "j", "profiles.subscription-name", "focus"),
   pageAction("profiles", "subscription-url", "Add subscription", "Provider URL", "Focus the provider URL field.", "k", "profiles.subscription-url", "focus"),
   pageAction("profiles", "subscription-interval", "Add subscription", "Interval", "Focus the update interval field.", "p", "profiles.subscription-interval", "focus"),
-  pageAction("profiles", "subscription-auto-update", "Add subscription", "Auto-update enabled", "Toggle automatic subscription updates.", "t", "profiles.subscription-auto-update"),
-  pageAction("profiles", "subscription-allow-private", "Add subscription", "Allow private/loopback destinations", "Toggle permission for local private providers.", "y", "profiles.subscription-allow-private"),
+  pageAction("profiles", "subscription-auto-update", "Add subscription", "Auto-update", "Toggle automatic subscription updates.", "t", "profiles.subscription-auto-update"),
+  pageAction("profiles", "subscription-allow-private", "Add subscription", "Allow local subscription servers", "Toggle access to subscription servers on your computer or local network.", "y", "profiles.subscription-allow-private"),
   pageAction("profiles", "subscription-include", "Add subscription", "Include globs", "Focus the include globs field.", "q", "profiles.subscription-include", "focus"),
   pageAction("profiles", "subscription-exclude", "Add subscription", "Exclude globs", "Focus the exclude globs field.", "z", "profiles.subscription-exclude", "focus"),
   pageAction("profiles", "subscription-protocols", "Add subscription", "Protocol allowlist", "Focus the protocol allowlist field.", "x", "profiles.subscription-protocols", "focus"),
@@ -150,6 +150,10 @@ export const PAGE_SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
   pageAction("logs", "follow", "Filters", "Follow live updates", "Toggle continuous log fetching.", "u", "logs.follow"),
   pageAction("logs", "confirm-cancel", "Clear dialog", "Cancel clear", "Cancel clearing entries.", "n", "logs.confirm-cancel"),
   pageAction("logs", "confirm-clear", "Clear dialog", "Confirm clear entries", "Confirm permanently clearing the active log tab.", "y", "logs.confirm-clear"),
+
+  pageAction("gaming", "search", "Library", "Search apps and games", "Find a supported game or app.", "f", "gaming.search", "focus"),
+  pageAction("gaming", "auto", "Library", "Auto select", "Follow the active game or app.", "a", "gaming.auto"),
+  pageAction("gaming", "test", "Actions", "Test latency", "Time the selected service through the connected profile.", "t", "gaming.test"),
 
   // Connections page
   pageAction("connections", "main", "Sections", "Connections panel", "Jump to the connections overview.", "1", "connections.main", "section"),
@@ -245,7 +249,7 @@ export const PAGE_SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
   // Core page
   pageAction("core", "tab-install", "Sections", "Install & PATH tab", "Show core installation and PATH options.", "1", "core.tab.install"),
   pageAction("core", "tab-connection", "Sections", "Connection tab", "Show daemon connection mode and listener defaults.", "2", "core.tab.connection"),
-  pageAction("core", "tab-limits", "Sections", "Connection limits tab", "Show maximum open connections.", "3", "core.tab.limits"),
+  pageAction("core", "tab-limits", "Sections", "Connection limits tab", "Show proxy and tunnel limits.", "3", "core.tab.limits"),
   pageAction("core", "tab-testing", "Sections", "Testing defaults tab", "Show daemon network test defaults.", "4", "core.tab.testing"),
   pageAction("core", "tab-subscriptions", "Sections", "Subscriptions tab", "Show subscription defaults and provider parameters.", "5", "core.tab.subscriptions"),
   pageAction("core", "tab-logging", "Sections", "Logging tab", "Show daemon logging defaults.", "6", "core.tab.logging"),
@@ -264,7 +268,7 @@ export const PAGE_SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
   pageAction("core", "ipv6", "Connection", "IPv6 policy", "Focus the IPv6 policy selector.", "v", "core.ipv6", "focus"),
   pageAction("core", "allow-lan", "Connection", "Allow LAN clients", "Toggle LAN access to the local proxy.", "l", "core.allow-lan"),
   pageAction("core", "insecure-tls", "Connection", "Allow insecure TLS", "Toggle the stored insecure TLS permission.", "k", "core.insecure-tls"),
-  pageAction("core", "max-connections", "Connection limits", "Maximum open connections", "Focus the connection limit field.", "x", "core.max-connections", "focus"),
+  pageAction("core", "max-connections", "Connection limits", "Proxy buffer budget (8 KiB units)", "Focus the proxy buffer budget.", "x", "core.max-connections", "focus"),
   pageAction("core", "log-level", "Logging", "Log level", "Focus the daemon log level selector.", "g", "core.log-level", "focus"),
   pageAction("core", "update-auto", "Integrations", "Check for updates automatically", "Toggle automatic update checks.", "u", "core.update-auto"),
   pageAction("core", "keep-background", "Core behavior", "Keep core running in background", "Toggle keeping the daemon running after the app closes.", "b", "core.keep-background"),

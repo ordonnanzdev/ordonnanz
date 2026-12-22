@@ -11,11 +11,119 @@
 //! instead of a silent success.
 
 use std::io;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use ordonnanz_core::FlowId;
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, copy_bidirectional};
 
 use crate::flows::FlowKey;
+
+const SMALL_READ: usize = 2048;
+const IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Per-direction scratch space. Reads return immediately with whatever is available.
+/// Two full reads grow the next read, while repeated short reads or idle time release space.
+pub struct AdaptiveReadBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    full: u8,
+    small: u8,
+    growth_pool: Option<Arc<Semaphore>>,
+    growth: Option<OwnedSemaphorePermit>,
+}
+
+impl AdaptiveReadBuffer {
+    /// Start small and bound the read size by the caller's existing chunk limit.
+    pub fn new(limit: usize) -> Self {
+        let limit = limit.max(1);
+        Self {
+            bytes: vec![0; SMALL_READ.min(limit)],
+            limit,
+            full: 0,
+            small: 0,
+            growth_pool: None,
+            growth: None,
+        }
+    }
+
+    /// Charge each byte above the initial buffer to a shared pool. Growth never waits.
+    pub fn pooled(limit: usize, pool: Arc<Semaphore>) -> Self {
+        Self {
+            growth_pool: Some(pool),
+            ..Self::new(limit)
+        }
+    }
+
+    fn grow(&mut self) {
+        let next = (self.bytes.len() * 2).min(self.limit);
+        if let Some(pool) = &self.growth_pool {
+            // Large transfers yield headroom to new connections as the pool fills.
+            if next > 8192 && next > pool.available_permits() / 2 {
+                return;
+            }
+            let Ok(extra) = u32::try_from(next - self.bytes.len()) else {
+                return;
+            };
+            let Ok(credit) = pool.clone().try_acquire_many_owned(extra) else {
+                return;
+            };
+            match &mut self.growth {
+                Some(held) => held.merge(credit),
+                None => self.growth = Some(credit),
+            }
+        }
+        self.bytes.resize(next, 0);
+    }
+
+    /// Release extra scratch space as soon as the downstream queue stalls.
+    pub fn reset(&mut self) {
+        self.full = 0;
+        self.small = 0;
+        if self.bytes.len() > SMALL_READ {
+            self.bytes = vec![0; SMALL_READ];
+            self.growth = None;
+        }
+    }
+
+    /// Read one chunk, returning an empty slice at EOF.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the underlying stream's read error.
+    pub async fn read<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> io::Result<&[u8]> {
+        if self.full == 2 {
+            self.grow();
+            self.full = 0;
+        } else if self.small == 8 {
+            self.reset();
+        }
+        let count = if self.bytes.len() > SMALL_READ {
+            // AsyncReadExt::read is cancellation safe. Only expanded buffers need a timer.
+            match tokio::time::timeout(IDLE_RELEASE, reader.read(&mut self.bytes)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    self.reset();
+                    reader.read(&mut self.bytes).await?
+                }
+            }
+        } else {
+            reader.read(&mut self.bytes).await?
+        };
+        let size = self.bytes.len();
+        self.full = if count == size && size < self.limit {
+            self.full + 1
+        } else {
+            0
+        };
+        self.small = if size > SMALL_READ && count <= SMALL_READ / 2 {
+            self.small + 1
+        } else {
+            0
+        };
+        Ok(&self.bytes[..count])
+    }
+}
 
 /// How a flow ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +180,61 @@ mod tests {
     use super::*;
     use crate::flows::Transport;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_reader_keeps_serving_when_growth_is_denied_and_releases_idle_credit() {
+        let pool = Arc::new(Semaphore::new(2048));
+        let mut first = AdaptiveReadBuffer::pooled(8192, pool.clone());
+        let mut second = AdaptiveReadBuffer::pooled(8192, pool.clone());
+        let payload = vec![1; 65536];
+        let mut input = payload.as_slice();
+        for expected in [2048, 2048, 4096, 4096, 4096] {
+            assert_eq!(first.read(&mut input).await.unwrap().len(), expected);
+        }
+        assert_eq!(pool.available_permits(), 0);
+        for _ in 0..4 {
+            assert_eq!(second.read(&mut input).await.unwrap().len(), SMALL_READ);
+        }
+        let (mut source, mut reader) = duplex(16);
+        tokio::spawn(async move {
+            tokio::time::sleep(IDLE_RELEASE * 2).await;
+            source.write_all(b"ok").await.unwrap();
+        });
+        assert_eq!(first.read(&mut reader).await.unwrap(), b"ok");
+        assert_eq!(pool.available_permits(), 2048);
+        assert_eq!(second.read(&mut input).await.unwrap().len(), 4096);
+        drop(second);
+        assert_eq!(pool.available_permits(), 2048);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_reads_follow_bursts_short_replies_and_idle_time() {
+        let (mut source, mut reader) = duplex(65536);
+        let mut buffer = AdaptiveReadBuffer::new(8192);
+        source.write_all(&[7; 20480]).await.unwrap();
+        for expected in [2048, 2048, 4096, 4096, 8192] {
+            let chunk = buffer.read(&mut reader).await.unwrap();
+            assert_eq!(chunk.len(), expected);
+            assert!(chunk.iter().all(|byte| *byte == 7));
+        }
+        for _ in 0..9 {
+            source.write_all(b"ok").await.unwrap();
+            assert_eq!(buffer.read(&mut reader).await.unwrap(), b"ok");
+        }
+        assert_eq!(buffer.bytes.capacity(), SMALL_READ);
+        source.write_all(&[1; 8192]).await.unwrap();
+        for _ in 0..3 {
+            buffer.read(&mut reader).await.unwrap();
+        }
+        assert_eq!(buffer.bytes.len(), 4096);
+        tokio::spawn(async move {
+            tokio::time::sleep(IDLE_RELEASE * 2).await;
+            source.write_all(b"resume").await.unwrap();
+        });
+        assert_eq!(buffer.read(&mut reader).await.unwrap(), b"resume");
+        assert_eq!(buffer.bytes.capacity(), SMALL_READ);
+        assert!(buffer.read(&mut reader).await.unwrap().is_empty());
+    }
 
     fn key() -> FlowKey {
         FlowKey::new(

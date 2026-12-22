@@ -7,20 +7,24 @@
 //! addresses back to recently resolved hostnames so domain rules (geosite/bypass lists) also
 //! apply to IP-only TUN packets.
 
-use std::collections::HashMap;
+pub(crate) use ordonnanz_client_core::domain_cache::DomainCache;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, RawFd as RawSocket};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawSocket as _, RawSocket};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
+use std::time::Duration;
 
-use ordonnanz_client_core::connector::{OutboundConfig, connect_outbound, connect_outbound_udp};
+use ordonnanz_client_core::connector::{
+    OutboundConfig, connect_outbound, connect_outbound_udp, connect_pooled,
+};
 use ordonnanz_client_core::datagrams::{DatagramHalves, DatagramReceiver, DatagramSender};
 use ordonnanz_client_core::netstack::FlowDialer;
-use ordonnanz_client_core::outbound::{OutboundError, OutboundIo};
+use ordonnanz_client_core::outbound::{OutboundError, OutboundIo, XhttpPool};
 use ordonnanz_client_core::tun::BoxFuture;
 use ordonnanz_client_core::{FlowKey, FlowObserver, FlowRouteInfo, Runtime, RuntimeSnapshot};
 use ordonnanz_config::{DIRECT_OUTBOUND, REJECT_OUTBOUND};
@@ -28,71 +32,12 @@ use ordonnanz_core::{Host, Target};
 use ordonnanz_route::{Network, Query};
 use tokio::net::{TcpSocket, UdpSocket};
 
-const DOMAIN_TTL: Duration = Duration::from_secs(600);
-const MAX_DOMAIN_ENTRIES: usize = 4096;
+pub(crate) mod downloads;
+
 /// Number of fresh-source-port attempts for a direct TCP connection.
 const DIRECT_TCP_ATTEMPTS: usize = 3;
 /// Per-attempt bound so a stale remote tuple is retried instead of hanging.
 const DIRECT_TCP_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Clone)]
-struct CachedDomain {
-    domain: String,
-    expires: Instant,
-}
-
-/// Bounded reverse DNS map used only as a route-domain hint for captured TUN flows.
-#[derive(Debug, Default)]
-pub(crate) struct DomainCache {
-    entries: Mutex<HashMap<IpAddr, CachedDomain>>,
-}
-
-impl DomainCache {
-    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, CachedDomain>> {
-        match self.entries.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
-    }
-
-    /// Record the answer addresses returned for a queried hostname.
-    pub(crate) fn record(&self, domain: &str, answers: &[IpAddr]) {
-        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-        if domain.is_empty() || answers.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let expires = now + DOMAIN_TTL;
-        let mut entries = self.lock();
-        if entries.len() >= MAX_DOMAIN_ENTRIES {
-            entries.retain(|_, entry| entry.expires > now);
-            if entries.len() >= MAX_DOMAIN_ENTRIES {
-                entries.clear();
-            }
-        }
-        for answer in answers {
-            entries.insert(
-                *answer,
-                CachedDomain {
-                    domain: domain.clone(),
-                    expires,
-                },
-            );
-        }
-    }
-
-    /// Return the most recently resolved hostname for an address, when unexpired.
-    pub(crate) fn lookup(&self, ip: IpAddr) -> Option<String> {
-        let now = Instant::now();
-        let mut entries = self.lock();
-        let expired = entries.get(&ip).is_some_and(|entry| entry.expires <= now);
-        if expired {
-            entries.remove(&ip);
-            return None;
-        }
-        entries.get(&ip).map(|entry| entry.domain.clone())
-    }
-}
 
 /// Compute one route decision and the metadata captured at decision time.
 fn route_decision(
@@ -120,7 +65,7 @@ fn route_decision(
         process: None,
         protocol: None,
     };
-    crate::local_proxy::resolve_connection_route(snapshot, &query, domain.as_deref())
+    crate::local_proxy::base_connection_route(snapshot, &query, domain.as_deref())
 }
 
 fn reject_error() -> OutboundError {
@@ -134,6 +79,26 @@ fn reject_error() -> OutboundError {
 pub(crate) trait DirectEgress: Send + Sync {
     /// Permit a direct socket to connect to `destination` through the physical side.
     fn allow_direct(&self, destination: SocketAddr) -> Result<(), OutboundError>;
+
+    /// Permit only this reserved socket through macOS PF for one profile test.
+    #[cfg(target_os = "macos")]
+    fn allow_test_socket(
+        &self,
+        socket: std::os::fd::OwnedFd,
+        source_port: u16,
+        destination: SocketAddr,
+        udp: bool,
+    ) -> io::Result<crate::driver_macos::TestSocketPermit>;
+
+    /// Permit only this reserved socket through Windows WFP for one profile test.
+    #[cfg(target_os = "windows")]
+    fn allow_test_socket(
+        &self,
+        socket: std::os::windows::io::OwnedSocket,
+        source_port: u16,
+        destination: SocketAddr,
+        udp: bool,
+    ) -> io::Result<crate::driver_windows::TestSocketPermit>;
 
     /// Resolve the physical interface a direct socket must be bound to.
     fn interface(&self) -> io::Result<String>;
@@ -150,7 +115,9 @@ pub(crate) trait DirectEgress: Send + Sync {
 /// Flow dialer that follows the runtime router for every TCP and UDP flow.
 #[derive(Clone)]
 pub(crate) struct RoutedFlowDialer {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pool: XhttpPool,
+    pub(crate) downloads: Arc<downloads::Advisor>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     worker: Option<Arc<crate::update_worker::Worker>>,
     runtime: Arc<Runtime>,
     domains: Arc<DomainCache>,
@@ -158,9 +125,10 @@ pub(crate) struct RoutedFlowDialer {
 }
 
 impl RoutedFlowDialer {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn generation(&self, worker: Arc<crate::update_worker::Worker>) -> Self {
         Self {
+            pool: Default::default(),
             worker: Some(worker),
             ..self.clone()
         }
@@ -173,9 +141,11 @@ impl RoutedFlowDialer {
         direct_egress: Option<Arc<dyn DirectEgress>>,
     ) -> Self {
         Self {
+            pool: Default::default(),
+            downloads: Default::default(),
             runtime,
             domains,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             worker: None,
             direct_egress,
         }
@@ -183,7 +153,8 @@ impl RoutedFlowDialer {
 }
 
 async fn dial_selected(
-    #[cfg(any(target_os = "linux", target_os = "macos"))] worker: Option<
+    pool: Option<(XhttpPool, u64)>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))] worker: Option<
         Arc<crate::update_worker::Worker>,
     >,
     config: Option<OutboundConfig>,
@@ -214,18 +185,27 @@ async fn dial_selected(
     if outbound == REJECT_OUTBOUND {
         return Err(reject_error());
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(worker) = worker.as_ref().and_then(|worker| worker.ready()) {
         let stream = worker
-            .open(config.ok_or_else(missing_connector)?, target, false)
+            .open(
+                config.ok_or_else(missing_connector)?,
+                target,
+                false,
+                pool.map(|(_, generation)| (generation, outbound)),
+            )
             .await?;
         return Ok(Box::new(stream));
     }
-    connect_outbound(&config.ok_or_else(missing_connector)?, target).await
+    let config = config.ok_or_else(missing_connector)?;
+    if let Some((pool, generation)) = pool {
+        return connect_pooled(&config, target, &pool, generation, &outbound).await;
+    }
+    connect_outbound(&config, target).await
 }
 
 async fn open_datagram_selected(
-    #[cfg(any(target_os = "linux", target_os = "macos"))] worker: Option<
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))] worker: Option<
         Arc<crate::update_worker::Worker>,
     >,
     config: Option<OutboundConfig>,
@@ -256,10 +236,10 @@ async fn open_datagram_selected(
     if outbound == REJECT_OUTBOUND {
         return Err(reject_error());
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(worker) = worker.as_ref().and_then(|worker| worker.ready()) {
         let stream = worker
-            .open(config.ok_or_else(missing_connector)?, target, true)
+            .open(config.ok_or_else(missing_connector)?, target, true, None)
             .await?;
         return Ok(crate::update_worker::datagrams(stream));
     }
@@ -278,19 +258,27 @@ fn missing_connector() -> OutboundError {
 }
 
 impl FlowDialer for RoutedFlowDialer {
+    fn cached_domain(&self, ip: IpAddr) -> Option<String> {
+        self.domains.scheduling_hint(ip)
+    }
+
     fn dial(
         &self,
         target: Target,
     ) -> BoxFuture<'static, Result<Box<dyn OutboundIo>, OutboundError>> {
         let snapshot = self.runtime.snapshot();
-        let (outbound, _) = route_decision(&snapshot, &self.domains, &target, Network::Tcp);
+        let (_, mut info) = route_decision(&snapshot, &self.domains, &target, Network::Tcp);
+        crate::local_proxy::apply_ordinary_route(&snapshot, Network::Tcp, &mut info);
+        let outbound = info.outbound;
         let config = snapshot.outbound(&outbound).cloned();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let worker = self.worker.clone();
         let direct_egress = self.direct_egress.clone();
+        let pool = Some((self.pool.clone(), snapshot.generation()));
         Box::pin(async move {
             dial_selected(
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                pool,
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 worker,
                 config,
                 direct_egress,
@@ -309,15 +297,79 @@ impl FlowDialer for RoutedFlowDialer {
         observer: &Arc<dyn FlowObserver>,
     ) -> BoxFuture<'static, Result<Box<dyn OutboundIo>, OutboundError>> {
         let snapshot = self.runtime.snapshot();
-        let (outbound, info) = route_decision(&snapshot, &self.domains, &target, Network::Tcp);
-        observer.decided(flow_id, key, &info);
-        let config = snapshot.outbound(&outbound).cloned();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let pool = Some((self.pool.clone(), snapshot.generation()));
+        let decision = route_decision(&snapshot, &self.domains, &target, Network::Tcp);
+        let matches_ip = match target.host {
+            Host::Ipv4(ip) => key.destination == SocketAddr::new(ip.into(), target.port),
+            Host::Ipv6(ip) => key.destination == SocketAddr::new(ip.into(), target.port),
+            Host::Domain(_) => false,
+        };
+        if let Some((revision, name)) = matches_ip
+            .then(|| self.download_route(&snapshot, key, &decision.1))
+            .flatten()
+        {
+            let dialer = self.clone();
+            let key = key.clone();
+            let observer = observer.clone();
+            return Box::pin(async move {
+                let attempt = dial_selected(
+                    None,
+                    None,
+                    None,
+                    dialer.direct_egress.clone(),
+                    target.clone(),
+                    DIRECT_OUTBOUND.into(),
+                );
+                if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), attempt).await
+                {
+                    let mut info = decision.1;
+                    info.outbound = name;
+                    info.outcome = ordonnanz_client_core::FlowOutcome::Direct;
+                    info.stage = "gaming-download".into();
+                    info.balancer = None;
+                    observer.decided(flow_id, &key, &info);
+                    return Ok(stream);
+                }
+                dialer.downloads.failed(revision);
+                let (outbound, config) = prepare_measured_route(
+                    snapshot,
+                    &dialer.domains,
+                    decision,
+                    Network::Tcp,
+                    flow_id,
+                    &key,
+                    &observer,
+                )
+                .await;
+                dial_selected(
+                    pool,
+                    dialer.worker,
+                    config,
+                    dialer.direct_egress,
+                    target,
+                    outbound,
+                )
+                .await
+            });
+        }
+        let selection = prepare_measured_route(
+            snapshot,
+            &self.domains,
+            decision,
+            Network::Tcp,
+            flow_id,
+            key,
+            observer,
+        );
+
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let worker = self.worker.clone();
         let direct_egress = self.direct_egress.clone();
         Box::pin(async move {
+            let (outbound, config) = selection.await;
             dial_selected(
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                pool,
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 worker,
                 config,
                 direct_egress,
@@ -333,14 +385,16 @@ impl FlowDialer for RoutedFlowDialer {
         target: Target,
     ) -> BoxFuture<'static, Result<DatagramHalves, OutboundError>> {
         let snapshot = self.runtime.snapshot();
-        let (outbound, _) = route_decision(&snapshot, &self.domains, &target, Network::Udp);
+        let (_, mut info) = route_decision(&snapshot, &self.domains, &target, Network::Udp);
+        crate::local_proxy::apply_ordinary_route(&snapshot, Network::Udp, &mut info);
+        let outbound = info.outbound;
         let config = snapshot.outbound(&outbound).cloned();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let worker = self.worker.clone();
         let direct_egress = self.direct_egress.clone();
         Box::pin(async move {
             open_datagram_selected(
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 worker,
                 config,
                 direct_egress,
@@ -359,15 +413,24 @@ impl FlowDialer for RoutedFlowDialer {
         observer: &Arc<dyn FlowObserver>,
     ) -> BoxFuture<'static, Result<DatagramHalves, OutboundError>> {
         let snapshot = self.runtime.snapshot();
-        let (outbound, info) = route_decision(&snapshot, &self.domains, &target, Network::Udp);
-        observer.decided(flow_id, key, &info);
-        let config = snapshot.outbound(&outbound).cloned();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let decision = route_decision(&snapshot, &self.domains, &target, Network::Udp);
+        let selection = prepare_measured_route(
+            snapshot,
+            &self.domains,
+            decision,
+            Network::Udp,
+            flow_id,
+            key,
+            observer,
+        );
+
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let worker = self.worker.clone();
         let direct_egress = self.direct_egress.clone();
         Box::pin(async move {
+            let (outbound, config) = selection.await;
             open_datagram_selected(
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 worker,
                 config,
                 direct_egress,
@@ -516,6 +579,56 @@ async fn connect_direct_udp(
         }),
         Box::new(DirectDatagramReceiver { socket }),
     ))
+}
+
+fn prepare_measured_route(
+    snapshot: Arc<RuntimeSnapshot>,
+    domains: &DomainCache,
+    decision: (String, FlowRouteInfo),
+    network: Network,
+    id: u64,
+    key: &FlowKey,
+    observer: &Arc<dyn FlowObserver>,
+) -> BoxFuture<'static, (String, Option<OutboundConfig>)> {
+    use ordonnanz_client_core::FlowOutcome;
+    let (mut outbound, mut info) = decision;
+    if cfg!(target_os = "windows")
+        && info.outcome != FlowOutcome::Block
+        && domains
+            .scheduling_hint(key.destination.ip())
+            .is_some_and(|host| observer.block_background(&host))
+    {
+        outbound = REJECT_OUTBOUND.to_owned();
+        info.outcome = FlowOutcome::Block;
+        info.stage = "gaming-background".into();
+        info.balancer = None;
+        info.outbound.clone_from(&outbound);
+    }
+    let Some((ordinary, game)) = crate::local_proxy::measured_choices(&snapshot, network, &info)
+    else {
+        observer.decided(id, key, &info);
+        let config = snapshot.outbound(&outbound).cloned();
+        return Box::pin(std::future::ready((outbound, config)));
+    };
+    let signal = observer.game_route(id);
+    let observer = observer.clone();
+    let key = key.clone();
+    Box::pin(async move {
+        let priority = if let Some(mut rx) = signal {
+            // Attribution can change the exit only when the two choices differ.
+            if ordinary != game && rx.borrow_and_update().is_none() {
+                let _ = tokio::time::timeout(Duration::from_millis(5), rx.changed()).await;
+            }
+            *rx.borrow() == Some(true)
+        } else {
+            false
+        };
+        let chosen = if priority { game } else { ordinary };
+        crate::local_proxy::apply_exit(&snapshot, &mut info, &chosen, priority);
+        observer.decided(id, &key, &info);
+        let config = snapshot.outbound(&chosen).cloned();
+        (chosen, config)
+    })
 }
 
 #[cfg(test)]
@@ -671,6 +784,9 @@ mod tests {
     }
 
     impl FlowObserver for DecisionObserver {
+        fn gaming(&self, id: u64) -> Option<tokio::sync::watch::Receiver<Option<bool>>> {
+            Some(tokio::sync::watch::channel(Some(id == 42)).1)
+        }
         fn opened(&self, _flow_id: u64, _key: &FlowKey) {}
         fn decided(&self, _flow_id: u64, _key: &FlowKey, route: &FlowRouteInfo) {
             self.decisions
@@ -687,6 +803,129 @@ mod tests {
             _reason: &str,
         ) {
         }
+    }
+
+    #[tokio::test]
+    async fn gaming_and_ordinary_flows_choose_only_a_measured_member() {
+        use ordonnanz_client_core::observatory::{ProbeRunner, ProbeSchedule};
+        use ordonnanz_route::balancer::{Balancer, Membership, Strategy};
+        let members = vec!["primary".to_owned(), "secondary".to_owned()];
+        let group = Balancer::compile(
+            &members,
+            Membership::Members(&members),
+            Strategy::RoundRobin,
+            None,
+        )
+        .unwrap();
+        let connectors = ["primary", "secondary", "outside"]
+            .map(|tag| {
+                (
+                    tag.to_string(),
+                    OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+                        udp_mode: Default::default(),
+                        server: format!("{tag}.example"),
+                        port: 443,
+                        uuid: "00112233-4455-6677-8899-aabbccddeeff".into(),
+                        flow: None,
+                        encryption: Some("none".into()),
+                        tls: None,
+                        xhttp: None,
+                        post_quantum: Default::default(),
+                        mark: None,
+                    }),
+                )
+            })
+            .into();
+
+        let runner = Arc::new(ProbeRunner::new(
+            vec!["primary".into(), "secondary".into(), "outside".into()],
+            ProbeSchedule {
+                interval: Duration::from_millis(1),
+                timeout: Duration::from_secs(2),
+                concurrency: 3.try_into().unwrap(),
+                window: 4.try_into().unwrap(),
+                retain_samples: true,
+            },
+            |config| {
+                Box::pin(async move {
+                    let ms = match config.server() {
+                        "primary.example" => 80,
+                        "secondary.example" => 10,
+                        _ => 0,
+                    };
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    true
+                })
+            },
+        ));
+        let snapshot = Runtime::with_observatory(
+            Router::compile(&[], "group").unwrap(),
+            Pipeline::new(PipelineConfig::default()).unwrap(),
+            connectors,
+            [("group".into(), group)].into(),
+            Some(runner.clone()),
+        )
+        .snapshot();
+        let task = tokio::spawn({
+            let snapshot = snapshot.clone();
+            let runner = runner.clone();
+            async move { runner.run(snapshot).await }
+        });
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !runner
+                .readings()
+                .iter()
+                .all(|r| r.samples.is_some_and(|s| s.total >= 3))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        let observer: Arc<dyn FlowObserver> = Arc::new(DecisionObserver::default());
+        let key = FlowKey::new(
+            Transport::Tcp,
+            "192.0.2.1:1000".parse().unwrap(),
+            "192.0.2.2:443".parse().unwrap(),
+        );
+        for (id, expected) in [(42, "secondary"), (1, "secondary"), (2, "secondary")] {
+            let (tag, config) = prepare_measured_route(
+                snapshot.clone(),
+                &DomainCache::default(),
+                route_decision(
+                    &snapshot,
+                    &DomainCache::default(),
+                    &Target::new(Host::Domain("game.example".into()), 443),
+                    Network::Tcp,
+                ),
+                Network::Tcp,
+                id,
+                &key,
+                &observer,
+            )
+            .await;
+            assert_eq!(tag, expected);
+            assert_eq!(config.unwrap().server(), format!("{expected}.example"));
+        }
+    }
+
+    #[test]
+    fn routed_handoff_exposes_only_cached_scheduling_hints() {
+        let domains = Arc::new(DomainCache::default());
+        let dialer = Arc::new(RoutedFlowDialer::new(
+            Arc::new(runtime()),
+            domains.clone(),
+            None,
+        ));
+        let handoff = ordonnanz_client_core::handoff::FlowHandoff::new(dialer);
+        let ip = "203.0.113.1".parse().unwrap();
+        assert_eq!(handoff.cached_domain(ip), None);
+        domains.record("Media.Example.", &[ip]);
+        assert_eq!(handoff.cached_domain(ip).as_deref(), Some("media.example"));
+        domains.record("files.example", &[ip]);
+        assert_eq!(handoff.cached_domain(ip), None);
+        assert_eq!(domains.lookup(ip).as_deref(), Some("files.example"));
     }
 
     #[test]
@@ -731,30 +970,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn domain_cache_expires_and_bounds_entries() {
-        let cache = DomainCache::default();
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20));
-        cache.record("Example.COM.", &[ip]);
-        assert_eq!(cache.lookup(ip).as_deref(), Some("example.com"));
-        let mut entries = cache.lock();
-        entries.insert(
-            ip,
-            CachedDomain {
-                domain: "expired.example".to_string(),
-                expires: Instant::now() - Duration::from_secs(1),
-            },
-        );
-        drop(entries);
-        assert!(cache.lookup(ip).is_none());
-    }
-
     #[derive(Default)]
-    struct RecordingDirectEgress {
+    pub(super) struct RecordingDirectEgress {
         allowed: Mutex<Vec<SocketAddr>>,
     }
 
     impl DirectEgress for RecordingDirectEgress {
+        #[cfg(target_os = "macos")]
+        fn allow_test_socket(
+            &self,
+            _socket: std::os::fd::OwnedFd,
+            _source_port: u16,
+            _destination: SocketAddr,
+            _udp: bool,
+        ) -> io::Result<crate::driver_macos::TestSocketPermit> {
+            Err(io::Error::other(
+                "test socket permits are unavailable in this fixture",
+            ))
+        }
+
+        #[cfg(target_os = "windows")]
+        fn allow_test_socket(
+            &self,
+            _socket: std::os::windows::io::OwnedSocket,
+            _source_port: u16,
+            _destination: SocketAddr,
+            _udp: bool,
+        ) -> io::Result<crate::driver_windows::TestSocketPermit> {
+            unreachable!("routing tests do not acquire a profile-test permit");
+        }
+
         fn allow_direct(&self, destination: SocketAddr) -> Result<(), OutboundError> {
             self.allowed
                 .lock()
@@ -877,6 +1122,7 @@ mod tests {
                 (
                     tag.to_string(),
                     OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+                        udp_mode: Default::default(),
                         server: format!("{tag}.example"),
                         port: 443,
                         uuid: "00112233-4455-6677-8899-aabbccddeeff".into(),
@@ -961,6 +1207,7 @@ mod tests {
         })
         .expect("pipeline");
         let config = OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: mock_vless.ip().to_string(),
             port: mock_vless.port(),
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),

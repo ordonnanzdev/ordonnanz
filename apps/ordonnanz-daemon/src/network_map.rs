@@ -20,7 +20,9 @@ use serde_json::Value;
 ///
 /// Returns a message only when the platform itself is unsupported or no collector ran;
 /// individual missing tools are recorded in `notes`.
-pub(crate) fn collect_network_map() -> Result<NetworkMapResponse, String> {
+pub(crate) fn collect_network_map(
+    #[cfg(target_os = "windows")] probes: &WindowsNetworkProbes,
+) -> Result<NetworkMapResponse, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs() as i64);
@@ -34,12 +36,45 @@ pub(crate) fn collect_network_map() -> Result<NetworkMapResponse, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        windows::collect(now)
+        windows::collect(now, probes)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = now;
         Err("OS network map collection is implemented on macOS, Linux and Windows".to_string())
+    }
+}
+
+/// Read-only Windows observations shared by the network map and third-party detection.
+#[cfg(target_os = "windows")]
+#[derive(Default, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct WindowsNetworkProbes(std::collections::BTreeMap<String, Option<String>>);
+
+#[cfg(target_os = "windows")]
+impl WindowsNetworkProbes {
+    /// Run all read-only probes in one PowerShell process.
+    pub(crate) fn collect() -> Result<Self, String> {
+        let output = command_output(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("windows_network_probes.ps1"),
+            ],
+        )?;
+        serde_json::from_str(output.trim_start_matches('\u{feff}').trim())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Read one probe result and report a failure without discarding other observations.
+    pub(crate) fn output(&self, key: &str, failure: &str, notes: &mut Vec<String>) -> Option<&str> {
+        let output = self.0.get(key).and_then(Option::as_deref);
+        if output.is_none() {
+            notes.push(failure.to_string());
+        }
+        output
     }
 }
 
@@ -833,86 +868,53 @@ fn parse_windows_proxy(text: &str) -> Result<NetworkProxyView, String> {
 mod windows {
     use super::*;
 
-    fn powershell(script: &str) -> Result<String, String> {
-        let prefixed = format!("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; {script}");
-        command_output(
-            "powershell.exe",
-            &["-NoProfile", "-NonInteractive", "-Command", &prefixed],
-        )
-    }
-
-    pub(super) fn collect(now: i64) -> Result<NetworkMapResponse, String> {
+    pub(super) fn collect(
+        now: i64,
+        probes: &WindowsNetworkProbes,
+    ) -> Result<NetworkMapResponse, String> {
         let mut notes = Vec::new();
-        let hostname = match powershell("$env:COMPUTERNAME") {
-            Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
-            _ => {
-                notes.push("hostname query failed".to_string());
-                "unknown".to_string()
-            }
-        };
-        let adapters = match powershell(
-            "Get-NetAdapter | Select-Object Name,InterfaceDescription,Status,MacAddress,MtuSize | ConvertTo-Json -Compress",
-        ) {
-            Ok(text) => text,
-            Err(error) => {
-                notes.push(format!("Get-NetAdapter unavailable: {error}"));
-                "[]".to_string()
-            }
-        };
-        let addresses = match powershell(
-            "Get-NetIPAddress | Select-Object InterfaceAlias,AddressFamily,IPAddress,PrefixLength | ConvertTo-Json -Compress",
-        ) {
-            Ok(text) => text,
-            Err(error) => {
-                notes.push(format!("Get-NetIPAddress unavailable: {error}"));
-                "[]".to_string()
-            }
-        };
-        let interfaces = match parse_windows_interfaces(&adapters, &addresses) {
+        let hostname = probes
+            .output("hostname", "hostname query failed", &mut notes)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        let adapters = probes
+            .output("adapters", "Get-NetAdapter unavailable", &mut notes)
+            .unwrap_or("[]");
+        let addresses = probes
+            .output("addresses", "Get-NetIPAddress unavailable", &mut notes)
+            .unwrap_or("[]");
+        let interfaces = match parse_windows_interfaces(adapters, addresses) {
             Ok(interfaces) => interfaces,
             Err(error) => {
                 notes.push(format!("interface JSON parse failed: {error}"));
                 Vec::new()
             }
         };
-        let routes = match powershell(
-            "Get-NetRoute | Select-Object AddressFamily,DestinationPrefix,NextHop,InterfaceAlias,RouteMetric | ConvertTo-Json -Compress",
-        ) {
-            Ok(text) => match parse_windows_routes(&text) {
+        let routes = match probes.output("routes", "Get-NetRoute unavailable", &mut notes) {
+            Some(text) => match parse_windows_routes(text) {
                 Ok(routes) => routes,
                 Err(error) => {
                     notes.push(format!("route JSON parse failed: {error}"));
                     Vec::new()
                 }
             },
-            Err(error) => {
-                notes.push(format!("Get-NetRoute unavailable: {error}"));
-                Vec::new()
-            }
+            None => Vec::new(),
         };
-        let dns = match powershell(
-            "Get-DnsClientServerAddress | Where-Object { $_.ServerAddresses.Count -gt 0 } | Select-Object InterfaceAlias,ServerAddresses | ConvertTo-Json -Compress",
-        ) {
-            Ok(text) => parse_windows_dns(&text).unwrap_or_else(|_| {
+        let dns = match probes.output("dns", "Get-DnsClientServerAddress unavailable", &mut notes) {
+            Some(text) => parse_windows_dns(text).unwrap_or_else(|_| {
                 notes.push("DNS JSON parse failed".to_string());
                 NetworkDnsView::default()
             }),
-            Err(error) => {
-                notes.push(format!("Get-DnsClientServerAddress unavailable: {error}"));
-                NetworkDnsView::default()
-            }
+            None => NetworkDnsView::default(),
         };
-        let proxy = match powershell(
-            "Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' | Select-Object ProxyEnable,ProxyServer,AutoConfigURL,ProxyOverride | ConvertTo-Json -Compress",
-        ) {
-            Ok(text) => parse_windows_proxy(&text).unwrap_or_else(|_| {
+        let proxy = match probes.output("proxy", "proxy registry unavailable", &mut notes) {
+            Some(text) => parse_windows_proxy(text).unwrap_or_else(|_| {
                 notes.push("proxy registry parse failed".to_string());
                 NetworkProxyView::default()
             }),
-            Err(error) => {
-                notes.push(format!("proxy registry unavailable: {error}"));
-                NetworkProxyView::default()
-            }
+            None => NetworkProxyView::default(),
         };
         let default_routes = routes
             .iter()

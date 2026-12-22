@@ -85,6 +85,28 @@ class ReleaseTests(unittest.TestCase):
                 release.assemble(root, "1.2.3", "abc")
             self.assertFalse((root / "manifest.json").exists())
 
+    def test_windows_requires_live_installer(self):
+        bundle = Path("target/release/bundle/nsis")
+        bundle.mkdir(parents=True)
+        (bundle / "setup-1.2.3.exe").write_bytes(b"fixture")
+        listing = "\n".join(f"Path = {name}" for name in [
+            *(name + ".exe" for name in release.BINARIES), "wintun.dll",
+            "configure-path.ps1", "wintun-LICENSE.txt"])
+        host = "host: aarch64-pc-windows-msvc"
+        with patch.object(subprocess, "check_output", side_effect=[host, listing]):
+            with self.assertRaisesRegex(ValueError, "live installer"):
+                release.stage("windows", "aarch64")
+        Path("candidate").rmdir()
+        listing += "\nPath = $PLUGINSDIR\\live-swap.ps1"
+        with patch.object(subprocess, "check_output", side_effect=[host, listing]):
+            with self.assertRaisesRegex(ValueError, "session management"):
+                release.stage("windows", "aarch64")
+        Path("candidate").rmdir()
+        listing += "\nPath = $PLUGINSDIR\\setup-session.ps1"
+        with patch.object(subprocess, "check_output", side_effect=[host, listing]):
+            release.stage("windows", "aarch64")
+        self.assertEqual(len(list(Path("candidate").glob("*.exe"))), 1)
+
     def test_wrong_architecture(self):
         with patch.object(subprocess, "check_output", return_value="host: x86_64-apple-darwin"):
             with self.assertRaisesRegex(ValueError, "architecture"):

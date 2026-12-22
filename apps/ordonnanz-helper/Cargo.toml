@@ -23,6 +23,7 @@ ordonnanz-platform.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
+socket2 = "0.6"
 ordonnanz-client-core.workspace = true
 ordonnanz-ipc.workspace = true
 ordonnanz-observe.workspace = true

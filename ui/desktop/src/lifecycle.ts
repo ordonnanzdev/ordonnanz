@@ -1,4 +1,7 @@
+import type { WindowSettings } from "./daemonApi";
+
 export interface WindowBehavior {
+  dock_visibility?: WindowSettings["dock_visibility"];
   close_to_tray: boolean;
   start_minimized: boolean;
   tray_actions: string[];
@@ -18,6 +21,7 @@ export const normalizeWindowBehavior = (behavior: WindowBehavior): WindowBehavio
     }
   }
   return {
+    ...(behavior.dock_visibility && { dock_visibility: behavior.dock_visibility }),
     close_to_tray: Boolean(behavior.close_to_tray),
     start_minimized: Boolean(behavior.start_minimized),
     tray_actions: actions,
@@ -58,3 +62,6 @@ export const applyWindowBehavior = async (
 };
 
 export const hideToTray = (): Promise<void> => invokeHost("hide_to_tray");
+
+export const registerQuitTip = (): Promise<void> => invokeHost("register_quit_tip");
+export const confirmQuit = (): Promise<void> => invokeHost("confirm_quit");

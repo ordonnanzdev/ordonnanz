@@ -8,6 +8,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
+use ordonnanz_client_core::netstack::Admission;
 use ordonnanz_platform::attribution::{AttributionOutcome, AttributionResolver, SocketTransport};
 
 const DEFAULT_WORKER_COUNT: usize = 2;
@@ -15,6 +16,10 @@ const DEFAULT_QUEUE_CAPACITY: usize = 256;
 
 /// Result callback invoked on a worker thread after one lookup completes.
 pub(crate) trait AttributionResultSink: Send + Sync {
+    /// Classify a saturated socket before allocating a flow.
+    fn admission_class(&self, _outcome: AttributionOutcome) -> Admission {
+        Admission::Ordinary
+    }
     /// Apply one resolved, unknown or unsupported attribution outcome to a flow record.
     fn attribution_resolved(&self, public_flow_id: u64, outcome: AttributionOutcome);
 }
@@ -32,16 +37,69 @@ pub(crate) struct AttributionRequest {
     pub remote: std::net::SocketAddr,
 }
 
+enum Lookup {
+    IdleUdp {
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+        pid: u32,
+        result: tokio::sync::oneshot::Sender<Option<bool>>,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    },
+    Flow(AttributionRequest),
+    Admission(
+        SocketTransport,
+        std::net::SocketAddr,
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<Admission>,
+    ),
+}
+
 /// Cloneable submit handle held by the flow ledger.
 #[derive(Clone)]
 pub(crate) struct AttributionHandle {
-    sender: SyncSender<AttributionRequest>,
+    sender: SyncSender<Lookup>,
+    idle_budget: Arc<tokio::sync::Semaphore>,
 }
 
 impl AttributionHandle {
     /// Try to enqueue a lookup without ever blocking the packet or admission path.
     pub(crate) fn submit(&self, request: AttributionRequest) -> bool {
-        self.sender.try_send(request).is_ok()
+        self.sender.try_send(Lookup::Flow(request)).is_ok()
+    }
+
+    /// Leave worker queue capacity available for new connections.
+    pub(crate) fn udp_owner_present(
+        &self,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+        pid: u32,
+    ) -> Option<tokio::sync::oneshot::Receiver<Option<bool>>> {
+        let permit = self.idle_budget.clone().try_acquire_owned().ok()?;
+        let (result, rx) = tokio::sync::oneshot::channel();
+        self.sender
+            .try_send(Lookup::IdleUdp {
+                local,
+                remote,
+                pid,
+                result,
+                _permit: permit,
+            })
+            .ok()?;
+        Some(rx)
+    }
+
+    /// Share the bounded worker pool without opening a trace or waiting on the TUN thread.
+    pub(crate) fn admission(
+        &self,
+        transport: SocketTransport,
+        local: std::net::SocketAddr,
+        remote: std::net::SocketAddr,
+    ) -> Option<tokio::sync::oneshot::Receiver<Admission>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.sender
+            .try_send(Lookup::Admission(transport, local, remote, tx))
+            .ok()?;
+        Some(rx)
     }
 }
 
@@ -59,7 +117,7 @@ fn start_worker_with_limits(
     worker_count: usize,
     queue_capacity: usize,
 ) -> AttributionHandle {
-    let (sender, receiver) = sync_channel::<AttributionRequest>(queue_capacity.max(1));
+    let (sender, receiver) = sync_channel::<Lookup>(queue_capacity.max(1));
     let receiver = Arc::new(Mutex::new(receiver));
     for index in 0..worker_count.max(1) {
         let receiver = Arc::clone(&receiver);
@@ -79,15 +137,53 @@ fn start_worker_with_limits(
                             Err(_) => break,
                         }
                     };
-                    let outcome =
-                        resolver.resolve(request.transport, request.local, request.remote);
-                    if let Some(sink) = sink.upgrade() {
-                        sink.attribution_resolved(request.flow_id, outcome);
+                    match request {
+                        Lookup::IdleUdp {
+                            local,
+                            remote,
+                            pid,
+                            result,
+                            ..
+                        } => {
+                            use ordonnanz_platform::attribution::AttributionMiss;
+                            if result.is_closed() {
+                                continue;
+                            }
+                            let present =
+                                match resolver.resolve(SocketTransport::Udp, local, remote) {
+                                    AttributionOutcome::Resolved(owner) => Some(owner.pid == pid),
+                                    AttributionOutcome::Unknown(
+                                        AttributionMiss::NoMatchingSocket
+                                        | AttributionMiss::ProcessMissing,
+                                    ) => Some(false),
+                                    _ => None,
+                                };
+                            let _ = result.send(present);
+                        }
+                        Lookup::Flow(request) => {
+                            let outcome =
+                                resolver.resolve(request.transport, request.local, request.remote);
+                            if let Some(sink) = sink.upgrade() {
+                                sink.attribution_resolved(request.flow_id, outcome);
+                            }
+                        }
+                        Lookup::Admission(transport, local, remote, tx) => {
+                            if tx.is_closed() {
+                                continue;
+                            }
+                            let outcome = resolver.resolve(transport, local, remote);
+                            if let Some(sink) = sink.upgrade() {
+                                let _ = tx.send(sink.admission_class(outcome));
+                            }
+                        }
                     }
                 }
             });
     }
-    AttributionHandle { sender }
+    AttributionHandle {
+        sender,
+        idle_budget: Arc::new(tokio::sync::Semaphore::new(8)),
+    }
 }
 
 #[cfg(test)]

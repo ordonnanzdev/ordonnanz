@@ -22,6 +22,7 @@ use crate::ne_host;
 
 /// Default request timeout for bridge operations.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const RECOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Structured error returned to the webview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +72,7 @@ impl BridgeError {
         Self::transport("cancelled", "ECANCELLED", "the request was cancelled", 1)
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::transport("protocol", "EINTERNAL", message, 1)
     }
 }
@@ -557,8 +558,8 @@ impl DesktopBridge {
             if cancel.is_some_and(CancelFlag::is_cancelled) {
                 return Err(BridgeError::cancelled());
             }
-            if let Ok(status) = self.client.status() {
-                if status.state == "idle" && ne_host::session_state(false) == 0 {
+            if let Ok(status) = self.status_with(cancel) {
+                if status.state == "idle" && self.native_session_state()? == 0 {
                     return Ok(status);
                 }
             }
@@ -566,10 +567,14 @@ impl DesktopBridge {
         }
         let request = DownRequest { force: Some(force) };
         let status = self.run_with(cancel, move |client| client.down(&request))?;
-        if ne_host::session_state(false) != 0 {
+        if self.native_session_state()? != 0 {
             return Err(BridgeError::timeout());
         }
         Ok(status)
+    }
+
+    fn native_session_state(&self) -> Result<i32, BridgeError> {
+        self.run_worker(None, || Ok(ne_host::session_state(false)))
     }
 
     fn check_start(&self, generation: u64) -> Result<(), BridgeError> {
@@ -596,15 +601,30 @@ impl DesktopBridge {
                 .settings
                 .connection;
             if connection.mode == "native" || !cfg!(target_os = "macos") {
+                let current = self.run_with(cancel, |client| client.status())?;
+                if current.state == "active" {
+                    if profile.is_none() || profile == current.profile {
+                        return Ok(current);
+                    }
+                    self.stop_network_extension(false, cancel)?;
+                    self.check_start(generation)?;
+                }
                 return self.start_network_extension(profile, connection.mtu, generation, cancel);
             }
             if matches!(
                 connection.mode.as_str(),
                 "tun" | "tun+system-proxy" | "tun+local-proxy"
             ) {
+                let current = self.run_with(cancel, |client| client.status())?;
+                if matches!(current.state.as_str(), "active" | "starting")
+                    && (profile.is_none() || profile == current.profile)
+                {
+                    return Ok(current);
+                }
+                self.check_start(generation)?;
                 crate::macos_tun::request_local_network_permission();
                 let socket = crate::macos_tun::helper_socket_path(self.client.socket());
-                crate::macos_tun::ensure_helper_running(&socket)
+                crate::macos_tun::ensure_helper_running(&socket, false)
                     .map_err(|message| BridgeError::transport("auth", "EAUTH", message, 77))?;
             }
         }
@@ -647,20 +667,76 @@ impl DesktopBridge {
         self.run_with(cancel, move |client| client.down(&request))
     }
 
-    /// Serialize recovery with connect and verify idle through a separate status read.
+    /// Recover after the current transition releases the bridge within a bounded wait.
     pub(crate) fn recover(
         &self,
         supervisor: &crate::core::CoreSupervisor,
     ) -> Result<StatusResponse, BridgeError> {
         self.stop_generation.fetch_add(1, Ordering::SeqCst);
-        let _transition = self
-            .transition
-            .lock()
-            .map_err(|_| BridgeError::internal("Connection state unavailable"))?;
+        let deadline = Instant::now() + self.timeout + RECOVERY_REQUEST_TIMEOUT;
+        let _transition = loop {
+            match self.transition.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(BridgeError::internal("Connection state unavailable"));
+                }
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= deadline => {
+                    return Err(BridgeError::transport(
+                        "timeout",
+                        "EBUSY",
+                        "A connection change is still running. Check for a system prompt, then retry recovery.",
+                        1,
+                    ));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        };
+        let recovery = Self {
+            timeout: self.timeout.min(RECOVERY_REQUEST_TIMEOUT),
+            ..self.clone()
+        };
         supervisor
             .prepare_recovery()
             .map_err(BridgeError::internal)?;
-        self.stop_locked(true, None)?;
+
+        // The native provider can outlive the daemon. Stop it through the system
+        // bridge, including when daemon settings are unavailable.
+        let native = recovery.ne_socket.is_some()
+            || (cfg!(target_os = "macos") && recovery.native_session_state()? != 0);
+        if native {
+            recovery.run_worker(None, || {
+                ne_host::stop().map_err(|message| BridgeError::transport("api", "ENE", message, 1))
+            })?;
+        }
+
+        let status = match recovery.force_down_and_verify_idle() {
+            Err(error) if matches!(error.kind.as_str(), "timeout" | "unavailable") => {
+                supervisor
+                    .restart_for_recovery()
+                    .map_err(BridgeError::internal)?;
+                recovery.force_down_and_verify_idle()
+            }
+            result => result,
+        }?;
+        if native {
+            let deadline = Instant::now() + recovery.timeout;
+            while recovery.native_session_state()? != 0 {
+                if Instant::now() >= deadline {
+                    return Err(BridgeError::internal(
+                        "macOS has not confirmed that the VPN stopped. Retry recovery.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        Ok(status)
+    }
+
+    fn force_down_and_verify_idle(&self) -> Result<StatusResponse, BridgeError> {
+        let request = DownRequest { force: Some(true) };
+        self.run_with(None, move |client| client.down(&request))?;
         let status = self.status()?;
         if status.state != "idle" {
             return Err(BridgeError::internal(
@@ -909,7 +985,7 @@ pub async fn daemon_up(
         .map_err(|error| BridgeError::internal(error.to_string()))?
 }
 
-/// Stop a stalled session, restarting a dead app-owned child when necessary.
+/// Stop a stalled session, restarting the app-owned child when necessary.
 #[tauri::command]
 pub async fn daemon_recover(
     state: tauri::State<'_, DesktopBridge>,
@@ -1881,12 +1957,58 @@ pub async fn native_install_tun_helper(
     let bridge = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let socket = crate::macos_tun::helper_socket_path(bridge.client.socket());
-        crate::macos_tun::ensure_helper_running(&socket)
+        let _transition = bridge.transition.try_lock().map_err(|_| {
+            BridgeError::transport("api", "EBUSY", "Connection change in progress", 1)
+        })?;
+        let status = bridge.status()?;
+        if !matches!(status.state.as_str(), "idle" | "error") || status.profile_switch_guard == Some(true) {
+            return Err(BridgeError::invalid("Disconnect before repairing the TUN helper."));
+        }
+        crate::macos_tun::ensure_helper_running(&socket, true)
             .map_err(|message| BridgeError::transport("auth", "EAUTH", message, 77))?;
         Ok("The privileged TUN helper is installed and running in the background. Future connections reuse it without asking for administrator authorization.".to_string())
     })
     .await
     .map_err(|error| BridgeError::internal(error.to_string()))?
+}
+
+/// Tauri command: remove one explicitly selected scoped IPv6 default on macOS.
+#[tauri::command]
+pub async fn native_remove_scoped_ipv6_route(
+    state: tauri::State<'_, DesktopBridge>,
+    interface: String,
+    gateway: String,
+) -> Result<(), BridgeError> {
+    #[cfg(target_os = "macos")]
+    {
+        let bridge = state.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _transition = bridge
+                .transition
+                .try_lock()
+                .map_err(|_| BridgeError::invalid("Wait for the connection change to finish."))?;
+            let status = bridge.run_with(None, |client| client.status())?;
+            if !matches!(status.state.as_str(), "idle" | "error")
+                || status.reconnect_pending == Some(true)
+                || matches!(ne_host::session_state(true), 1..=3)
+            {
+                return Err(BridgeError::invalid(
+                    "Disconnect ordonnanz before removing a route.",
+                ));
+            }
+            crate::macos_route_cleanup::remove_scoped_default(&interface, &gateway)
+                .map_err(|message| BridgeError::transport("api", "EROUTE", message, 1))
+        })
+        .await
+        .map_err(|error| BridgeError::internal(error.to_string()))?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, interface, gateway);
+        Err(BridgeError::invalid(
+            "Scoped tunnel route removal is available on macOS.",
+        ))
+    }
 }
 
 /// Tauri command: trigger the macOS Local Network privacy prompt for TUN mode.
@@ -1979,6 +2101,15 @@ pub async fn core_install_core() -> Result<crate::core_install::CoreInstallStatu
         .map_err(|message| BridgeError::transport("api", "ECORE", message, 1))
 }
 
+/// Tauri command: remove the per-user core installation and its managed PATH entries.
+#[tauri::command]
+pub async fn core_uninstall_core() -> Result<crate::core_install::CoreInstallStatus, BridgeError> {
+    tauri::async_runtime::spawn_blocking(crate::core_install::uninstall)
+        .await
+        .map_err(|error| BridgeError::internal(error.to_string()))?
+        .map_err(|message| BridgeError::transport("api", "ECORE", message, 1))
+}
+
 /// Tauri command: expose the installed core directory on PATH for the chosen shell/profile.
 #[tauri::command]
 pub async fn core_configure_path(
@@ -1990,4 +2121,15 @@ pub async fn core_configure_path(
     .await
     .map_err(|error| BridgeError::internal(error.to_string()))?
     .map_err(|message| BridgeError::transport("api", "ECORE", message, 1))
+}
+
+/// Tauri command: remove the Ordonnanz PATH entry from the selected shell profile.
+#[tauri::command]
+pub async fn core_remove_path(
+    shell: String,
+) -> Result<crate::core_install::CoreInstallStatus, BridgeError> {
+    tauri::async_runtime::spawn_blocking(move || crate::core_install::remove_path(&shell))
+        .await
+        .map_err(|error| BridgeError::internal(error.to_string()))?
+        .map_err(|message| BridgeError::transport("api", "ECORE", message, 1))
 }

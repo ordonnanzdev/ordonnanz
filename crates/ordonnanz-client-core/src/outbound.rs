@@ -9,7 +9,7 @@
 //!
 //! Invariants: configuration is validated before dialing; unsupported flows, encryption
 //! modes and XHTTP modes fail closed instead of falling back to another transport;
-//! Vision is only accepted on raw TCP profiles and UDP refuses flow profiles; credentials
+//! Vision is only accepted over raw TCP and carries UDP in a single Mux session; credentials
 //! never appear in error messages or `Debug`; the XHTTP upload half-close sends only the
 //! HTTP terminating chunk and keeps the TLS stream open for the response.
 
@@ -21,10 +21,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use ordonnanz_core::Target;
+use ordonnanz_protocols::mux::{
+    MAX_METADATA_LEN, MuxFrame, MuxNetwork, OPTION_DATA, SessionStatus, XudpPacket,
+};
 use ordonnanz_protocols::reality::{decode_pqv, decode_public_key, parse_short_id};
 use ordonnanz_protocols::vision::{MAX_BLOCK_CONTENT, VisionDecoder, VisionWriter};
 use ordonnanz_protocols::vless::{
-    Addons, Request, Response, VlessError, decode_udp_datagram, encode_udp_datagram,
+    Addons, Command, Request, Response, VlessError, decode_udp_datagram, encode_udp_datagram,
 };
 use ordonnanz_transport::tls::handshake::{
     PinnedCertificateVerifier, RealitySettings, TlsClientConfig, TlsKeyExchange, TlsSessionInfo,
@@ -32,8 +35,8 @@ use ordonnanz_transport::tls::handshake::{
 };
 use ordonnanz_transport::tls::hello::{FingerprintProfile, SIG_ML_DSA_65, build_client_hello};
 use ordonnanz_transport::xhttp::{
-    ChunkedDecoder, XhttpConfig, XhttpError, XhttpMode, encode_chunk, encode_last_chunk,
-    open_h2_stream_one, parse_response_head, stream_one_request_head,
+    ChunkedDecoder, H2Session, XhttpConfig, XhttpError, XhttpMode, encode_chunk, encode_last_chunk,
+    parse_response_head, stream_one_request_head,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -133,31 +136,78 @@ pub async fn secure_https_stream_with_policy(
     secure_verified_stream_with_policy(stream, host, require_hybrid, true).await
 }
 
+/// Establish a new verified service-test connection without using session tickets.
+/// The shared system trust configuration and unrelated connectors are unchanged.
+///
+/// # Errors
+/// Returns trust, handshake or required key exchange policy failures.
+pub async fn fresh_https_stream_with_policy(
+    stream: Box<dyn OutboundIo>,
+    host: &str,
+    require_hybrid: bool,
+) -> io::Result<(Box<dyn OutboundIo>, Option<rustls::NamedGroup>)> {
+    let config = verified_config(true, require_hybrid).await?;
+    verified_handshake(stream, host, require_hybrid, without_resumption(config)).await
+}
+
+fn without_resumption(mut config: Arc<rustls::ClientConfig>) -> Arc<rustls::ClientConfig> {
+    Arc::make_mut(&mut config).resumption = rustls::client::Resumption::disabled();
+    config
+}
+
+/// Load system roots concurrently with the outbound dial. The handshake
+/// checks the cached result and enforces the same policy on every connection.
+///
+/// # Errors
+/// Returns an error when the system trust store cannot be loaded.
+pub async fn prepare_https_policy(require_hybrid: bool) -> io::Result<()> {
+    verified_config(true, require_hybrid).await.map(|_| ())
+}
+
+async fn verified_config(
+    http: bool,
+    require_hybrid: bool,
+) -> io::Result<Arc<rustls::ClientConfig>> {
+    static HTTP_WARN: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    static HTTP_REQUIRE: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    static STREAM_WARN: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    static STREAM_REQUIRE: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    let slot = match (http, require_hybrid) {
+        (true, false) => &HTTP_WARN,
+        (true, true) => &HTTP_REQUIRE,
+        (false, false) => &STREAM_WARN,
+        (false, true) => &STREAM_REQUIRE,
+    };
+    if let Some(config) = slot.get() {
+        return config.clone().map_err(io::Error::other);
+    }
+    tokio::task::spawn_blocking(move || {
+        slot.get_or_init(|| build_system_tls_config(http, Some(require_hybrid)))
+            .clone()
+    })
+    .await
+    .map_err(io::Error::other)?
+    .map_err(io::Error::other)
+}
+
 async fn secure_verified_stream_with_policy(
     stream: Box<dyn OutboundIo>,
     host: &str,
     require_hybrid: bool,
     http: bool,
 ) -> io::Result<(Box<dyn OutboundIo>, Option<rustls::NamedGroup>)> {
-    static HTTP_WARN: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
-    static HTTP_REQUIRE: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
-    static STREAM_WARN: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
-    static STREAM_REQUIRE: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    let config = verified_config(http, require_hybrid).await?;
+    verified_handshake(stream, host, require_hybrid, config).await
+}
+
+async fn verified_handshake(
+    stream: Box<dyn OutboundIo>,
+    host: &str,
+    require_hybrid: bool,
+    config: Arc<rustls::ClientConfig>,
+) -> io::Result<(Box<dyn OutboundIo>, Option<rustls::NamedGroup>)> {
     let name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|_| io::Error::other("invalid HTTPS host"))?;
-    let config = tokio::task::spawn_blocking(move || {
-        let slot = match (http, require_hybrid) {
-            (true, false) => &HTTP_WARN,
-            (true, true) => &HTTP_REQUIRE,
-            (false, false) => &STREAM_WARN,
-            (false, true) => &STREAM_REQUIRE,
-        };
-        slot.get_or_init(|| build_system_tls_config(http, Some(require_hybrid)))
-            .clone()
-    })
-    .await
-    .map_err(io::Error::other)?
-    .map_err(io::Error::other)?;
     let secured = tokio_rustls::TlsConnector::from(config)
         .connect(name, stream)
         .await?;
@@ -346,6 +396,27 @@ pub struct XhttpSettings {
     pub host: Option<String>,
 }
 
+/// How a VLESS outbound carries UDP.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VlessUdpMode {
+    /// Use XUDP for Vision and ordinary length-prefixed datagrams otherwise.
+    #[default]
+    Auto,
+    /// Disable UDP on this outbound.
+    Disabled,
+    /// Use an ordinary VLESS UDP association.
+    LengthPrefixed,
+    /// Use a single XUDP Mux session.
+    Xudp,
+}
+
+impl VlessUdpMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
 /// A parsed VLESS outbound configuration.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VlessOutboundConfig {
@@ -357,6 +428,9 @@ pub struct VlessOutboundConfig {
     pub uuid: String,
     /// VLESS flow; `xtls-rprx-vision` is supported on raw TCP profiles.
     pub flow: Option<String>,
+    /// UDP behavior selected by the profile.
+    #[serde(default, skip_serializing_if = "VlessUdpMode::is_auto")]
+    pub udp_mode: VlessUdpMode,
     /// Provider-supplied native 1-RTT encryption value, or `none`.
     pub encryption: Option<String>,
     /// TLS/REALITY settings; absent means a plain transport.
@@ -381,6 +455,7 @@ impl fmt::Debug for VlessOutboundConfig {
             .field("port", &self.port)
             .field("uuid", &"<redacted>")
             .field("flow", &self.flow)
+            .field("udp_mode", &self.udp_mode)
             .field(
                 "encryption_configured",
                 &self.encryption.as_ref().is_some_and(|value| {
@@ -413,16 +488,23 @@ impl VlessOutboundConfig {
         self.port = endpoint.port();
     }
 
-    /// Whether this outbound can carry a VLESS UDP association.
-    ///
-    /// Vision (`xtls-rprx-vision`) is defined for TCP streams only, so UDP datagrams such as
-    /// plain DNS must use a TCP transport (DoT or DoH over the VLESS TCP path) instead.
+    /// Whether this outbound is configured to carry UDP on supported destination ports.
     pub fn supports_udp_association(&self) -> bool {
-        !self
-            .flow
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|flow| flow == "xtls-rprx-vision")
+        normalized_vision_flow(self).is_ok_and(|flow| self.uses_xudp(flow).is_ok())
+    }
+
+    fn uses_xudp(&self, flow: Option<&str>) -> Result<bool, OutboundError> {
+        match self.udp_mode {
+            VlessUdpMode::Auto => Ok(flow.is_some()),
+            VlessUdpMode::Xudp => Ok(true),
+            VlessUdpMode::LengthPrefixed if flow.is_none() => Ok(false),
+            VlessUdpMode::LengthPrefixed => Err(OutboundError::Unsupported(
+                "VLESS Vision requires XUDP to carry UDP".into(),
+            )),
+            VlessUdpMode::Disabled => Err(OutboundError::Unsupported(
+                "UDP is disabled for this VLESS profile".into(),
+            )),
+        }
     }
 }
 
@@ -460,6 +542,9 @@ pub enum OutboundError {
     /// VLESS header encoding or validation failed.
     #[error("VLESS error: {0}")]
     Vless(#[from] VlessError),
+    /// XUDP framing failed.
+    #[error("XUDP error: {0}")]
+    Xudp(#[from] ordonnanz_protocols::mux::MuxError),
     /// The server answered the XHTTP request with a non-200 status.
     #[error("XHTTP server returned HTTP status {0}")]
     HttpStatus(u16),
@@ -529,6 +614,102 @@ pub(crate) async fn resolve_endpoint(server: &str, port: u16) -> Result<SocketAd
     })
 }
 
+/// Small HTTP/2 session cache owned by one running tunnel. Each new destination
+/// still gets a separate VLESS request. No destination data is cached.
+#[derive(Clone, Default)]
+pub struct XhttpPool(Arc<Mutex<Vec<WarmSession>>>);
+
+impl fmt::Debug for XhttpPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XhttpPool").finish_non_exhaustive()
+    }
+}
+
+struct WarmSession {
+    config: VlessOutboundConfig,
+    generation: u64,
+    tag: String,
+    session: H2Session,
+    created: tokio::time::Instant,
+}
+
+const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl XhttpPool {
+    fn lookup(
+        &self,
+        config: &VlessOutboundConfig,
+        generation: u64,
+        tag: &str,
+    ) -> Option<H2Session> {
+        let sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        sessions
+            .iter()
+            .rev()
+            .find(|e| {
+                e.generation == generation
+                    && e.tag == tag
+                    && e.created.elapsed() < MAX_AGE
+                    && e.config == *config
+                    && e.session.available()
+            })
+            .map(|e| e.session.clone())
+    }
+
+    fn remember(
+        &self,
+        config: &VlessOutboundConfig,
+        generation: u64,
+        tag: &str,
+        session: H2Session,
+    ) {
+        let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if sessions.is_empty() {
+            let weak = Arc::downgrade(&self.0);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let Some(pool) = weak.upgrade() else { break };
+                    let mut entries = pool.lock().unwrap_or_else(|e| e.into_inner());
+                    entries.retain(|e| e.created.elapsed() < MAX_AGE);
+                    if entries.is_empty() {
+                        break;
+                    }
+                }
+            });
+        }
+        if sessions.len() >= 4 {
+            sessions.remove(0);
+        }
+        sessions.push(WarmSession {
+            config: config.clone(),
+            generation,
+            tag: tag.to_owned(),
+            session,
+            created: tokio::time::Instant::now(),
+        });
+    }
+
+    /// Connect a TCP destination using a matching tunnel transport when possible.
+    ///
+    /// # Errors
+    /// Same validation and connection errors as [`connect_vless_outbound`].
+    pub async fn connect(
+        &self,
+        config: &VlessOutboundConfig,
+        target: Target,
+        generation: u64,
+        tag: &str,
+    ) -> Result<Box<dyn OutboundIo>, OutboundError> {
+        if config.tls.is_none() || config.xhttp.is_none() {
+            return connect_vless_outbound(config, target).await;
+        }
+        normalized_vision_flow(config)?;
+        let request = Request::connect(parse_uuid(&config.uuid)?, target);
+        open_vless_request_inner(config, request, Some((self, generation, tag))).await
+    }
+}
+
 /// Open a VLESS connection to `target` through the configured outbound.
 ///
 /// The returned stream carries target payload bytes in both directions; the VLESS request
@@ -565,7 +746,7 @@ fn normalized_vision_flow(config: &VlessOutboundConfig) -> Result<Option<&str>, 
     else {
         return Ok(None);
     };
-    if flow != "xtls-rprx-vision" {
+    if !matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443") {
         return Err(OutboundError::Unsupported(format!(
             "VLESS flow `{flow}` is not implemented yet"
         )));
@@ -575,7 +756,7 @@ fn normalized_vision_flow(config: &VlessOutboundConfig) -> Result<Option<&str>, 
             "VLESS Vision flow requires raw TCP transport, not XHTTP".to_string(),
         ));
     }
-    Ok(Some("xtls-rprx-vision"))
+    Ok(Some(flow))
 }
 
 /// A Vision-framed VLESS stream over raw TCP.
@@ -776,33 +957,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
 /// A VLESS UDP association carried over the same TCP/XHTTP stream.
 pub struct VlessUdpClient {
     inner: Box<dyn OutboundIo>,
+    send_mode: VlessUdpSendMode,
+    xudp: bool,
 }
 
 impl VlessUdpClient {
-    /// Send one datagram using the two-byte big-endian VLESS UDP length prefix.
+    /// Send one datagram using the association's framing.
     ///
     /// # Errors
     ///
     /// Returns an I/O or VLESS framing error.
     pub async fn send(&mut self, payload: &[u8]) -> Result<(), OutboundError> {
-        write_udp_datagram(&mut self.inner, payload).await
+        self.send_mode.send(&mut self.inner, payload).await
     }
 
-    /// Read one length-prefixed VLESS UDP datagram.
+    /// Read one datagram using the association's framing.
     ///
     /// # Errors
     ///
     /// Returns an I/O or VLESS framing error.
     pub async fn recv(&mut self) -> Result<Vec<u8>, OutboundError> {
-        read_udp_datagram(&mut self.inner).await
+        read_vless_udp(&mut self.inner, self.xudp).await
     }
 
     /// Split the association into concurrent send and receive halves.
     pub fn into_halves(self) -> (VlessUdpWriter, VlessUdpReader) {
         let (reader, writer) = tokio::io::split(self.inner);
         (
-            VlessUdpWriter { inner: writer },
-            VlessUdpReader { inner: reader },
+            VlessUdpWriter {
+                inner: writer,
+                mode: self.send_mode,
+            },
+            VlessUdpReader {
+                inner: reader,
+                xudp: self.xudp,
+            },
         )
     }
 }
@@ -810,43 +999,122 @@ impl VlessUdpClient {
 /// Sending half of a VLESS UDP association.
 pub struct VlessUdpWriter {
     inner: tokio::io::WriteHalf<Box<dyn OutboundIo>>,
+    mode: VlessUdpSendMode,
 }
 
 impl VlessUdpWriter {
-    /// Send one datagram using the two-byte big-endian VLESS UDP length prefix.
+    /// Send one datagram using the association's framing.
     ///
     /// # Errors
     ///
     /// Returns an I/O or VLESS framing error.
     pub async fn send(&mut self, payload: &[u8]) -> Result<(), OutboundError> {
-        write_udp_datagram(&mut self.inner, payload).await
+        self.mode.send(&mut self.inner, payload).await
     }
 }
 
 /// Receiving half of a VLESS UDP association.
 pub struct VlessUdpReader {
     inner: tokio::io::ReadHalf<Box<dyn OutboundIo>>,
+    xudp: bool,
 }
 
 impl VlessUdpReader {
-    /// Read one length-prefixed VLESS UDP datagram.
+    /// Read one datagram using the association's framing.
     ///
     /// # Errors
     ///
     /// Returns an I/O or VLESS framing error.
     pub async fn recv(&mut self) -> Result<Vec<u8>, OutboundError> {
-        read_udp_datagram(&mut self.inner).await
+        read_vless_udp(&mut self.inner, self.xudp).await
     }
 }
 
-async fn write_udp_datagram<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    payload: &[u8],
-) -> Result<(), OutboundError> {
-    let framed = encode_udp_datagram(payload)?;
-    writer.write_all(&framed).await?;
-    writer.flush().await?;
-    Ok(())
+enum VlessUdpSendMode {
+    LengthPrefixed,
+    // The first packet opens the association and carries the destination.
+    Xudp { first_target: Option<Target> },
+}
+
+impl VlessUdpSendMode {
+    async fn send<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        payload: &[u8],
+    ) -> Result<(), OutboundError> {
+        let frame = match self {
+            Self::LengthPrefixed => encode_udp_datagram(payload)?,
+            Self::Xudp { first_target } => MuxFrame {
+                session_id: 0,
+                status: if first_target.is_some() {
+                    SessionStatus::New
+                } else {
+                    SessionStatus::Keep
+                },
+                option: OPTION_DATA,
+                target: first_target.clone().map(|target| (MuxNetwork::Udp, target)),
+                payload: payload.to_vec(),
+            }
+            .encode()?,
+        };
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
+        if let Self::Xudp { first_target } = self {
+            *first_target = None;
+        }
+        Ok(())
+    }
+}
+
+async fn read_vless_udp<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    xudp: bool,
+) -> Result<Vec<u8>, OutboundError> {
+    if !xudp {
+        return read_udp_datagram(reader).await;
+    }
+    loop {
+        let metadata_len = usize::from(reader.read_u16().await?);
+        if !(4..=MAX_METADATA_LEN).contains(&metadata_len) {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "invalid XUDP metadata length").into(),
+            );
+        }
+        let mut frame = vec![0; 2 + metadata_len];
+        frame[..2].copy_from_slice(&(metadata_len as u16).to_be_bytes());
+        reader.read_exact(&mut frame[2..]).await?;
+        let status = frame[4];
+        let option = frame[5];
+        if status == SessionStatus::End as u8 {
+            return Err(OutboundError::UnexpectedEof);
+        }
+        if !matches!(option, 0 | OPTION_DATA) {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "invalid XUDP response option").into(),
+            );
+        }
+        if option == OPTION_DATA {
+            let size = reader.read_u16().await?;
+            frame.extend_from_slice(&size.to_be_bytes());
+            let payload_start = frame.len();
+            frame.resize(payload_start + usize::from(size), 0);
+            reader.read_exact(&mut frame[payload_start..]).await?;
+        }
+        if status == SessionStatus::KeepAlive as u8 {
+            continue;
+        }
+        if status != SessionStatus::Keep as u8 || frame[2..4] != [0, 0] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid XUDP response session",
+            )
+            .into());
+        }
+        if option == OPTION_DATA {
+            let (packet, _, _) = XudpPacket::decode(&frame)?;
+            return Ok(packet.payload);
+        }
+    }
 }
 
 async fn read_udp_datagram<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, OutboundError> {
@@ -874,19 +1142,54 @@ pub async fn connect_vless_udp(
     config: &VlessOutboundConfig,
     target: Target,
 ) -> Result<VlessUdpClient, OutboundError> {
-    if normalized_vision_flow(config)?.is_some() {
-        return Err(OutboundError::Unsupported(
-            "VLESS Vision flow is only supported for TCP profiles".to_string(),
-        ));
-    }
+    let flow = normalized_vision_flow(config)?;
+    let xudp = config.uses_xudp(flow)?;
     let user_id = parse_uuid(&config.uuid)?;
+    if xudp {
+        if flow == Some("xtls-rprx-vision") && target.port == 443 {
+            return Err(OutboundError::Unsupported(
+                "this VLESS Vision flow disallows UDP to port 443".into(),
+            ));
+        }
+        let mut request = Request::udp(user_id, target.clone());
+        request.command = Command::Mux;
+        request.target = None;
+        if flow.is_some() {
+            request.addons = Addons::flow("xtls-rprx-vision");
+        }
+        let stream = open_vless_request(config, request).await?;
+        let inner: Box<dyn OutboundIo> = if flow.is_some() {
+            Box::new(VisionStream::new(stream, user_id))
+        } else {
+            stream
+        };
+        return Ok(VlessUdpClient {
+            inner,
+            send_mode: VlessUdpSendMode::Xudp {
+                first_target: Some(target),
+            },
+            xudp: true,
+        });
+    }
     let stream = open_vless_request(config, Request::udp(user_id, target)).await?;
-    Ok(VlessUdpClient { inner: stream })
+    Ok(VlessUdpClient {
+        inner: stream,
+        send_mode: VlessUdpSendMode::LengthPrefixed,
+        xudp: false,
+    })
 }
 
 async fn open_vless_request(
     config: &VlessOutboundConfig,
     request: Request,
+) -> Result<Box<dyn OutboundIo>, OutboundError> {
+    open_vless_request_inner(config, request, None).await
+}
+
+async fn open_vless_request_inner(
+    config: &VlessOutboundConfig,
+    request: Request,
+    pool: Option<(&XhttpPool, u64, &str)>,
 ) -> Result<Box<dyn OutboundIo>, OutboundError> {
     use ordonnanz_protocols::vless::encryption;
     let key = encryption::parse(config.encryption.as_deref())
@@ -907,6 +1210,44 @@ async fn open_vless_request(
     }
     let xhttp = build_xhttp_config(config, tls_config.is_some())?;
 
+    let warm = if let (Some((pool, generation, tag)), Some((settings, host))) = (pool, &xhttp) {
+        if let Some(session) = pool.lookup(config, generation, tag) {
+            let authority = xhttp_authority(config, host.as_deref());
+            let padding = settings.padding.choose(random_u32()?);
+            // Retry only before handing any target bytes to the HTTP/2 stream.
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                session.open(settings, "https", &authority, padding),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let inner: Box<dyn OutboundIo> = if let Some(stream) = warm {
+        Box::new(stream)
+    } else {
+        open_transport(config, tls_config, xhttp, pool).await?
+    };
+    let inner: Box<dyn OutboundIo> = match key {
+        Some(key) => Box::new(encryption::connect(inner, &key).await?),
+        None => inner,
+    };
+    let stream = start_vless(inner, request).await?;
+    config.post_quantum.confirm();
+    Ok(Box::new(stream))
+}
+
+async fn open_transport(
+    config: &VlessOutboundConfig,
+    tls_config: Option<TlsClientConfig>,
+    xhttp: Option<(XhttpConfig, Option<String>)>,
+    pool: Option<(&XhttpPool, u64, &str)>,
+) -> Result<Box<dyn OutboundIo>, OutboundError> {
     let address = resolve_server(config).await?;
     let options = TcpOptions {
         mark: config.mark,
@@ -939,20 +1280,21 @@ async fn open_vless_request(
         let padding = xhttp_config.padding.choose(random_u32()?);
         // Xray chooses HTTP/2 for XHTTP over REALITY/TLS (HTTP/1.1 only for plaintext).
         if config.tls.is_some() {
-            Box::new(open_h2_stream_one(inner, &xhttp_config, scheme, &authority, padding).await?)
+            let session = H2Session::connect(inner).await?;
+            let stream = session
+                .open(&xhttp_config, scheme, &authority, padding)
+                .await?;
+            if let Some((pool, generation, tag)) = pool {
+                pool.remember(config, generation, tag, session);
+            }
+            Box::new(stream)
         } else {
             Box::new(XhttpStream::open(inner, &xhttp_config, scheme, &authority, padding).await?)
         }
     } else {
         inner
     };
-    let inner: Box<dyn OutboundIo> = match key {
-        Some(key) => Box::new(encryption::connect(inner, &key).await?),
-        None => inner,
-    };
-    let stream = start_vless(inner, request).await?;
-    config.post_quantum.confirm();
-    Ok(Box::new(stream))
+    Ok(inner)
 }
 
 fn xhttp_authority(config: &VlessOutboundConfig, host: Option<&str>) -> String {
@@ -983,7 +1325,7 @@ fn tls_configuration(
         return Ok(None);
     };
     let fingerprint_name = tls.fingerprint.as_deref().unwrap_or("chrome");
-    let fingerprint = FingerprintProfile::parse(fingerprint_name)?;
+    let fingerprint = tls_fingerprint(fingerprint_name)?;
     let mut client_config = TlsClientConfig::new(tls.server_name.clone(), fingerprint)
         .map_err(|error| OutboundError::InvalidConfig(error.to_string()))?;
     client_config.require_hybrid_key_exchange = tls.require_hybrid_key_exchange;
@@ -1027,6 +1369,23 @@ fn tls_configuration(
         short_id,
         pqv,
     })))
+}
+
+fn tls_fingerprint(name: &str) -> Result<FingerprintProfile, OutboundError> {
+    if !name.trim().eq_ignore_ascii_case("random") {
+        return Ok(FingerprintProfile::parse(name)?);
+    }
+    static RANDOM_FINGERPRINT: OnceLock<FingerprintProfile> = OnceLock::new();
+    if let Some(profile) = RANDOM_FINGERPRINT.get() {
+        return Ok(*profile);
+    }
+    let profiles = [
+        FingerprintProfile::Chrome,
+        FingerprintProfile::Firefox,
+        FingerprintProfile::Safari,
+    ];
+    let index = (random_u32()? % profiles.len() as u32) as usize;
+    Ok(*RANDOM_FINGERPRINT.get_or_init(|| profiles[index]))
 }
 
 pub(crate) async fn secure_upstream_stream(
@@ -1484,6 +1843,7 @@ mod tests {
 
     fn config_no_tls() -> VlessOutboundConfig {
         VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: "127.0.0.1".to_string(),
             port: 0,
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),
@@ -1494,6 +1854,55 @@ mod tests {
             post_quantum: Default::default(),
             mark: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn xhttp_cache_is_bounded_and_isolates_profiles_and_generations() {
+        let pool = XhttpPool::default();
+        let config = config_no_tls();
+        let (client, _peer) = duplex(8192);
+        let session = H2Session::connect(client).await.unwrap();
+        for n in 0..5 {
+            pool.remember(&config, 1, &format!("exit{n}"), session.clone());
+        }
+        assert!(pool.lookup(&config, 1, "exit0").is_none());
+        assert!(pool.lookup(&config, 1, "exit4").is_some());
+        assert!(pool.lookup(&config, 2, "exit4").is_none());
+        let mut other = config.clone();
+        other.post_quantum.require_hybrid_key_exchange = true;
+        assert!(pool.lookup(&other, 1, "exit4").is_none());
+        assert!(XhttpPool::default().lookup(&config, 1, "exit4").is_none());
+        tokio::task::yield_now().await;
+        tokio::time::advance(MAX_AGE).await;
+        tokio::task::yield_now().await;
+        assert!(pool.lookup(&config, 1, "exit4").is_none());
+        assert!(pool.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn random_fingerprint_reuses_a_supported_browser_profile() {
+        let selected = tls_fingerprint("random").expect("select fingerprint");
+        assert_eq!(
+            tls_fingerprint("random").expect("reuse fingerprint"),
+            selected
+        );
+        assert!(tls_fingerprint("randomized").is_err());
+    }
+
+    #[tokio::test]
+    async fn vision_udp443_and_disabled_associations_fail_before_dialing() {
+        let mut config = config_no_tls();
+        config.flow = Some("xtls-rprx-vision".into());
+        assert!(matches!(
+            connect_vless_udp(&config, target()).await,
+            Err(OutboundError::Unsupported(reason)) if reason.contains("port 443")
+        ));
+        config.udp_mode = VlessUdpMode::Disabled;
+        assert!(!config.supports_udp_association());
+        assert!(matches!(
+            connect_vless_udp(&config, target()).await,
+            Err(OutboundError::Unsupported(reason)) if reason.contains("disabled")
+        ));
     }
 
     #[test]
@@ -1604,6 +2013,192 @@ mod tests {
             connect_vless_outbound(&bad_uuid, target()).await,
             Err(OutboundError::InvalidUuid)
         ));
+    }
+
+    #[tokio::test]
+    async fn ordinary_profile_reuses_one_verified_transport_for_distinct_targets() {
+        exercise_profile_reuse(false).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_profile_opens_another_transport_when_peer_is_full() {
+        exercise_profile_reuse(true).await;
+    }
+
+    async fn exercise_profile_reuse(single_stream: bool) {
+        use crate::netstack::{FlowDialer, ProfileDialer};
+        use ordonnanz_core::crypto::{HashAlgorithm, hash};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let certificate =
+            include_bytes!("../../../tests/fixtures/transports/quic/localhost.cert.der");
+        let key = include_bytes!("../../../tests/fixtures/transports/quic/localhost.key.der");
+        let mut server = rustls::ServerConfig::builder_with_provider(
+            ordonnanz_transport::rustls_provider::hybrid_provider(true),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(certificate.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+        )
+        .unwrap();
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config_no_tls();
+        config.port = listener.local_addr().unwrap().port();
+        let mut tls = TlsClientSettings::new("localhost".into(), None, None);
+        tls.certificate_sha256 = Some(hash(HashAlgorithm::Sha256, certificate).try_into().unwrap());
+        tls.require_hybrid_key_exchange = true;
+        config.tls = Some(tls);
+        config.xhttp = Some(XhttpSettings {
+            mode: Some("stream-one".into()),
+            ..Default::default()
+        });
+        let dialer = ProfileDialer::new(config);
+        let peer = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            for _ in 0..if single_stream { 2 } else { 1 } {
+                let (socket, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                connections.spawn(async move {
+                    let tls = acceptor.accept(socket).await.unwrap();
+                    let mut builder = h2::server::Builder::new();
+                    if single_stream {
+                        builder.max_concurrent_streams(1);
+                    }
+                    let mut session = builder.handshake::<_, bytes::Bytes>(tls).await.unwrap();
+                    while let Some(Ok((request, mut respond))) = session.accept().await {
+                        tokio::spawn(async move {
+                            let mut body = request.into_body();
+                            let mut bytes = Vec::new();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                bytes.extend_from_slice(&chunk);
+                                if let Ok((header, _)) = Request::decode(&bytes) {
+                                    let mut reply = Response {
+                                        version: header.version,
+                                        addons: Addons::none(),
+                                    }
+                                    .encode()
+                                    .unwrap();
+                                    reply.extend_from_slice(
+                                        &header.target.unwrap().port.to_be_bytes(),
+                                    );
+                                    let mut stream = respond
+                                        .send_response(http::Response::new(()), false)
+                                        .unwrap();
+                                    stream.send_data(reply.into(), false).unwrap();
+                                    // Leave the stream open while the other destination connects.
+                                    while let Some(Ok(_)) = body.data().await {}
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            // No further transport can connect after the expected handshakes.
+            drop(listener);
+            while let Some(result) = connections.join_next().await {
+                result.unwrap();
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut first = dialer.dial(target()).await.unwrap();
+            if single_stream {
+                // Receipt of data proves the server settings have arrived.
+                assert_eq!(first.read_u16().await.unwrap(), 443);
+            }
+            let mut second = dialer
+                .clone()
+                .dial(Target::new(Host::Domain("another.example".into()), 8443))
+                .await
+                .unwrap();
+            if single_stream {
+                assert_eq!(second.read_u16().await.unwrap(), 8443);
+                drop(first);
+            } else {
+                assert_eq!(first.read_u16().await.unwrap(), 443);
+                drop(first);
+                assert_eq!(second.read_u16().await.unwrap(), 8443);
+            }
+        })
+        .await
+        .unwrap();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_https_renews_even_when_a_ticket_is_available() {
+        use ordonnanz_transport::rustls_provider::hybrid_provider;
+        use rustls::HandshakeKind;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let cert = CertificateDer::from(
+            include_bytes!("../../../tests/fixtures/transports/quic/localhost.cert.der").to_vec(),
+        );
+        let key = include_bytes!("../../../tests/fixtures/transports/quic/localhost.key.der");
+        let mut roots = rustls::RootCertStore::empty();
+        let ca = include_bytes!("../../../tests/fixtures/transports/quic/ca.cert.der");
+        roots.add(CertificateDer::from(ca.to_vec())).unwrap();
+        let client = Arc::new(
+            rustls::ClientConfig::builder_with_provider(hybrid_provider(true))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server = rustls::ServerConfig::builder_with_provider(hybrid_provider(true))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec())),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        // Process tickets by reading a byte of application data on each round.
+        for (renew, expected) in [
+            (false, HandshakeKind::Full),
+            (false, HandshakeKind::Resumed),
+            (true, HandshakeKind::Full),
+        ] {
+            let (local, remote) = duplex(32768);
+            let config = if renew {
+                without_resumption(client.clone())
+            } else {
+                client.clone()
+            };
+            let peer = async {
+                let mut stream = acceptor.accept(remote).await.unwrap();
+                stream.write_all(&[1]).await.unwrap();
+                stream.flush().await.unwrap();
+                stream.get_ref().1.handshake_kind()
+            };
+            let request = async {
+                let (mut stream, _) =
+                    verified_handshake(Box::new(local), "localhost", false, config)
+                        .await
+                        .unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), 1);
+            };
+            let (kind, ()) = tokio::join!(peer, request);
+            assert_eq!(kind, Some(expected));
+        }
+        let (local, remote) = duplex(32768);
+        let (_, reply) = tokio::join!(
+            acceptor.accept(remote),
+            verified_handshake(
+                Box::new(local),
+                "wrong.invalid",
+                true,
+                without_resumption(client)
+            )
+        );
+        assert!(reply.is_err());
     }
 
     #[tokio::test]
@@ -1747,6 +2342,60 @@ mod tests {
         client.send(b"ping").await.expect("send datagram");
         assert_eq!(client.recv().await.expect("recv datagram"), b"reply");
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn vision_udp_opens_one_mux_session_and_delivers_replies() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("address").port();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut header = vec![0; 18];
+                stream.read_exact(&mut header).await.expect("VLESS prefix");
+                header.resize(19 + usize::from(header[17]), 0);
+                stream
+                    .read_exact(&mut header[18..])
+                    .await
+                    .expect("VLESS addons and command");
+                let (request, _) = Request::decode(&header).expect("Mux request");
+                assert_eq!(request.command, Command::Mux);
+                assert_eq!(request.addons.flow.as_deref(), Some("xtls-rprx-vision"));
+                assert!(request.target.is_none());
+                stream.write_all(&[0, 0]).await.expect("VLESS response");
+                let mut vision = VisionStream::new(stream, request.user_id);
+
+                // New for 127.0.0.1:19302, then Keep on the same association.
+                let mut first = [0; 20];
+                vision.read_exact(&mut first).await.expect("new packet");
+                assert_eq!(
+                    &first,
+                    b"\x00\x0c\x00\x00\x01\x01\x02\x4b\x66\x01\x7f\x00\x00\x01\x00\x04ping"
+                );
+                let mut second = [0; 12];
+                vision.read_exact(&mut second).await.expect("keep packet");
+                assert_eq!(&second, b"\x00\x04\x00\x00\x02\x01\x00\x04pong");
+                vision
+                    .write_all(b"\x00\x04\x00\x00\x04\x00\x00\x04\x00\x00\x02\x01\x00\x05reply")
+                    .await
+                    .expect("keepalive and reply");
+                vision.flush().await.expect("flush reply");
+            });
+            let mut config = config_no_tls();
+            config.port = port;
+            config.flow = Some("xtls-rprx-vision".into());
+            let target = Target::new(Host::Ipv4(std::net::Ipv4Addr::LOCALHOST), 19_302);
+            let client = connect_vless_udp(&config, target)
+                .await
+                .expect("Vision UDP association");
+            let (mut writer, mut reader) = client.into_halves();
+            writer.send(b"ping").await.expect("first datagram");
+            writer.send(b"pong").await.expect("second datagram");
+            assert_eq!(reader.recv().await.expect("UDP reply"), b"reply");
+            server.await.expect("server");
+        })
+        .await
+        .expect("Vision UDP round-trip timed out");
     }
 
     #[tokio::test]

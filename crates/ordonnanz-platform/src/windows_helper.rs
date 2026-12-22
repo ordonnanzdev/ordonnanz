@@ -421,8 +421,8 @@ impl HelperServiceConfig {
     ///
     /// # Errors
     ///
-    /// Returns an invalid-input error for empty/control/quote characters or malformed pipe
-    /// and SID values.
+    /// Returns an invalid-input error for empty/control/quote characters, a malformed pipe
+    /// or SID, or a built-in or virtual service account as the desktop owner.
     pub fn new(
         binary: impl Into<PathBuf>,
         pipe_path: impl Into<String>,
@@ -444,10 +444,20 @@ impl HelperServiceConfig {
         }
         validate_helper_pipe_path(&pipe_path)?;
         validate_user_sid(&owner_sid)?;
+        let owner_sid = owner_sid.trim();
+        if matches!(owner_sid, "S-1-5-18" | "S-1-5-19" | "S-1-5-20")
+            || owner_sid.starts_with("S-1-5-80-")
+            || owner_sid.starts_with("S-1-5-82-")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the Windows helper owner must be a desktop user; run setup as that user or pass its SID with --owner-sid",
+            ));
+        }
         Ok(Self {
             binary,
             pipe_path,
-            owner_sid: owner_sid.trim().to_string(),
+            owner_sid: owner_sid.to_string(),
             wintun_dll: None,
         })
     }
@@ -698,8 +708,10 @@ pub fn helper_service_command_arguments(config: &HelperServiceConfig) -> Vec<Str
 
 #[cfg(windows)]
 mod native {
+    use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io;
+    use std::os::windows::ffi::OsStringExt as _;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, RawHandle};
     use std::ptr;
 
@@ -725,6 +737,7 @@ mod native {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
     };
     use windows_sys::core::PWSTR;
 
@@ -816,11 +829,14 @@ mod native {
             .ok_or_else(|| io::Error::other("cannot determine current Windows user SID"))
     }
 
-    fn peer_identity(handle: HANDLE) -> (Option<String>, Option<u32>) {
+    fn peer_identity(
+        handle: HANDLE,
+        identify_image: bool,
+    ) -> (Option<String>, Option<u32>, Option<OsString>) {
         let mut process_id = 0_u32;
         // SAFETY: `handle` is a connected server pipe and `process_id` is writable.
         if unsafe { GetNamedPipeClientProcessId(handle, &mut process_id) } == 0 {
-            return (None, None);
+            return (None, None, None);
         }
         let mut session_id = 0_u32;
         // SAFETY: the PID is a value returned by the pipe API and the output points to
@@ -833,14 +849,27 @@ mod native {
         // SAFETY: OpenProcess only queries limited rights for a live PID.
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
         if process.is_null() {
-            return (None, session);
+            return (None, session, None);
         }
         let sid = token_user_sid(process);
+        let image = if identify_image && sid.is_some() {
+            let mut buffer = vec![0_u16; 32_768];
+            let mut len = buffer.len() as u32;
+            // SAFETY: the live process has query access and the buffer has len UTF-16 slots.
+            if unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len) } != 0
+            {
+                Some(OsString::from_wide(&buffer[..len as usize]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // SAFETY: `process` was returned by OpenProcess and is no longer used.
         unsafe {
             CloseHandle(process);
         }
-        (sid, session)
+        (sid, session, image)
     }
 
     struct SecurityDescriptor(*mut core::ffi::c_void);
@@ -982,7 +1011,8 @@ mod native {
     /// Each connection starts with a fresh snapshot sequence, verifies the caller's Windows
     /// user SID (and optional session) before reading anything, and dispatches framed
     /// requests through the provided handler. Unauthorized clients receive a
-    /// `PermissionDenied` reply and are disconnected without touching the handler.
+    /// `PermissionDenied` reply and are disconnected without touching the handler. The callback
+    /// drops peer-owned firewall and tunnel state when an authorized connection closes.
     ///
     /// # Errors
     ///
@@ -991,7 +1021,8 @@ mod native {
         pipe_path: &str,
         owner_sid: &str,
         allowed_session: Option<u32>,
-        mut handler: impl FnMut(Request) -> Response,
+        mut handler: impl FnMut(Request, Option<&OsStr>) -> Response,
+        mut on_disconnect: impl FnMut(),
     ) -> io::Result<()> {
         validate_helper_pipe_path(pipe_path)?;
         let (security_descriptor, attributes) = security_attributes(owner_sid)?;
@@ -1027,7 +1058,7 @@ mod native {
                 pending = create_pipe_instance(&name, &attributes)?;
                 continue;
             }
-            let (peer_sid, peer_session) = peer_identity(pending);
+            let (peer_sid, peer_session, image) = peer_identity(pending, true);
             if let Err(rejection) = validate_helper_peer(
                 owner_sid,
                 peer_sid.as_deref(),
@@ -1060,7 +1091,9 @@ mod native {
                 match read_helper_frame(&mut connection) {
                     Ok(Some(body)) => {
                         let reply =
-                            dispatch_helper_frame_bytes(&mut snapshot, &body, &mut handler)?;
+                            dispatch_helper_frame_bytes(&mut snapshot, &body, &mut |request| {
+                                handler(request, image.as_deref())
+                            })?;
                         if write_helper_frame(&mut connection, &reply).is_err() {
                             break;
                         }
@@ -1082,6 +1115,7 @@ mod native {
                         break;
                     }
                     Err(error) => {
+                        on_disconnect();
                         drop(connection);
                         // SAFETY: `next` is an owned pipe handle not wrapped in File.
                         unsafe {
@@ -1091,6 +1125,7 @@ mod native {
                     }
                 }
             }
+            on_disconnect();
             // SAFETY: `connection` is a connected owned pipe handle.
             let _ = unsafe { DisconnectNamedPipe(connection.as_raw_handle() as HANDLE) };
             drop(connection);
@@ -1155,7 +1190,7 @@ mod native {
                 pending = create_pipe_instance(&name, &attributes)?;
                 continue;
             }
-            let (peer_sid, peer_session) = peer_identity(pending);
+            let (peer_sid, peer_session, _) = peer_identity(pending, false);
             if validate_helper_peer(
                 owner_sid,
                 peer_sid.as_deref(),
@@ -1377,6 +1412,27 @@ mod tests {
         let reply = dispatch_helper_frame(&mut snapshot, &shutdown, &mut handler).expect("ok");
         assert_eq!(reply.response, Response::Ok);
         assert_eq!(reply.snapshot, 1);
+    }
+
+    #[test]
+    fn helper_service_install_rejects_noninteractive_service_accounts() {
+        for owner in [
+            "S-1-5-18",           // LocalSystem
+            "S-1-5-19",           // LocalService
+            "S-1-5-20",           // NetworkService
+            "S-1-5-80-1-2-3-4-5", // Virtual service account
+            "S-1-5-82-1-2-3-4-5", // Application pool identity
+        ] {
+            let result = HelperServiceConfig::new(
+                PathBuf::from(r"C:\Program Files\Ordonnanz\ordonnanz-helper.exe"),
+                helper_pipe_path(None),
+                owner,
+            );
+            assert_eq!(
+                result.expect_err("service account owner").kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]

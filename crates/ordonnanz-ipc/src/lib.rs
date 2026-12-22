@@ -78,6 +78,23 @@ pub enum Request {
         /// Routing marks that must be allowed out.
         allowed_marks: Vec<u32>,
     },
+    /// Keep a Linux firewall block in place during an unexpected tunnel teardown.
+    ArmKillSwitch {
+        /// VPN transport destinations allowed to leave outside the TUN.
+        endpoints: Vec<SocketAddr>,
+    },
+    /// Block Linux internet traffic without a TUN, optionally permitting marked VPN DNS bootstrap.
+    HoldKillSwitch {
+        /// Physical resolvers allowed for VPN endpoint lookups until the next firewall update.
+        bootstrap_dns: Vec<std::net::IpAddr>,
+    },
+    /// Remove the persistent Linux block when its setting is turned off.
+    ReleaseKillSwitch,
+    /// Keep the helper firewall active between profile sessions.
+    SetProfileSwitchGuard {
+        /// Arm the transition block, or finish the transition.
+        enabled: bool,
+    },
     /// Start or stop capturing DNS on ports 53 and 853.
     SetDnsCapture {
         /// Whether capture is on.
@@ -108,6 +125,17 @@ pub enum Request {
     RevokeDirect {
         /// Destination address to revoke; revoking an absent permit is idempotent.
         destination: SocketAddr,
+    },
+    /// Add or revoke a macOS or Windows firewall permit for one bound socket.
+    SetTestSocketPermit {
+        /// Local ephemeral port reserved by the test.
+        source_port: u16,
+        /// Exact remote endpoint.
+        destination: SocketAddr,
+        /// True for UDP and false for TCP.
+        udp: bool,
+        /// True to permit the socket, false to revoke its permit.
+        enabled: bool,
     },
     /// Compare the installed state with the desired state and repair only the difference.
     Reconcile {

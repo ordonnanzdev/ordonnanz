@@ -150,13 +150,16 @@ pub fn filter_backup(
 /// Returns `EINVAL` for an unsupported schema version or section key.
 pub fn apply_backup_sections(
     current: &SettingsDocument,
-    backup: SettingsBackup,
+    mut backup: SettingsBackup,
 ) -> Result<SettingsDocument, DaemonError> {
     if backup.schema_version != 1 {
         return Err(invalid(format!(
             "settings backup schema_version {} is not supported (expected 1)",
             backup.schema_version
         )));
+    }
+    if backup.settings.connection.private_direct.is_none() {
+        backup.settings.connection.private_direct = current.connection.private_direct;
     }
     if backup.sections.is_empty() {
         let mut settings = backup.settings;
@@ -495,6 +498,41 @@ mod tests {
         assert!(base64_decode("Zm9v!").is_none());
         assert!(base64_decode("Zm9").is_none());
         assert!(base64_decode("Z===").is_none());
+    }
+
+    #[test]
+    fn private_direct_opt_out_survives_legacy_and_current_backup_restore() {
+        let mut current = SettingsDocument::default();
+        assert!(current.connection.private_direct.unwrap_or(true));
+        current.connection.private_direct = Some(false);
+        for sections in [Vec::new(), vec!["connection".to_string()]] {
+            let mut backup = sample_backup();
+            backup.sections = sections;
+            assert_eq!(
+                apply_backup_sections(&current, backup.clone())
+                    .expect("restore old backup")
+                    .connection
+                    .private_direct,
+                Some(false),
+            );
+            backup.settings.connection.private_direct = Some(true);
+            assert_eq!(
+                apply_backup_sections(&current, backup)
+                    .expect("restore explicit choice")
+                    .connection
+                    .private_direct,
+                Some(true),
+            );
+        }
+        let mut backup = sample_backup();
+        backup.settings.connection.private_direct = Some(false);
+        assert_eq!(
+            apply_backup_sections(&SettingsDocument::default(), backup)
+                .expect("restore opt-out")
+                .connection
+                .private_direct,
+            Some(false),
+        );
     }
 
     #[test]

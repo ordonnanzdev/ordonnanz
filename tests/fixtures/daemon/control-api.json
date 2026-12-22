@@ -12,6 +12,12 @@
     },
     {
       "method": "POST",
+      "path": "/v1/live-update",
+      "request": "LiveUpdateRequest",
+      "response": "bool"
+    },
+    {
+      "method": "POST",
       "path": "/v1/up",
       "request": "UpRequest",
       "response": "StatusResponse"
@@ -204,6 +210,18 @@
     },
     {
       "method": "GET",
+      "path": "/v1/gaming",
+      "request": "none",
+      "response": "GamingStatus"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/gaming",
+      "request": "GamingOptions",
+      "response": "GamingStatus"
+    },
+    {
+      "method": "GET",
       "path": "/v1/connections",
       "request": "none",
       "response": "ConnectionsResponse"
@@ -297,6 +315,12 @@
       "path": "/v1/network/map",
       "request": "none",
       "response": "NetworkMapResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/network/orphans/cleanup",
+      "request": "OrphanCleanupRequest",
+      "response": "OrphanCleanupResponse"
     },
     {
       "method": "GET",

@@ -1709,6 +1709,7 @@ pub struct WindowsPlatform<R = SystemRunner> {
     saved_firewall_profiles: Option<Vec<(String, String)>>,
     tunnel_address: Option<String>,
     bypass_prefixes: Vec<String>,
+    profile_switch_paused: bool,
     strict_route: bool,
     wfp: Box<dyn WfpBackend>,
     state: PlatformState,
@@ -1749,6 +1750,7 @@ impl<R: CommandRunner> WindowsPlatform<R> {
             saved_firewall_profiles: None,
             tunnel_address: None,
             bypass_prefixes: Vec::new(),
+            profile_switch_paused: false,
             strict_route: false,
             wfp,
             state: PlatformState {
@@ -1935,6 +1937,7 @@ impl<R: CommandRunner> WindowsPlatform<R> {
             firewall_guard: false,
             firewall_profiles: None,
             wfp_guard: self.wfp.is_active(),
+            kill_switch: false,
             bypass_prefixes: self.bypass_prefixes.clone(),
             strict_route: self.strict_route,
         }
@@ -2100,6 +2103,44 @@ impl<R: CommandRunner> WindowsPlatform<R> {
         Ok(())
     }
 
+    /// Temporarily suppress the current bypass filters while retaining their route ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the firewall is inactive or cannot remove the bypass filters.
+    pub fn pause_profile_switch_bypass(&mut self) -> Result<(), PlatformError> {
+        if !self.state.drop_rule {
+            return Err(PlatformError::Refused(
+                "the Windows tunnel firewall is unavailable".into(),
+            ));
+        }
+        self.wfp.replace_bypass_prefixes(&[]).map_err(|error| {
+            PlatformError::Refused(format!("WFP profile switch bypass: {error}"))
+        })?;
+        self.wfp.replace_permits(&[]).map_err(|error| {
+            PlatformError::Refused(format!("WFP profile switch permits: {error}"))
+        })?;
+        self.profile_switch_paused = true;
+        Ok(())
+    }
+
+    /// Keep a disconnected guard before removing routes or closing the Wintun adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if WFP cannot replace the old tunnel filters atomically.
+    pub fn hold_disconnected_guard(&mut self) -> Result<(), PlatformError> {
+        self.wfp
+            .retain_idle_guard(&self.state.permits, &self.bypass_prefixes)
+            .map_err(|error| PlatformError::Refused(format!("WFP disconnected guard: {error}")))?;
+        // Route cleanup still needs the old destinations, but must never re-add their permits.
+        self.profile_switch_paused = true;
+        self.state.drop_rule = true;
+        self.state.drop_rule_persistent = true;
+        self.state.transport_protected = false;
+        Ok(())
+    }
+
     /// Explicitly remove all ordonnanz firewall rules and restore default egress.
     ///
     /// # Errors
@@ -2258,7 +2299,11 @@ impl<R: CommandRunner> Platform for WindowsPlatform<R> {
             self.run_script(Ok(script))?;
         }
         self.wfp
-            .replace_permits(&next)
+            .replace_permits(if self.profile_switch_paused {
+                &[]
+            } else {
+                &next
+            })
             .map_err(|error| PlatformError::Refused(format!("WFP remove permit: {error}")))?;
         self.state.permits = next;
         self.state.transport_protected = !self.state.permits.is_empty();
@@ -2324,7 +2369,10 @@ pub fn reconcile_windows_recovery_with_wfp<R: CommandRunner>(
     state
         .validate()
         .map_err(|error| PlatformError::Refused(error.to_string()))?;
-    if state.wfp_guard || !state.permits.is_empty() || !state.bypass_prefixes.is_empty() {
+    if state.kill_switch {
+        wfp.retain_idle_guard(&state.permits, &state.bypass_prefixes)
+            .map_err(|error| PlatformError::Refused(format!("WFP guarded recovery: {error}")))?;
+    } else if state.wfp_guard || !state.permits.is_empty() || !state.bypass_prefixes.is_empty() {
         wfp.reconcile(&state.permits, &state.bypass_prefixes)
             .map_err(|error| PlatformError::Refused(format!("WFP recovery: {error}")))?;
     }
@@ -2510,6 +2558,19 @@ mod tests {
             Ok(())
         }
 
+        fn retain_idle_guard(
+            &mut self,
+            permits: &[SocketAddr],
+            prefixes: &[String],
+        ) -> io::Result<()> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("hold:{permits:?}|{prefixes:?}"));
+            self.active = true;
+            Ok(())
+        }
+
         fn is_active(&self) -> bool {
             self.active
         }
@@ -2646,6 +2707,36 @@ mod tests {
             vec!["start", "ordonnanzd"]
         );
         assert!(service_control_call("restart").is_err());
+    }
+
+    #[test]
+    fn profile_switch_removes_old_permits_without_releasing_the_wfp_guard() {
+        let wfp_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut platform = WindowsPlatform::with_runner_and_wfp(
+            RecordingRunner {
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            Box::new(RecordingWfp::new(Arc::clone(&wfp_calls))),
+        );
+        platform.set_interface("ordonnanz");
+        platform.set_physical_interface("Ethernet");
+        platform.install_drop_rule().expect("guard");
+        for endpoint in ["192.0.2.2:443", "192.0.2.3:443"] {
+            platform
+                .install_permit(endpoint.parse().unwrap())
+                .expect("permit");
+        }
+        let start = wfp_calls.lock().unwrap().len();
+        platform.pause_profile_switch_bypass().expect("pause");
+        platform.remove_permit().expect("remove one old permit");
+        platform
+            .remove_permit()
+            .expect("remove the remaining permit");
+        assert!(platform.wfp_guard_active());
+        assert_eq!(
+            &wfp_calls.lock().unwrap()[start..],
+            ["bypass:", "permits:", "permits:", "permits:"]
+        );
     }
 
     #[test]
@@ -3310,6 +3401,34 @@ mod tests {
     }
 
     #[test]
+    fn guarded_windows_recovery_replaces_the_guard_without_releasing_it() {
+        let runner = RecordingRunner {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut wfp = RecordingWfp::new(Arc::new(Mutex::new(Vec::new())));
+        let mut state = WindowsRecoveryState {
+            wfp_guard: true,
+            kill_switch: true,
+            permits: vec!["203.0.113.9:443".parse().expect("permit")],
+            bypass_prefixes: vec!["192.0.2.0/24".into()],
+            ..WindowsRecoveryState::empty()
+        };
+        reconcile_windows_recovery_with_wfp(&runner, &mut wfp, &state).expect("retain guard");
+        assert!(wfp.is_active());
+        assert_eq!(
+            *wfp.calls.lock().expect("wfp"),
+            ["hold:[203.0.113.9:443]|[\"192.0.2.0/24\"]"]
+        );
+        state.kill_switch = false;
+        reconcile_windows_recovery_with_wfp(&runner, &mut wfp, &state).expect("release guard");
+        assert!(!wfp.is_active());
+        assert_eq!(
+            wfp.calls.lock().expect("wfp").last().expect("release"),
+            "reconcile:203.0.113.9:443|192.0.2.0/24"
+        );
+    }
+
+    #[test]
     fn recovery_reconciliation_removes_only_recorded_product_owned_state() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let runner = RecordingRunner {
@@ -3331,6 +3450,7 @@ mod tests {
                 ("Public".to_string(), "Block".to_string()),
             ]),
             wfp_guard: true,
+            kill_switch: false,
             bypass_prefixes: vec!["192.168.0.0/16".to_string()],
             strict_route: true,
         };

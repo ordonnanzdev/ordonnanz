@@ -22,7 +22,7 @@ use ordonnanz_observe::redaction::redact;
 use ordonnanz_platform::windows::{
     SystemRunner, WindowsPlatform, WindowsWintunBackend, WintunConfig,
     detect_interface_conflicts_with_runner, detect_physical_default_route, parse_permit_server,
-    reconcile_windows_recovery,
+    reconcile_windows_recovery, system_dns_servers,
 };
 use ordonnanz_platform::windows_helper::{
     HelperServiceConfig, HelperServiceManager, HelperServiceStatus, connect_helper_pipe,
@@ -31,7 +31,8 @@ use ordonnanz_platform::windows_helper::{
     serve_helper_pipe,
 };
 use ordonnanz_platform::windows_packet::HelperPacketSession;
-use ordonnanz_platform::windows_recovery::WindowsRecoveryJournal;
+use ordonnanz_platform::windows_recovery::{WindowsRecoveryJournal, WindowsRecoveryState};
+use ordonnanz_platform::windows_wfp::WfpSocketPermit;
 
 #[derive(Debug, Clone)]
 struct ServiceLaunch {
@@ -144,6 +145,10 @@ struct HelperTunnel {
 struct ControlState {
     sessions: Arc<Mutex<Option<HelperPacketSession>>>,
     tunnel: Option<HelperTunnel>,
+    profile_switch_guard: bool,
+    kill_switch: bool,
+    socket_permits: BTreeMap<(u16, SocketAddr, bool), WfpSocketPermit>,
+    deferred_bypass: Vec<String>,
     wintun_dll: PathBuf,
     journal: WindowsRecoveryJournal,
 }
@@ -157,6 +162,10 @@ impl ControlState {
         Self {
             sessions,
             tunnel: None,
+            profile_switch_guard: false,
+            kill_switch: false,
+            socket_permits: BTreeMap::new(),
+            deferred_bypass: Vec::new(),
             wintun_dll,
             journal,
         }
@@ -164,7 +173,13 @@ impl ControlState {
 
     fn sync_journal(&self) {
         let result = match &self.tunnel {
-            Some(tunnel) => self.journal.save(&tunnel.platform.recovery_state()),
+            Some(tunnel) => {
+                let mut state = tunnel.platform.recovery_state();
+                state.kill_switch = self.kill_switch;
+                state.wfp_guard |= self.profile_switch_guard || self.kill_switch;
+                self.journal.save(&state)
+            }
+            None if self.kill_switch => self.journal.save(&Self::idle_kill_switch_state()),
             None => self.journal.clear(),
         };
         if let Err(error) = result {
@@ -176,14 +191,110 @@ impl ControlState {
         }
     }
 
+    fn idle_kill_switch_state() -> WindowsRecoveryState {
+        WindowsRecoveryState {
+            kill_switch: true,
+            wfp_guard: true,
+            ..WindowsRecoveryState::empty()
+        }
+    }
+
+    fn set_kill_switch(&mut self, enabled: bool) -> Result<(), String> {
+        if enabled == self.kill_switch {
+            return Ok(());
+        }
+        if self.tunnel.is_some() || self.profile_switch_guard {
+            return Err("finish the active tunnel or protected profile switch first".into());
+        }
+        self.socket_permits.clear();
+        // Keep a recoverable intent before arming. On release keep the old intent until
+        // WFP has accepted the change, so interrupted operations can only rearm the guard.
+        let mut platform = WindowsPlatform::new();
+        if enabled {
+            self.journal
+                .save(&Self::idle_kill_switch_state())
+                .map_err(|error| error.to_string())?;
+            if let Err(error) = platform.install_drop_rule() {
+                self.journal.clear().map_err(|error| error.to_string())?;
+                return Err(error.to_string());
+            }
+        } else {
+            platform
+                .restore_host_firewall()
+                .map_err(|error| error.to_string())?;
+            if let Err(error) = self.journal.clear() {
+                platform
+                    .install_drop_rule()
+                    .map_err(|error| error.to_string())?;
+                return Err(error.to_string());
+            }
+        }
+        self.kill_switch = enabled;
+        Ok(())
+    }
+
+    fn set_socket_permit(
+        &mut self,
+        image: Option<&std::ffi::OsStr>,
+        source_port: u16,
+        destination: SocketAddr,
+        udp: bool,
+        enabled: bool,
+    ) -> Response {
+        let key = (source_port, destination, udp);
+        if !enabled {
+            self.socket_permits.remove(&key);
+            return Response::Ok;
+        }
+        if self.socket_permits.contains_key(&key) {
+            return Response::Ok;
+        }
+        if source_port == 0
+            || destination.port() == 0
+            || destination.ip().is_loopback()
+            || destination.ip().is_multicast()
+            || destination.ip().is_unspecified()
+            || self.socket_permits.len() >= 32
+        {
+            return invalid("invalid or excessive scoped socket permits".into());
+        }
+        if self.profile_switch_guard
+            || (self.kill_switch
+                && (self.tunnel.is_some()
+                    || !udp
+                    || destination.port() != 53
+                    || !system_dns_servers()
+                        .is_ok_and(|servers| servers.contains(&destination.ip()))))
+            || (!self.kill_switch && self.tunnel.is_none())
+        {
+            return invalid("this socket is outside the permitted connection path".into());
+        }
+        let Some(image) = image else {
+            return invalid(
+                "cannot identify the process requesting the scoped socket permit".into(),
+            );
+        };
+        match WfpSocketPermit::install(image, source_port, destination, udp) {
+            Ok(permit) => {
+                self.socket_permits.insert(key, permit);
+                Response::Ok
+            }
+            Err(error) => invalid(format!("scoped WFP socket permit: {error}")),
+        }
+    }
+
     fn reconcile_journal(&mut self) -> std::result::Result<(), String> {
         match self.journal.load() {
             Ok(Some(state)) => {
                 reconcile_windows_recovery(&SystemRunner, &state)
                     .map_err(|error| format!("stale helper state reconciliation: {error}"))?;
-                self.journal
-                    .clear()
-                    .map_err(|error| format!("cannot clear helper recovery journal: {error}"))?;
+                self.kill_switch = state.kill_switch;
+                if self.kill_switch {
+                    self.journal.save(&Self::idle_kill_switch_state())
+                } else {
+                    self.journal.clear()
+                }
+                .map_err(|error| format!("cannot update helper recovery journal: {error}"))?;
                 append_service_log(
                     "info",
                     "recovery_reconciled",
@@ -205,7 +316,18 @@ impl ControlState {
     }
 
     fn cleanup(&mut self) -> Result<(), String> {
+        self.socket_permits.clear();
+        let keep_guard = self.profile_switch_guard || self.kill_switch;
+        if keep_guard {
+            if let Some(tunnel) = &mut self.tunnel {
+                tunnel
+                    .platform
+                    .hold_disconnected_guard()
+                    .map_err(|error| error.to_string())?;
+            }
+        }
         self.stop_packet_session();
+        self.deferred_bypass.clear();
         let Some(mut tunnel) = self.tunnel.take() else {
             return Ok(());
         };
@@ -229,14 +351,23 @@ impl ControlState {
                 break;
             }
         }
-        if errors.is_empty() {
+        if errors.is_empty() && !keep_guard {
             if let Err(error) = tunnel.platform.restore_host_firewall() {
-                errors.push(format!("firewall restore: {error}"));
+                errors.push(format!("firewall transition: {error}"));
             }
         }
         if errors.is_empty() {
-            if let Err(error) = self.journal.clear() {
-                errors.push(format!("recovery journal clear: {error}"));
+            let result = if self.kill_switch {
+                self.journal.save(&Self::idle_kill_switch_state())
+            } else if self.profile_switch_guard {
+                let mut state = tunnel.platform.recovery_state();
+                state.wfp_guard = true;
+                self.journal.save(&state)
+            } else {
+                self.journal.clear()
+            };
+            if let Err(error) = result {
+                errors.push(format!("recovery journal: {error}"));
             }
         }
         if errors.is_empty() {
@@ -246,12 +377,85 @@ impl ControlState {
         }
     }
 
-    fn handle(&mut self, request: Request) -> Response {
+    fn handle(&mut self, request: Request, image: Option<&std::ffi::OsStr>) -> Response {
         match request {
             Request::OpenTun { name, mtu } => self.open_tun(name, mtu),
             Request::SetAddress { cidr } => self.set_address(cidr),
             Request::ApplyRoutes { routes } => self.apply_routes(routes),
+            Request::ApplyBypass { .. } if self.kill_switch => Response::Ok,
+            Request::ApplyBypass { prefixes } if self.profile_switch_guard => {
+                if prefixes.len() > 128 {
+                    return invalid("too many bypass prefixes".to_owned());
+                }
+                self.deferred_bypass = prefixes;
+                Response::Ok
+            }
             Request::ApplyBypass { prefixes } => self.apply_bypass(prefixes),
+            Request::HoldKillSwitch { bootstrap_dns } if bootstrap_dns.is_empty() => {
+                match self.set_kill_switch(true) {
+                    Ok(()) => Response::Ok,
+                    Err(error) => invalid(format!("kill switch: {error}")),
+                }
+            }
+            Request::ArmKillSwitch { .. } | Request::HoldKillSwitch { .. } => {
+                invalid("Windows requires scoped socket permits for DNS bootstrap".into())
+            }
+            Request::ReleaseKillSwitch => match self.set_kill_switch(false) {
+                Ok(()) => Response::Ok,
+                Err(error) => invalid(format!("kill switch: {error}")),
+            },
+            Request::SetProfileSwitchGuard { enabled } => {
+                self.socket_permits.clear();
+                let result = if !enabled && self.kill_switch {
+                    Ok(())
+                } else if !enabled && self.tunnel.is_none() {
+                    self.reconcile_journal().and_then(|()| {
+                        WindowsPlatform::new()
+                            .restore_host_firewall()
+                            .map_err(|error| error.to_string())
+                    })
+                } else if enabled && self.tunnel.is_none() {
+                    let mut platform = WindowsPlatform::new();
+                    platform
+                        .install_drop_rule()
+                        .map_err(|error| error.to_string())
+                        .and_then(|()| {
+                            let mut state = platform.recovery_state();
+                            state.kill_switch = self.kill_switch;
+                            self.journal.save(&state).map_err(|error| error.to_string())
+                        })
+                } else if enabled {
+                    self.tunnel
+                        .as_mut()
+                        .ok_or_else(|| "the Windows tunnel firewall is unavailable".to_string())
+                        .and_then(|tunnel| {
+                            tunnel
+                                .platform
+                                .pause_profile_switch_bypass()
+                                .map_err(|error| error.to_string())
+                        })
+                } else if let Some(tunnel) = &mut self.tunnel {
+                    tunnel
+                        .platform
+                        .apply_bypass_prefixes(&self.deferred_bypass)
+                        .map_err(|error| error.to_string())
+                } else {
+                    Ok(())
+                };
+                match result {
+                    Ok(()) => {
+                        self.profile_switch_guard = enabled;
+                        if !enabled {
+                            self.deferred_bypass.clear();
+                            if self.tunnel.is_some() {
+                                self.sync_journal();
+                            }
+                        }
+                        Response::Ok
+                    }
+                    Err(error) => invalid(format!("profile switch firewall: {error}")),
+                }
+            }
             Request::SetStrictRoute { enabled } => self.set_strict_route(enabled),
             Request::ApplyFirewall {
                 rules,
@@ -261,10 +465,25 @@ impl ControlState {
                 enabled,
                 redirect_port,
             } => self.set_dns_capture(enabled, redirect_port),
+            Request::AllowDirect { .. } if self.profile_switch_guard || self.kill_switch => {
+                invalid("direct traffic is paused by connection protection".into())
+            }
             Request::AllowDirect { destination } => self.allow_direct(destination),
+            Request::SetTestSocketPermit {
+                source_port,
+                destination,
+                udp,
+                enabled,
+            } => self.set_socket_permit(image, source_port, destination, udp, enabled),
             Request::RevokeDirect { destination } => self.revoke_direct(destination),
             Request::Ping => Response::Ok,
-            Request::Shutdown => match self.cleanup().and_then(|()| self.reconcile_journal()) {
+            Request::Shutdown => match self.cleanup().and_then(|()| {
+                if self.profile_switch_guard {
+                    Ok(())
+                } else {
+                    self.reconcile_journal()
+                }
+            }) {
                 Ok(()) => Response::Ok,
                 Err(detail) => {
                     append_service_log("error", "teardown_incomplete", &detail);
@@ -492,6 +711,19 @@ impl ControlState {
             let Some(server) = parse_permit_server(rules) else {
                 return invalid("firewall request did not include a server permit".to_string());
             };
+            if self.kill_switch {
+                let Some(tunnel) = &self.tunnel else {
+                    return invalid("open the Windows tunnel first".into());
+                };
+                let mut state = tunnel.platform.recovery_state();
+                state.kill_switch = true;
+                if !state.permits.contains(&server) {
+                    state.permits.push(server);
+                }
+                if let Err(error) = self.journal.save(&state) {
+                    return invalid(format!("cannot record guarded server permit: {error}"));
+                }
+            }
             let result = match self.require_tunnel() {
                 Ok(tunnel) => tunnel.platform.install_permit(server),
                 Err(response) => return response,
@@ -633,12 +865,22 @@ impl PipeRuntime {
         std::thread::Builder::new()
             .name("ordonnanz-helper-control-pipe".to_string())
             .spawn(move || {
-                let result = serve_helper_pipe(&pipe_path, &owner_sid, session_id, |request| {
-                    match control_state.lock() {
-                        Ok(mut guard) => guard.handle(request),
+                let result = serve_helper_pipe(
+                    &pipe_path,
+                    &owner_sid,
+                    session_id,
+                    |request, image| match control_state.lock() {
+                        Ok(mut guard) => guard.handle(request, image),
                         Err(_) => invalid("Windows helper state lock is poisoned".to_string()),
-                    }
-                });
+                    },
+                    || {
+                        if let Ok(mut guard) = control_state.lock() {
+                            if let Err(error) = guard.cleanup() {
+                                append_service_log("error", "peer_teardown_incomplete", &error);
+                            }
+                        }
+                    },
+                );
                 if let Err(error) = &result {
                     append_service_log("error", "control_pipe_failed", &error.to_string());
                 }
@@ -848,9 +1090,23 @@ fn run_service_command(action: &str) -> Result<ExitCode> {
         "stop" => manager
             .stop()
             .context("cannot stop Windows helper service")?,
-        "uninstall" => manager
-            .uninstall()
-            .context("cannot uninstall Windows helper service")?,
+        "uninstall" => {
+            manager
+                .uninstall()
+                .context("cannot uninstall Windows helper service")?;
+            let journal = WindowsRecoveryJournal::new(recovery_journal_path());
+            if let Some(mut state) = journal
+                .load()
+                .context("cannot read helper recovery journal")?
+            {
+                state.kill_switch = false;
+                reconcile_windows_recovery(&SystemRunner, &state)
+                    .context("cannot remove Windows helper network protection")?;
+                journal
+                    .clear()
+                    .context("cannot clear helper recovery journal")?;
+            }
+        }
         other => bail!("unsupported service action `{other}`"),
     }
     println!("ordonnanz-helper: Windows helper service {action} completed");

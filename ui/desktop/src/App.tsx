@@ -1,6 +1,7 @@
 import { NotificationCenter } from "./components/NotificationCenter";
+import { QuitTip } from "./components/QuitTip";
 import { useEffect, useMemo, useState } from "react";
-import { shouldPoll } from "./polling";
+import { readOnReopen, shouldPoll } from "./polling";
 import { AppShell } from "./components/AppShell";
 import { ReleaseUpdateProvider } from "./components/ReleaseUpdate";
 import { TruncatedText } from "./components/TruncatedText";
@@ -34,6 +35,7 @@ import { ConnectionScreen } from "./screens/ConnectionScreen";
 import { ConnectionTestsProvider } from "./connectionTests";
 import { ProfilesScreen } from "./screens/ProfilesScreen";
 import { LogsScreen } from "./screens/LogsScreen";
+import { GamingScreen } from "./screens/GamingScreen";
 import { ConnectionsScreen } from "./screens/ConnectionsScreen";
 import { NetworkTestingScreen } from "./screens/NetworkTestingScreen";
 import { RoutingWorkspace } from "./screens/RoutingWorkspace";
@@ -92,6 +94,7 @@ export const ScreenContent = ({
       return <ProfilesScreen />;
     case "logs":
       return <LogsScreen />;
+    case "gaming": return <GamingScreen />;
     case "connections":
       return <ConnectionsScreen key={connectionsQuery} initialQuery={connectionsQuery} />;
     case "routing":
@@ -176,8 +179,7 @@ export const App = () => {
 
   useEffect(() => {
     let alive = true;
-    settingsApi
-      .get()
+    readOnReopen(settingsApi.get, () => alive)
       .then(({ settings }) => {
         if (!alive) return;
         setPreferences(preferencesFromAppearance(settings.appearance));
@@ -210,8 +212,10 @@ export const App = () => {
 
   useEffect(() => {
     let alive = true;
+    let polling = false;
     const poll = () => {
-      if (!shouldPoll()) return;
+      if (!shouldPoll() || polling) return;
+      polling = true;
       statusApi
         .status()
         .then((status) => {
@@ -223,7 +227,8 @@ export const App = () => {
         })
         .catch(() => {
           if (alive) setCoreUnavailable(true);
-        });
+        })
+        .finally(() => { polling = false; });
     };
     const onVisibility = () => {
       if (shouldPoll()) poll();
@@ -323,6 +328,7 @@ export const App = () => {
         if (targetScreen) {
           event.preventDefault();
           navigate(targetScreen);
+          document.getElementById("main-content")?.focus({ preventScroll: true });
           return;
         }
         if (action.id === "desktop.connection.toggle") {
@@ -428,6 +434,7 @@ export const App = () => {
             onClose={finishOnboarding}
             onNavigate={navigate}
           />
+          <QuitTip />
         </ShortcutsProvider>
       </ConnectionTestsProvider>
     </UiModeProvider>

@@ -6,10 +6,13 @@
 //! missing source binaries honestly instead of inventing a successful install.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Core executables copied by the desktop installer.
 pub const CORE_BINARIES: &[&str] = &[
@@ -151,6 +154,8 @@ pub struct CorePathTarget {
     pub file: String,
     /// Whether the target currently exposes the managed bin directory.
     pub configured: bool,
+    /// Whether Ordonnanz can remove this PATH entry independently.
+    pub can_remove: bool,
 }
 
 /// Complete core installation, documentation, manual and PATH status.
@@ -190,6 +195,8 @@ pub struct CoreInstallStatus {
     pub source_missing: Vec<String>,
     /// Whether all source executables are available for installation.
     pub can_install: bool,
+    /// Whether a per-user core file or managed PATH entry can be removed.
+    pub can_uninstall: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -297,24 +304,27 @@ fn read_text(path: &Path) -> String {
 }
 
 #[cfg(not(windows))]
-fn strip_managed_block(content: &str) -> String {
+fn strip_managed_block(content: &str) -> Result<String, String> {
     let mut output = String::new();
     let mut in_block = false;
     for line in content.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
-        if trimmed == PATH_BLOCK_START {
-            in_block = true;
-            continue;
-        }
-        if in_block {
-            if trimmed == PATH_BLOCK_END {
-                in_block = false;
+        match (line.trim_end_matches(['\r', '\n']).trim(), in_block) {
+            (PATH_BLOCK_START, false) => in_block = true,
+            (PATH_BLOCK_END, true) => in_block = false,
+            (PATH_BLOCK_START | PATH_BLOCK_END, _) => {
+                return Err("The Ordonnanz PATH block has unmatched markers. Check the shell profile before retrying.".to_owned());
             }
-            continue;
+            (_, false) => output.push_str(line),
+            (_, true) => {}
         }
-        output.push_str(line);
     }
-    output
+    if in_block {
+        return Err(
+            "The Ordonnanz PATH block has no end marker. Check the shell profile before retrying."
+                .to_owned(),
+        );
+    }
+    Ok(output)
 }
 
 #[cfg(not(windows))]
@@ -323,15 +333,15 @@ fn shell_single_quote(value: &str) -> String {
 }
 
 #[cfg(not(windows))]
-fn profile_with_path_block(existing: &str, entry: &str) -> String {
-    let mut base = strip_managed_block(existing);
+fn profile_with_path_block(existing: &str, entry: &str) -> Result<String, String> {
+    let mut base = strip_managed_block(existing)?;
     if !base.is_empty() && !base.ends_with('\n') {
         base.push('\n');
     }
     let quoted = shell_single_quote(entry);
-    format!(
+    Ok(format!(
         "{base}{PATH_BLOCK_START}\n# Added by the ordonnanz desktop app. Remove this block to stop using the installed core.\nexport PATH={quoted}:\"$PATH\"\n{PATH_BLOCK_END}\n"
-    )
+    ))
 }
 
 #[cfg(not(windows))]
@@ -358,53 +368,28 @@ fn existing_mode(path: &Path, default: u32) -> u32 {
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     #[cfg(not(unix))]
     let _ = mode;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
-        }
-    }
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| format!("invalid file path {}", path.display()))?;
-    let temporary = path.with_file_name(format!(
-        ".{}.tmp-{}",
-        file_name.to_string_lossy(),
-        std::process::id()
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(mode);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    let write_result = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("cannot write {}: {error}", path.display()));
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid installation path".to_owned())?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Cannot create the installation directory: {error}"))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("Cannot create a temporary installation file: {error}"))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("Cannot write the installation file: {error}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if let Err(error) = fs::set_permissions(&temporary, fs::Permissions::from_mode(mode)) {
-            let _ = fs::remove_file(&temporary);
-            return Err(format!(
-                "cannot set permissions on {}: {error}",
-                path.display()
-            ));
-        }
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|error| format!("Cannot set installation file permissions: {error}"))?;
     }
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&temporary, path)
-        .map_err(|error| format!("cannot replace {}: {error}", path.display()))
+    file.as_file()
+        .sync_all()
+        .map_err(|error| format!("Cannot save the installation file: {error}"))?;
+    file.persist(path)
+        .map_err(|error| format!("Cannot replace the installation file: {}", error.error))?;
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -419,20 +404,21 @@ fn unix_path_targets(paths: &CorePaths) -> Vec<CorePathTarget> {
     } else {
         paths.home.join(".bashrc")
     };
-    vec![
-        CorePathTarget {
-            id: "zsh".to_string(),
-            label: "zsh".to_string(),
-            configured: profile_configures_path(&read_text(&zsh_file), &entry),
-            file: zsh_file.display().to_string(),
-        },
-        CorePathTarget {
-            id: "bash".to_string(),
-            label: "bash".to_string(),
-            configured: profile_configures_path(&read_text(&bash_file), &entry),
-            file: bash_file.display().to_string(),
-        },
-    ]
+    [("zsh", zsh_file), ("bash", bash_file)]
+        .into_iter()
+        .map(|(shell, file)| {
+            let content = read_text(&file);
+            let can_remove = regular_file(&file).is_ok_and(|metadata| metadata.is_some())
+                && strip_managed_block(&content).is_ok_and(|updated| updated != content);
+            CorePathTarget {
+                id: shell.to_owned(),
+                label: shell.to_owned(),
+                file: file.display().to_string(),
+                configured: profile_configures_path(&content, &entry),
+                can_remove,
+            }
+        })
+        .collect()
 }
 
 fn path_targets(paths: &CorePaths) -> Vec<CorePathTarget> {
@@ -445,12 +431,142 @@ fn path_targets(paths: &CorePaths) -> Vec<CorePathTarget> {
             label: "Windows user environment".to_string(),
             file: "User PATH (HKCU\\Environment)".to_string(),
             configured,
+            can_remove: configured,
         }]
     }
     #[cfg(not(windows))]
     {
         unix_path_targets(paths)
     }
+}
+
+fn managed_files(paths: &CorePaths) -> impl Iterator<Item = PathBuf> + '_ {
+    CORE_BINARIES
+        .iter()
+        .map(|name| paths.bin_dir.join(binary_file_name(name)))
+        .chain(
+            MAN_PAGES
+                .iter()
+                .map(|(section, file, _)| paths.man_dir.join(section).join(file)),
+        )
+        .chain(
+            DOC_PAGES
+                .iter()
+                .map(|(relative, _)| paths.docs_dir.join(relative)),
+        )
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // Directory junctions are reparse points as well.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn regular_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !is_link(&metadata) => Ok(Some(metadata)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_managed_parents(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::other("the managed path is not absolute"));
+    }
+    for parent in path.ancestors().skip(1) {
+        let metadata = fs::symlink_metadata(parent)?;
+        if !metadata.is_dir() || is_link(&metadata) {
+            return Err(io::Error::other("the managed path uses a linked directory"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn uninstall_path_with(paths: &CorePaths) -> Result<(), String> {
+    for target in unix_path_targets(paths) {
+        remove_unix_path_target(&target)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_unix_path_target(target: &CorePathTarget) -> Result<(), String> {
+    let file = PathBuf::from(&target.file);
+    if regular_file(&file)
+        .map_err(|error| format!("Cannot inspect the {} profile: {error}", target.id))?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let bytes = fs::read(&file)
+        .map_err(|error| format!("Cannot read the {} profile: {error}", target.id))?;
+    let marker = PATH_BLOCK_START.as_bytes();
+    if !bytes.windows(marker.len()).any(|window| window == marker) {
+        return Ok(());
+    }
+    let existing = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("Cannot read the {} PATH block: {error}", target.id))?;
+    let updated = strip_managed_block(existing)?;
+    if updated != existing {
+        check_managed_parents(&file)
+            .map_err(|error| format!("Cannot update the {} profile: {error}", target.id))?;
+        let current = fs::read(&file)
+            .map_err(|error| format!("Cannot recheck the {} profile: {error}", target.id))?;
+        if current != bytes {
+            return Err(format!(
+                "The {} profile changed. Retry to remove the Ordonnanz PATH block.",
+                target.id
+            ));
+        }
+        write_atomic(&file, updated.as_bytes(), existing_mode(&file, 0o644))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn uninstall_path_with(paths: &CorePaths) -> Result<(), String> {
+    let entry = paths.bin_dir.display().to_string();
+    let current = windows_user_path_raw()?;
+    let updated = remove_windows_path(&current, &entry);
+    if updated != current {
+        set_windows_user_path(&current, &updated)?;
+    }
+    Ok(())
+}
+
+fn uninstall_with(paths: &CorePaths) -> Result<(), String> {
+    let mut files = Vec::new();
+    for file in managed_files(paths) {
+        if regular_file(&file)
+            .map_err(|error| format!("Cannot inspect a core installation file: {error}"))?
+            .is_some()
+        {
+            check_managed_parents(&file)
+                .map_err(|error| format!("Cannot remove a core installation file: {error}"))?;
+            files.push(file);
+        }
+    }
+    uninstall_path_with(paths)?;
+    for file in files {
+        if let Err(error) = fs::remove_file(file) {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(format!(
+                    "Cannot remove a core installation file: {error}. Close any standalone core commands and retry."
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn status_with(paths: &CorePaths, source_dirs: &[PathBuf]) -> CoreInstallStatus {
@@ -486,16 +602,20 @@ fn status_with(paths: &CorePaths, source_dirs: &[PathBuf]) -> CoreInstallStatus 
         .map(|dir| dir.display().to_string());
     let man_pages: Vec<String> = MAN_PAGES
         .iter()
+        .filter(|(section, file, _)| paths.man_dir.join(section).join(file).is_file())
         .map(|(section, file, _)| format!("{section}/{file}"))
         .collect();
-    let docs_installed = DOC_PAGES
+    let doc_count = DOC_PAGES
         .iter()
-        .all(|(relative, _)| paths.docs_dir.join(relative).is_file());
-    let man_pages_installed = MAN_PAGES
-        .iter()
-        .all(|(section, file, _)| paths.man_dir.join(section).join(file).is_file());
+        .filter(|(relative, _)| paths.docs_dir.join(relative).is_file())
+        .count();
+    let docs_installed = doc_count == DOC_PAGES.len();
+    let man_pages_installed = man_pages.len() == MAN_PAGES.len();
     let targets = path_targets(paths);
     let path_configured = targets.iter().any(|target| target.configured);
+    let can_uninstall = targets.iter().any(|target| target.can_remove)
+        || managed_files(paths)
+            .any(|file| regular_file(&file).is_ok_and(|metadata| metadata.is_some()));
     let can_install = source_missing.is_empty();
     CoreInstallStatus {
         platform: paths.platform.clone(),
@@ -508,13 +628,14 @@ fn status_with(paths: &CorePaths, source_dirs: &[PathBuf]) -> CoreInstallStatus 
         man_pages_installed,
         docs_installed,
         man_pages,
-        doc_count: DOC_PAGES.len(),
+        doc_count,
         path_entry: paths.bin_dir.display().to_string(),
         path_configured,
         path_targets: targets,
         source_dir,
         source_missing,
         can_install,
+        can_uninstall,
     }
 }
 
@@ -598,7 +719,7 @@ fn configure_path_with(
     let file = PathBuf::from(&target.file);
     let existing = read_text(&file);
     let entry = paths.bin_dir.display().to_string();
-    let updated = profile_with_path_block(&existing, &entry);
+    let updated = profile_with_path_block(&existing, &entry)?;
     if updated != existing {
         let mode = existing_mode(&file, 0o644);
         write_atomic(&file, updated.as_bytes(), mode)?;
@@ -622,6 +743,22 @@ fn configure_path_with(
     }
     let entry = paths.bin_dir.display().to_string();
     add_windows_user_path(&entry)
+}
+
+#[cfg(any(windows, test))]
+fn remove_windows_path(current: &str, entry: &str) -> String {
+    let entry = entry.trim_end_matches(['\\', '/']);
+    current
+        .split(';')
+        .filter(|part| {
+            !part
+                .trim()
+                .trim_matches('"')
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(entry)
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// Split a Windows user PATH value and append `entry` when missing.
@@ -667,7 +804,7 @@ fn run_powershell(script: &str, variables: &[(&str, &str)]) -> Result<String, St
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(windows)]
@@ -679,11 +816,7 @@ fn windows_user_path_raw() -> Result<String, String> {
 #[cfg(windows)]
 fn windows_user_path_contains(entry: &str) -> Result<bool, String> {
     let raw = windows_user_path_raw()?;
-    let normalized = entry.trim_end_matches('\\');
-    Ok(raw
-        .split(';')
-        .map(str::trim)
-        .any(|part| part.trim_end_matches('\\').eq_ignore_ascii_case(normalized)))
+    Ok(remove_windows_path(&raw, entry) != raw)
 }
 
 #[cfg(windows)]
@@ -693,8 +826,20 @@ fn add_windows_user_path(entry: &str) -> Result<(), String> {
     }
     let raw = windows_user_path_raw()?;
     let updated = append_windows_path(&raw, entry);
-    let script = "$keyPath = 'HKCU:\\Environment'; if (-not (Test-Path $keyPath)) { New-Item -Path $keyPath -Force | Out-Null }; $key = Get-Item $keyPath; $existing = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames'); $kind = if ($null -ne $existing) { $key.GetValueKind('Path').ToString() } else { 'ExpandString' }; Set-ItemProperty -Path $keyPath -Name 'Path' -Value $env:ORDONNANZ_CORE_UPDATED_PATH -Type $kind; try { Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' | Out-Null; $result = [UIntPtr]::Zero; [Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result) | Out-Null } catch { }";
-    run_powershell(script, &[("ORDONNANZ_CORE_UPDATED_PATH", updated.as_str())]).map(|_| ())
+    set_windows_user_path(&raw, &updated)
+}
+
+#[cfg(windows)]
+fn set_windows_user_path(previous: &str, updated: &str) -> Result<(), String> {
+    let script = "$keyPath = 'HKCU:\\Environment'; if (-not (Test-Path $keyPath)) { New-Item -Path $keyPath -Force | Out-Null }; $key = Get-Item $keyPath; $existing = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames'); if ([string]$existing -cne [string]$env:ORDONNANZ_CORE_PREVIOUS_PATH) { throw 'User PATH changed. Refresh and retry.' }; $kind = if ($null -ne $existing) { $key.GetValueKind('Path').ToString() } else { 'ExpandString' }; Set-ItemProperty -Path $keyPath -Name 'Path' -Value ([string]$env:ORDONNANZ_CORE_UPDATED_PATH) -Type $kind; try { Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[DllImport(\"user32.dll\", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' | Out-Null; $result = [UIntPtr]::Zero; [Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result) | Out-Null } catch { }";
+    run_powershell(
+        script,
+        &[
+            ("ORDONNANZ_CORE_PREVIOUS_PATH", previous),
+            ("ORDONNANZ_CORE_UPDATED_PATH", updated),
+        ],
+    )
+    .map(|_| ())
 }
 
 /// Return the current per-user core installation, documentation and PATH status.
@@ -704,18 +849,62 @@ pub fn status() -> CoreInstallStatus {
 
 /// Install the core executables, manual pages and complete documentation for this user.
 pub fn install() -> Result<CoreInstallStatus, String> {
+    let _lock = INSTALL_LOCK
+        .lock()
+        .map_err(|_| "Core installation is unavailable".to_owned())?;
     let paths = default_paths();
     let source_dirs = default_source_dirs();
     install_with(&paths, &source_dirs)?;
     Ok(status_with(&paths, &source_dirs))
 }
 
+/// Remove the per-user files and managed PATH entries created by Core installation.
+pub fn uninstall() -> Result<CoreInstallStatus, String> {
+    let _lock = INSTALL_LOCK
+        .lock()
+        .map_err(|_| "Core installation is unavailable".to_owned())?;
+    let paths = default_paths();
+    uninstall_with(&paths)?;
+    Ok(status_with(&paths, &default_source_dirs()))
+}
+
 /// Add the installed core directory to PATH for the selected shell profile or Windows user PATH.
 pub fn configure_path(shell: Option<&str>) -> Result<CoreInstallStatus, String> {
+    let _lock = INSTALL_LOCK
+        .lock()
+        .map_err(|_| "Core installation is unavailable".to_owned())?;
     let paths = default_paths();
     let source_dirs = default_source_dirs();
     configure_path_with(&paths, &source_dirs, shell)?;
     Ok(status_with(&paths, &source_dirs))
+}
+
+fn remove_path_with(paths: &CorePaths, shell: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if shell != "windows" {
+            return Err("Choose the Windows user PATH.".to_owned());
+        }
+        uninstall_path_with(paths)
+    }
+    #[cfg(not(windows))]
+    {
+        let target = unix_path_targets(paths)
+            .into_iter()
+            .find(|target| target.id == shell)
+            .ok_or_else(|| "Choose the zsh or bash profile.".to_owned())?;
+        remove_unix_path_target(&target)
+    }
+}
+
+/// Remove the Ordonnanz PATH entry for the selected shell or Windows user environment.
+pub fn remove_path(shell: &str) -> Result<CoreInstallStatus, String> {
+    let _lock = INSTALL_LOCK
+        .lock()
+        .map_err(|_| "Core installation is unavailable".to_owned())?;
+    let paths = default_paths();
+    remove_path_with(&paths, shell)?;
+    Ok(status_with(&paths, &default_source_dirs()))
 }
 
 #[cfg(test)]
@@ -733,7 +922,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("temp root");
-        directory
+        fs::canonicalize(directory).expect("canonical temp root")
     }
 
     fn test_paths(root: &Path) -> CorePaths {
@@ -853,16 +1042,126 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn removes_only_the_requested_shell_block_and_leaves_core_installed() {
+        let root = temp_root("remove-path");
+        let paths = test_paths(&root);
+        let source = fake_sources(&root, CORE_BINARIES);
+        let sources = std::slice::from_ref(&source);
+        install_with(&paths, sources).expect("install");
+        let zsh = paths.home.join(".zshrc");
+        let bash = paths.home.join(".bash_profile");
+        let manual_path = format!("export PATH=\"{}:$PATH\"\n", paths.bin_dir.display());
+        fs::write(&zsh, &manual_path).expect("manual zsh PATH");
+        configure_path_with(&paths, sources, Some("zsh")).expect("managed zsh PATH");
+        configure_path_with(&paths, sources, Some("bash")).expect("managed bash PATH");
+        assert!(path_targets(&paths).iter().all(|target| target.can_remove));
+        let bash_before = fs::read(&bash).expect("bash before");
+        remove_path_with(&paths, "zsh").expect("remove only zsh");
+        remove_path_with(&paths, "zsh").expect("repeat removal");
+        assert_eq!(fs::read_to_string(&zsh).expect("zsh"), manual_path);
+        assert_eq!(fs::read(&bash).expect("bash after"), bash_before);
+        assert!(remove_path_with(&paths, ".bash_profile").is_err());
+        let status = status_with(&paths, sources);
+        assert!(status.installed && status.docs_installed && status.man_pages_installed);
+        assert!(status.path_targets[0].configured && !status.path_targets[0].can_remove);
+        assert!(status.path_targets[1].can_remove);
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn path_block_replacement_and_quoting_are_safe() {
         let existing = format!(
             "export FOO=1\n{PATH_BLOCK_START}\nexport PATH='/old':\"$PATH\"\n{PATH_BLOCK_END}\nexport BAR=2\n"
         );
-        let updated = profile_with_path_block(&existing, "/home/user/my bin's core");
+        let updated =
+            profile_with_path_block(&existing, "/home/user/my bin's core").expect("managed block");
         assert_eq!(updated.matches(PATH_BLOCK_START).count(), 1);
         assert!(updated.contains("export FOO=1"));
         assert!(updated.contains("export BAR=2"));
         assert!(!updated.contains("/old"));
         assert!(updated.contains("'/home/user/my bin'\\''s core'"));
+    }
+
+    #[test]
+    fn uninstalls_only_managed_files_and_is_repeatable() {
+        let root = temp_root("uninstall");
+        let paths = test_paths(&root);
+        let source = fake_sources(&root, CORE_BINARIES);
+        let sources = std::slice::from_ref(&source);
+        install_with(&paths, sources).expect("install");
+        #[cfg(not(windows))]
+        {
+            let profile = paths.home.join(".bash_profile");
+            fs::write(&profile, b"alias keep=echo\n").expect("profile");
+            configure_path_with(&paths, sources, Some("bash")).expect("PATH");
+        }
+        let extra = paths.docs_dir.join("my-notes.md");
+        let other_binary = paths.bin_dir.join("another-tool");
+        fs::write(&extra, "keep my notes").expect("personal notes");
+        fs::write(&other_binary, "unrelated binary").expect("unrelated binary");
+        assert!(status_with(&paths, sources).can_uninstall);
+
+        uninstall_with(&paths).expect("uninstall");
+        uninstall_with(&paths).expect("uninstall again");
+
+        assert!(managed_files(&paths).all(|file| !file.exists()));
+        assert!(extra.is_file() && other_binary.is_file());
+        assert_eq!(
+            fs::read_to_string(extra).expect("personal notes"),
+            "keep my notes"
+        );
+        assert!(source.join(binary_file_name("ordonnanz")).is_file());
+        let status = status_with(&paths, sources);
+        assert!(!status.can_uninstall);
+        assert_eq!(status.doc_count, 0);
+        assert!(status.man_pages.is_empty());
+        #[cfg(not(windows))]
+        assert_eq!(
+            fs::read(paths.home.join(".bash_profile")).expect("profile"),
+            b"alias keep=echo\n"
+        );
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_refuses_linked_directories_and_preserves_a_malformed_profile() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root("unsafe-uninstall-target");
+        let paths = test_paths(&root);
+        let source = fake_sources(&root, CORE_BINARIES);
+        fs::create_dir_all(paths.bin_dir.parent().expect("parent")).expect("parent");
+        symlink(&source, &paths.bin_dir).expect("linked bin");
+        assert!(
+            uninstall_with(&paths)
+                .expect_err("must reject link")
+                .contains("linked directory")
+        );
+        assert!(source.join(binary_file_name("ordonnanz")).is_file());
+        fs::remove_file(&paths.bin_dir).expect("unlink");
+        install_with(&paths, &[source]).expect("real install");
+
+        let shell = paths.home.join(".bash_profile");
+        let content = format!("{PATH_BLOCK_START}\nalias keep=echo\n");
+        fs::write(&shell, &content).expect("malformed fixture");
+        assert!(
+            uninstall_with(&paths)
+                .expect_err("must reject incomplete block")
+                .contains("end marker")
+        );
+        assert_eq!(fs::read_to_string(&shell).expect("profile"), content);
+        assert!(paths.bin_dir.join(binary_file_name("ordonnanz")).is_file());
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn windows_path_removal_keeps_other_entries_and_unexpanded_values() {
+        let raw = r#" %USERPROFILE%\Tools ;"C:\User\ordonnanz\bin";C:\User\ordonnanz\bin-extra;C:\USER\ORDONNANZ\BIN\"#;
+        assert_eq!(
+            remove_windows_path(raw, r"C:\User\ordonnanz\bin"),
+            r" %USERPROFILE%\Tools ;C:\User\ordonnanz\bin-extra"
+        );
     }
 
     #[test]

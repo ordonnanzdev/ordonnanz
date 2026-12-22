@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::MacosProcessTable;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 

@@ -32,18 +32,17 @@ export const ROUTING_FIELD_SUGGESTIONS: Record<RoutingRuleListField, string[]> =
     "fe80::/10",
   ],
   geoip: Array.from(new Set([
-    "ir",
-    "cn",
-    "ru",
+    "geoip-ir",
+    "geoip-cn",
+    "geoip-ru",
     "private",
     ...GEOIP_TAG_SUGGESTIONS,
   ])),
   geosite: Array.from(new Set([
-    "category-ads-all",
-    "category-ads",
+    "geosite-category-ads-all",
+    "geosite-category-ads",
     "geosite-ir",
     "geosite-cn",
-    "geosite-category-ads-all",
     ...GEOSITE_TAG_SUGGESTIONS,
   ])),
   process_name: ["chrome", "firefox", "safari", "Telegram", "Spotify", "curl"],
@@ -153,6 +152,12 @@ export const validateRoutingFieldToken = (
         : "Invalid IP or CIDR. Use an IPv4/IPv6 address or prefix such as 10.0.0.0/8 or ::1/128.";
     case "geoip":
     case "geosite":
+      // The daemon appends the full hosted-domain list checksum to this managed tag.
+      if (field === "geosite" && value.startsWith("geosite-ir-hosted-")) {
+        return /^geosite-ir-hosted-[0-9a-fA-F]{64}$/.test(value)
+          ? null
+          : "Invalid Bypass Iran Geosite tag. Reapply Bypass Iran to restore the managed tag.";
+      }
       return /^[a-z0-9][a-z0-9_!@-]{0,63}$/i.test(value)
         ? null
         : (field === "geoip"

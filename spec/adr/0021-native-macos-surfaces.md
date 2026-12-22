@@ -75,7 +75,12 @@ Constraints from Apple's documentation and a local spike (macOS 27.2.1, Xcode 27
    boundary. The host creates files atomically with private permissions; the extension writes
    command files atomically and never logs payloads.
 
-3. **Actions:** the widget and control expose App Intents that write command files and return
+   The small widget reads a separate private `profile-groups.json` index (up to
+   256 KiB and 2,048 valid input rows) when profile visibility and widget
+   actions are enabled. The extension stores its shared page and group in
+   `small-picker.json`. Group navigation and manual refresh issue no VPN command.
+
+3. **Actions:** connection intents write command files and return
    immediately. The Tauri host runs a background worker that polls the daemon status, writes
    `status.json`, processes command files using the existing typed `DesktopBridge` (timeout,
    cancellation, redaction), and calls WidgetKit/ControlCenter reload APIs through a small C ABI

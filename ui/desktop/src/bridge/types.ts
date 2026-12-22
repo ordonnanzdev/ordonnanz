@@ -1,20 +1,25 @@
 // Shared bridge DTOs matching apps/ordonnanz-desktop/src/bridge.rs and the daemon /v1 API.
 
 import type { components } from "../../../shared/api";
+import type { FlowSessionBytes } from "../daemonApi";
 
 export type PostQuantumClass = components["schemas"]["PostQuantumKeyExchange" | "PostQuantumAuthentication"];
 export type PostQuantumStatus = components["schemas"]["PostQuantumStatus"];
 
 export interface StatusResponse {
   startup_stage?: string | null;
+  reconnect_pending?: boolean | null;
+  profile_switch_guard?: boolean | null;
   state: string;
   profile: string | null;
   since: number | null;
   bytes_up: number;
   bytes_down: number;
+  session_bytes_by_decision?: FlowSessionBytes | null;
   lifetime_bytes_up?: number;
   lifetime_bytes_down?: number;
   resolver: string | null;
+  startup_dns_warning?: components["schemas"]["StartupDnsWarning"] | null;
   last_exit_reason: string | null;
   last_profile?: string | null;
   generation: number;

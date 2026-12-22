@@ -28,6 +28,12 @@ function draftFor(status: ResolverStatus, scope: Scope): ResolverDraft {
 const valueOf = (draft: ResolverDraft) =>
   draft.choice === "custom" ? draft.address.trim() : draft.choice;
 
+const renderOption = (option: ResolverStatus["resolver_options"][number]) => (
+  <option key={option.id} value={option.id} disabled={!option.available}>
+    {option.label}{option.available ? "" : " — unavailable"}
+  </option>
+);
+
 export function DnsResolverChoices({ status, active, onSaved }: {
   status: ResolverStatus;
   active: boolean;
@@ -102,15 +108,20 @@ export function DnsResolverChoices({ status, active, onSaved }: {
           {scopes.map((scope) => {
             const current = draft[scope];
             const options = status.resolver_options.filter((option) => option.scope === scope);
+            const isCatalogOption = (option: (typeof options)[number]) =>
+              scope === "remote" ? ["doh", "dot", "udp"].includes(option.protocol) : option.id.startsWith("udp://");
+            const catalogOptions = options.filter(isCatalogOption);
             return (
               <div key={scope} className="dns-preferences-fields">
                 <SelectField label={labels[scope]} shortcut={`dns.${scope}`} value={current.choice} disabled={saving}
                   onChange={(event) => setDraft({ ...draft, [scope]: { ...current, choice: event.target.value } })}>
-                  {options.map((option) => (
-                    <option key={option.id} value={option.id} disabled={!option.available}>
-                      {option.label}{option.available ? "" : " — unavailable"}
-                    </option>
-                  ))}
+                  {options.filter((option) => option.id !== "custom" && !isCatalogOption(option)).map(renderOption)}
+                  {catalogOptions.length > 0 && (
+                    <optgroup label={scope === "remote" ? "Global DNS" : "Iran DNS"}>
+                      {catalogOptions.map(renderOption)}
+                    </optgroup>
+                  )}
+                  {options.filter((option) => option.id === "custom").map(renderOption)}
                 </SelectField>
                 {current.choice === "custom" && (
                   <TextField label={scope === "remote" ? "Remote DNS address" : "Local DNS address"}
@@ -122,6 +133,10 @@ export function DnsResolverChoices({ status, active, onSaved }: {
             );
           })}
         </form>}
+        <p className="ui-field__hint">
+          In TUN mode, Local Automatic checks DNS for the country of the applied bypass first.
+          Without a country bypass, it uses Cloudflare to estimate the direct network's country.
+        </p>
         <p className="ui-field__hint">
           An active tunnel reconnects to apply the new resolvers. macOS native mode uses them on its next connection.
         </p>

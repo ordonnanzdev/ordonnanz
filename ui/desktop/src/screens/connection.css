@@ -1,4 +1,8 @@
 .connection-screen { display: flex; flex-direction: column; gap: var(--space-4); }
+.connection-security { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: var(--space-2) var(--space-4); margin: var(--space-3) 0; padding-block: var(--space-3); border-block: 1px solid var(--border); }
+.connection-security > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.connection-security dt { color: var(--text-muted); font-size: 13px; }
+.connection-security dd { margin: 0; }
 .connection-hero { display: flex; justify-content: space-between; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
 .connection-recovery, .connection-profile-actions { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 .connection-phase { margin: 0 0 var(--space-1); font-size: 18px; font-weight: 600; }

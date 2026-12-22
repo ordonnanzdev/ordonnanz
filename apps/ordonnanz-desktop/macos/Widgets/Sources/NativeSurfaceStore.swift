@@ -3,6 +3,7 @@
 // container (or an App Group when explicitly configured) and never logs payloads.
 
 import Foundation
+import OSLog
 
 enum SurfaceConnectionState: String, Sendable {
     case idle
@@ -64,6 +65,15 @@ struct SurfaceSnapshot: Sendable, Equatable {
 
     var isStaleOrUnavailable: Bool {
         state == .stale || state == .unavailable
+    }
+
+    // WidgetKit decides when the requested refresh actually runs.
+    var refreshMinutesForTimeline: Int {
+        isStaleOrUnavailable ? 1 : min(60, max(5, refreshMinutes))
+    }
+
+    func refreshWindow(from date: Date) -> ClosedRange<Date> {
+        date...date.addingTimeInterval(TimeInterval(refreshMinutesForTimeline * 60))
     }
 
     var hasTimestamp: Bool {
@@ -169,8 +179,9 @@ enum NativeSurfacePaths {
             return container
                 .appendingPathComponent("Library/Application Support/org.ordonnanz.desktop/native-surfaces", isDirectory: true)
         }
-        return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-            .appendingPathComponent("Library/Application Support/org.ordonnanz.desktop/native-surfaces", isDirectory: true)
+        // Ask Foundation for the extension's sandbox location in the current process.
+        return URL.applicationSupportDirectory
+            .appendingPathComponent("org.ordonnanz.desktop/native-surfaces", isDirectory: true)
     }
 
     static var statusURL: URL {
@@ -188,6 +199,19 @@ enum NativeSurfacePaths {
     static var customIconURL: URL {
         dataDirectory.appendingPathComponent("widget-custom-icon.png", isDirectory: false)
     }
+}
+
+// Only the visible page crosses the WidgetKit timeline boundary.
+struct GroupPickerPage: Sendable {
+    let group: String?
+    let page: Int
+    let pages: Int
+    let rows: [String]
+}
+
+private struct GroupCursor: Codable {
+    let group: String?
+    let page: Int
 }
 
 private struct WireSnapshot: Decodable {
@@ -228,13 +252,21 @@ private struct WirePendingConnection: Codable {
 }
 
 enum NativeSurfaceStore {
+    private static let log = Logger(subsystem: "org.ordonnanz.desktop.widgets", category: "snapshot")
     private static let allowedStates: Set<String> = [
         "idle", "starting", "active", "stopping", "error", "unavailable",
     ]
 
     static func loadSnapshot(now: Date = Date()) -> SurfaceSnapshot {
-        guard let data = try? Data(contentsOf: NativeSurfacePaths.statusURL, options: [.mappedIfSafe]),
-              !data.isEmpty,
+        let data: Data
+        do {
+            data = try Data(contentsOf: NativeSurfacePaths.statusURL)
+        } catch {
+            // Never log a filesystem path, the raw error or any snapshot content.
+            log.error("Snapshot read failed, code \((error as NSError).code, privacy: .public)")
+            return .unavailable
+        }
+        guard !data.isEmpty,
               data.count <= NativeSurfacePaths.snapshotSizeLimit,
               let wire = try? JSONDecoder().decode(WireSnapshot.self, from: data),
               wire.schema_version == 1,
@@ -242,6 +274,7 @@ enum NativeSurfaceStore {
               wire.stale_after_seconds <= 3600,
               allowedStates.contains(wire.state)
         else {
+            log.error("Snapshot validation failed")
             return .unavailable
         }
         let profile = sanitizeProfile(wire.profile)
@@ -322,12 +355,68 @@ enum NativeSurfaceStore {
         )
     }
 
+    private static var cursorURL: URL {
+        NativeSurfacePaths.dataDirectory.appendingPathComponent("small-picker.json")
+    }
+
+    private static func readIndex(_ snapshot: SurfaceSnapshot) -> [String: [String]] {
+        guard snapshot.showProfileName, snapshot.allowActions, !snapshot.isStaleOrUnavailable else { return [:] }
+        let url = NativeSurfacePaths.dataDirectory.appendingPathComponent("profile-groups.json")
+        guard let file = try? FileHandle(forReadingFrom: url) else { return [:] }
+        defer { try? file.close() }
+        let limit = 256 * 1024
+        guard let data = try? file.read(upToCount: limit + 1), data.count <= limit,
+              let groups = try? JSONDecoder().decode([String: [String]].self, from: data),
+              groups.values.reduce(0, { $0 + $1.count }) <= 2048,
+              groups.allSatisfy({ group, names in
+                  sanitizeProfile(group) == group && !names.isEmpty &&
+                  names.allSatisfy { sanitizeProfile($0) == $0 }
+              }) else { return [:] }
+        return groups
+    }
+
+    // A negative page denotes the normal status view. No cursor means closed.
+    static func groupPicker(_ snapshot: SurfaceSnapshot) -> GroupPickerPage? {
+        let groups = readIndex(snapshot)
+        guard !groups.isEmpty else { return nil }
+        guard let data = try? Data(contentsOf: cursorURL), data.count <= 1024,
+              let cursor = try? JSONDecoder().decode(GroupCursor.self, from: data) else {
+            return GroupPickerPage(group: nil, page: -1, pages: 0, rows: [])
+        }
+        let group = cursor.group.flatMap { groups[$0] == nil ? nil : $0 }
+        let names = group.flatMap { groups[$0] } ?? groups.keys.sorted {
+            $0.localizedStandardCompare($1) == .orderedAscending
+        }
+        let pages = (names.count + 3) / 4
+        let page = min(max(0, cursor.page), pages - 1)
+        return GroupPickerPage(group: group, page: page, pages: pages,
+                               rows: Array(names.dropFirst(page * 4).prefix(4)))
+    }
+
+    static func navigatePicker(group: String?, page: Int, profile: String? = nil, now: Date = Date()) -> Bool {
+        if let profile {
+            guard let group, enqueue(.selectProfile, profile: profile, group: group, now: now) else { return false }
+        }
+        if profile != nil || page < 0 {
+            try? FileManager.default.removeItem(at: cursorURL)
+            return true
+        }
+        let groups = readIndex(loadSnapshot(now: now))
+        guard !groups.isEmpty, page < 512, group.map({ groups[$0] != nil }) ?? true else { return false }
+        do {
+            let data = try JSONEncoder().encode(GroupCursor(group: group, page: page))
+            try data.write(to: cursorURL, options: .atomic)
+            return true
+        } catch { return false }
+    }
+
     /// Queue one command when the host snapshot is fresh. Returns false when the host is
     /// not running or the snapshot is stale so callers never claim success in that state.
     @discardableResult
     static func enqueue(
         _ kind: SurfaceCommandKind,
         profile: String? = nil,
+        group: String? = nil,
         now: Date = Date()
     ) -> Bool {
         let snapshot = loadSnapshot(now: now)
@@ -335,8 +424,10 @@ enum NativeSurfaceStore {
         let usesProfile = kind == .switchProfile || kind == .selectProfile
         let targetProfile = usesProfile ? sanitizeProfile(profile) : nil
         if kind == .selectProfile {
-            guard snapshot.showProfileName, let targetProfile,
-                  snapshot.profiles.contains(targetProfile) else { return false }
+            guard snapshot.showProfileName, let targetProfile else { return false }
+            if let group {
+                guard readIndex(snapshot)[group]?.contains(targetProfile) == true else { return false }
+            } else if !snapshot.profiles.contains(targetProfile) { return false }
         }
         if kind == .switchProfile, profile != nil, targetProfile == nil {
             return false
@@ -532,11 +623,17 @@ enum NativeSurfaceCopy {
     static var connected: String { isPersian ? "متصل" : "Connected" }
     static var disconnected: String { isPersian ? "قطع" : "Disconnected" }
     static var updated: String { isPersian ? "به‌روزرسانی" : "Updated" }
+    static var refresh: String { isPersian ? "تازه‌سازی" : "Refresh" }
+    static var nextCheck: String { isPersian ? "بررسی بعدی" : "Next check" }
     static var sessionTraffic: String { isPersian ? "نشست" : "Session" }
     static var totalTraffic: String { isPersian ? "کل" : "Total" }
     static var upload: String { isPersian ? "ارسال" : "Upload" }
     static var download: String { isPersian ? "دریافت" : "Download" }
     static var profiles: String { isPersian ? "پروفایل‌ها" : "Profiles" }
+    static var group: String { isPersian ? "گروه" : "Group" }
+    static var close: String { isPersian ? "بستن" : "Close" }
+    static var previousPage: String { isPersian ? "صفحهٔ قبل" : "Previous page" }
+    static var nextPage: String { isPersian ? "صفحهٔ بعد" : "Next page" }
     static var selectProfile: String { isPersian ? "انتخاب پروفایل" : "Select profile" }
     static var moreProfilesHint: String { isPersian ? "پروفایل‌های بیشتر در برنامه" : "More profiles in app" }
     static var switchProfile: String { isPersian ? "تغییر پروفایل" : "Switch profile" }

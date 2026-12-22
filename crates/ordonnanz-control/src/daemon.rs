@@ -160,6 +160,18 @@ pub struct PostQuantumStatus {
     pub policy: PostQuantumPolicy,
 }
 
+/// A non-blocking DNS finding from the last connection attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupDnsWarning {
+    /// The local resolver did not supply a usable answer for the startup check.
+    NoUsableAnswer,
+    /// The main resolver check passed, but some optional names got no usable answer.
+    SomeNamesUnresolved,
+    /// A known public test name returned a local or reserved address.
+    UnexpectedAddress,
+}
+
 /// Current daemon state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct StatusResponse {
@@ -168,6 +180,12 @@ pub struct StatusResponse {
     /// Current startup operation, present only while the daemon is starting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_stage: Option<String>,
+    /// The daemon intends to resume the interrupted tunnel automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect_pending: Option<bool>,
+    /// The firewall is held for an in-progress or failed profile switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_switch_guard: Option<bool>,
     /// Active profile name, when any.
     pub profile: Option<String>,
     /// Unix seconds when the current state began.
@@ -176,6 +194,9 @@ pub struct StatusResponse {
     pub bytes_up: u64,
     /// Bytes downloaded in the current connection session (reset on each connect).
     pub bytes_down: u64,
+    /// Route breakdown for the current or most recently ended connection session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_bytes_by_decision: Option<FlowSessionBytes>,
     /// Cumulative bytes uploaded across every connection session.
     #[serde(default)]
     pub lifetime_bytes_up: u64,
@@ -184,6 +205,9 @@ pub struct StatusResponse {
     pub lifetime_bytes_down: u64,
     /// Local resolver identity, when bound.
     pub resolver: Option<String>,
+    /// DNS issue observed at startup for the active tunnel, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_dns_warning: Option<StartupDnsWarning>,
     /// Why the last run ended, when it did.
     pub last_exit_reason: Option<String>,
     /// Most recently connected profile name, retained after disconnect and restart.
@@ -911,10 +935,32 @@ impl Default for LocaleSettings {
     }
 }
 
+/// When the macOS desktop should appear in the Dock.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockVisibility {
+    /// Keep the normal application icon.
+    #[default]
+    Always,
+    /// Show the icon only while the main window is visible.
+    WhenVisible,
+    /// Use the menu bar even when the window is open.
+    Never,
+}
+
+impl DockVisibility {
+    fn is_default(&self) -> bool {
+        *self == Self::Always
+    }
+}
+
 /// Window, tray and startup settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WindowSettings {
+    /// Dock icon preference. Omit the default for older settings readers.
+    #[serde(skip_serializing_if = "DockVisibility::is_default")]
+    pub dock_visibility: DockVisibility,
     /// Hide to tray instead of quitting when the window closes.
     pub close_to_tray: bool,
     /// Start hidden in the tray/menu bar.
@@ -931,6 +977,7 @@ pub struct WindowSettings {
 impl Default for WindowSettings {
     fn default() -> Self {
         Self {
+            dock_visibility: DockVisibility::Always,
             close_to_tray: false,
             start_minimized: false,
             keep_core_running_in_background: false,
@@ -964,6 +1011,9 @@ pub struct ConnectionSettings {
     pub proxy_port: u16,
     /// Whether local proxy listeners accept LAN clients.
     pub allow_lan: bool,
+    /// Send private destination addresses and local domain names directly. Defaults to on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_direct: Option<bool>,
     /// Tunnel MTU.
     pub mtu: u16,
     /// IPv6 policy: `tunnel`, `direct` or `block`.
@@ -978,6 +1028,12 @@ pub struct ConnectionSettings {
     pub tun_tcp_queue_chunks: u16,
     /// Periodic TUN poll interval in milliseconds (5, 10 or 20).
     pub tun_poll_interval_ms: u16,
+    /// Adjust TUN streaming windows to changes in arrival timing.
+    pub tun_adaptive_jitter: bool,
+    /// Shared TCP download burst payload budget in MiB (0, 1, 4, 8 or 16).
+    pub tun_stream_buffer_mib: u16,
+    /// Scheduling order, weighting and ordinary traffic service for TUN.
+    pub tun_priority: ordonnanz_core::priority::TunPriority,
     /// macOS helper TUN DNS timeout per upstream in seconds (3, 5, 10 or 15).
     pub macos_tun_dns_timeout_secs: u16,
     /// Linux-only alternative: temporarily suspend NetworkManager's physical-interface
@@ -990,6 +1046,10 @@ pub struct ConnectionSettings {
     /// Whether strict-route protection blocks non-permitted outbound DNS/DNS-over-TLS
     /// ports (53/853) outside loopback and ordonnanz paths. Defaults to on.
     pub strict_route: bool,
+    /// Retry after an unexpected interruption of a desktop helper-based tunnel.
+    pub reconnect_on_network_change: bool,
+    /// macOS, Windows and Linux helper-based TUN. Block direct internet even when the VPN is disconnected.
+    pub kill_switch: bool,
 }
 
 impl Default for ConnectionSettings {
@@ -998,6 +1058,7 @@ impl Default for ConnectionSettings {
             mode: "tun".to_string(),
             proxy_port: 2090,
             allow_lan: false,
+            private_direct: None,
             mtu: 1420,
             ipv6_policy: "block".to_string(),
             allow_insecure_tls: false,
@@ -1005,10 +1066,15 @@ impl Default for ConnectionSettings {
             tun_tcp_buffer_kib: 64,
             tun_tcp_queue_chunks: 32,
             tun_poll_interval_ms: 10,
+            tun_adaptive_jitter: true,
+            tun_stream_buffer_mib: 4,
+            tun_priority: Default::default(),
             macos_tun_dns_timeout_secs: 5,
             linux_networkmanager_connectivity_workaround: false,
             windows_bypass_prefixes: Vec::new(),
             strict_route: true,
+            reconnect_on_network_change: true,
+            kill_switch: false,
         }
     }
 }
@@ -1210,6 +1276,7 @@ const DESKTOP_DEFAULTS_MACOS: &[(&str, &str)] = &[
     ("desktop.element-hints", "f2"),
     ("desktop.nav.connection", "meta+1"),
     ("desktop.nav.profiles", "meta+2"),
+    ("desktop.nav.gaming", "shift+meta+g"),
     ("desktop.nav.connections", "meta+3"),
     ("desktop.nav.routing", "meta+4"),
     ("desktop.nav.routing-system", "meta+5"),
@@ -1228,6 +1295,7 @@ const DESKTOP_DEFAULTS_WINDOWS_LINUX: &[(&str, &str)] = &[
     ("desktop.element-hints", "f2"),
     ("desktop.nav.connection", "ctrl+1"),
     ("desktop.nav.profiles", "ctrl+2"),
+    ("desktop.nav.gaming", "ctrl+shift+g"),
     ("desktop.nav.connections", "ctrl+3"),
     ("desktop.nav.routing", "ctrl+4"),
     ("desktop.nav.routing-system", "ctrl+5"),
@@ -1872,7 +1940,7 @@ pub struct FlowDecisionCounts {
 }
 
 /// Upload and download byte totals for one outcome.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct FlowByteTotals {
     /// Uploaded bytes.
     #[serde(default)]
@@ -1883,7 +1951,7 @@ pub struct FlowByteTotals {
 }
 
 /// Session byte totals split by route decision.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct FlowSessionBytes {
     /// Bytes carried by direct flows.
     #[serde(default)]
@@ -2033,16 +2101,29 @@ pub struct TrafficSample {
     pub active_connections: usize,
 }
 
+/// How a profile test reaches its server while another connection is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileTestPath {
+    /// Use the physical network for the profile's server connection.
+    Direct,
+    /// Reach the profile's server through the active VPN.
+    Vpn,
+}
+
 /// `POST /v1/tests` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TestRequest {
-    /// Test kind: `url`, `latency`, `ping`, `exit_ip`, `speed`, `tcp_download`,
+    /// Test kind: `url`, `latency`, `gaming_latency`, `ping`, `exit_ip`, `speed`, `tcp_download`,
     /// `tcp_upload`, `udp_download`, `udp_upload`, `dns`, `services` or `compound`.
     pub kind: String,
     /// Optional profile name for a network test. Dials it without switching sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Explicit path for a profile test on a connected session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_path: Option<ProfileTestPath>,
     /// Optional test URL (defaults to the testing setting).
     pub url: Option<String>,
     /// Optional timeout in seconds (defaults to the testing setting, max 120).
@@ -2056,6 +2137,7 @@ impl Default for TestRequest {
         Self {
             kind: "url".to_string(),
             profile: None,
+            network_path: None,
             url: None,
             timeout_secs: None,
             services: Vec::new(),
@@ -2077,9 +2159,18 @@ pub struct ServiceResultView {
 /// Observable result of a network test job.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestResultView {
+    /// Whether this service request used an existing verified connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_connection: Option<bool>,
     /// Time to open the profile transport and send the target request header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_ms: Option<u64>,
+    /// Time after connector setup spent establishing verified HTTPS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ms: Option<u64>,
+    /// Request write through final response headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_ms: Option<u64>,
     /// Measured latency in milliseconds, when applicable.
     pub latency_ms: Option<u64>,
     /// HTTP status code, when an HTTP response was received.
@@ -2501,6 +2592,34 @@ pub struct OrphanFindingView {
     pub reason: String,
 }
 
+/// Exact findings selected by the user from a recent network map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrphanCleanupRequest {
+    /// Findings to re-check before attempting cleanup.
+    pub targets: Vec<OrphanFindingView>,
+}
+
+/// Result for one selected finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanCleanupAction {
+    /// Kind of finding.
+    pub kind: String,
+    /// Factual process name, endpoint or interface name.
+    pub target: String,
+    /// `stop_requested`, `cleared`, `skipped` or `failed`.
+    pub result: String,
+    /// Plain-language detail.
+    pub detail: String,
+}
+
+/// Results of the user-requested cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanCleanupResponse {
+    /// One result per selected finding.
+    pub actions: Vec<OrphanCleanupAction>,
+}
+
 /// One profile found in another VPN or proxy client's data folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportSourceProfileView {
@@ -2761,6 +2880,30 @@ pub struct EndpointSpec {
     pub response: &'static str,
 }
 
+/// Owner-only handoff command. The daemon always chooses its own executable.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveUpdateRequest {
+    /// Random transaction identifier shared by the installer steps.
+    pub transaction: String,
+    /// Prepare, abort, or the expected installed worker version.
+    pub action: String,
+}
+
+impl LiveUpdateRequest {
+    fn valid(&self) -> bool {
+        self.transaction.len() == 32
+            && self.transaction.bytes().all(|b| b.is_ascii_hexdigit())
+            && (matches!(self.action.as_str(), "prepare" | "abort")
+                || (self.action.len() <= 54
+                    && self.action.starts_with(|c: char| c.is_ascii_digit())
+                    && self
+                        .action
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))))
+    }
+}
+
 /// The complete endpoint schema, pinned by `tests/fixtures/daemon/control-api.json`.
 pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
@@ -2768,6 +2911,12 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         path: "/v1/status",
         request: "none",
         response: "StatusResponse",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/live-update",
+        request: "LiveUpdateRequest",
+        response: "bool",
     },
     EndpointSpec {
         method: "POST",
@@ -2963,6 +3112,18 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     },
     EndpointSpec {
         method: "GET",
+        path: "/v1/gaming",
+        request: "none",
+        response: "GamingStatus",
+    },
+    EndpointSpec {
+        method: "PUT",
+        path: "/v1/gaming",
+        request: "GamingOptions",
+        response: "GamingStatus",
+    },
+    EndpointSpec {
+        method: "GET",
         path: "/v1/connections",
         request: "none",
         response: "ConnectionsResponse",
@@ -3056,6 +3217,12 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         path: "/v1/network/map",
         request: "none",
         response: "NetworkMapResponse",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/network/orphans/cleanup",
+        request: "OrphanCleanupRequest",
+        response: "OrphanCleanupResponse",
     },
     EndpointSpec {
         method: "GET",
@@ -3187,6 +3354,10 @@ pub trait DaemonBackend: Send + Sync {
     ///
     /// Returns an API error when state cannot be read.
     fn status(&self) -> Result<StatusResponse, DaemonError>;
+    /// Attempt a local installer transition. Unsupported backends refuse it.
+    fn live_update(&self, _request: &LiveUpdateRequest) -> bool {
+        false
+    }
     /// Activate a profile / bring the runtime up.
     ///
     /// # Errors
@@ -3505,6 +3676,14 @@ pub trait DaemonBackend: Send + Sync {
     ///
     /// Returns an API error when state cannot be read.
     fn connections(&self) -> Result<ConnectionsResponse, DaemonError>;
+    /// Read or change local game scheduling for this daemon.
+    ///
+    /// # Errors
+    /// Returns an error when the backend has no gaming support.
+    fn gaming(&self, _options: Option<GamingOptions>) -> Result<serde_json::Value, DaemonError> {
+        Err(DaemonError::invalid("gaming unavailable"))
+    }
+
     /// List network test jobs.
     ///
     /// # Errors
@@ -3544,6 +3723,22 @@ pub trait DaemonBackend: Send + Sync {
         Err(DaemonError::new(
             "ENOTSUP",
             "OS network map collection is not available in this backend",
+            None,
+            4,
+        ))
+    }
+    /// Re-check and clean the exact orphan findings selected by the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns an API error if cleanup is unavailable or cannot run safely.
+    fn cleanup_orphans(
+        &self,
+        _request: OrphanCleanupRequest,
+    ) -> Result<OrphanCleanupResponse, DaemonError> {
+        Err(DaemonError::new(
+            "ENOTSUP",
+            "Orphan cleanup is unavailable in this backend",
             None,
             4,
         ))
@@ -4089,6 +4284,15 @@ fn dispatch(backend: &Arc<dyn DaemonBackend>, request: &HttpRequest) -> Result<R
     let params = query_map(query);
     match (request.method.as_str(), path) {
         ("GET", "/v1/status") => Reply::json(200, &backend.status()?),
+        ("POST", "/v1/live-update") => {
+            let body: LiveUpdateRequest = parse_json_body(&request.body, false)?;
+            if !body.valid() || !backend.live_update(&body) {
+                return Err(DaemonError::invalid(
+                    "Live update refused. Check the active TUN and update transaction.",
+                ));
+            }
+            Reply::json(200, &true)
+        }
         ("POST", "/v1/up") => {
             if backend.ne_session_mode() {
                 return Err(DaemonError::new(
@@ -4222,9 +4426,18 @@ fn dispatch(backend: &Arc<dyn DaemonBackend>, request: &HttpRequest) -> Result<R
         ("GET", "/v1/settings/capabilities") => Reply::json(200, &backend.settings_capabilities()?),
         ("GET", "/v1/traffic") => Reply::json(200, &backend.traffic()?),
         ("GET", "/v1/traffic/usage") => Reply::json(200, &backend.traffic_usage()?),
+        ("GET", "/v1/gaming") => Reply::json(200, &backend.gaming(None)?),
+        ("PUT", "/v1/gaming") => Reply::json(
+            200,
+            &backend.gaming(Some(parse_json_body(&request.body, false)?))?,
+        ),
         ("GET", "/v1/connections") => Reply::json(200, &backend.connections()?),
         ("GET", "/v1/proxy") => Reply::json(200, &backend.proxy_status()?),
         ("GET", "/v1/network/map") => Reply::json(200, &backend.network_map()?),
+        ("POST", "/v1/network/orphans/cleanup") => {
+            let body = parse_json_body(&request.body, false)?;
+            Reply::json(200, &backend.cleanup_orphans(body)?)
+        }
         ("GET", "/v1/routes/balancers") => Reply::json(200, &backend.balancer_status()?),
         ("GET", "/v1/import/sources") => Reply::json(200, &backend.import_sources()?),
         ("POST", "/v1/import/clients") => {
@@ -4748,6 +4961,14 @@ impl DaemonClient {
     /// Returns [`DaemonClientError`] on transport or API failure.
     pub fn status(&self) -> Result<StatusResponse, DaemonClientError> {
         self.request_json("GET", "/v1/status", None)
+    }
+
+    /// Request an installer handoff on the existing authenticated control endpoint.
+    ///
+    /// # Errors
+    /// Returns an error when the session cannot make this transition.
+    pub fn live_update(&self, request: &LiveUpdateRequest) -> Result<bool, DaemonClientError> {
+        self.post_json("/v1/live-update", request)
     }
 
     /// `POST /v1/up`.
@@ -5751,9 +5972,95 @@ fn parse_ndjson<T: DeserializeOwned>(body: &str) -> Result<Vec<T>, DaemonClientE
     Ok(entries)
 }
 
+/// Local preferences keyed by catalogue ID. Region and ping are user observations.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GamePreference {
+    /// Catalogue ID or a local custom label prefixed with custom:.
+    pub id: String,
+    /// Optional player-reported region.
+    pub region: String,
+    /// Player-reported match latency.
+    pub ping_ms: Option<u32>,
+    /// Allow verified game priority or select an app for the custom preset.
+    pub priority: bool,
+}
+
+/// An explicit operation on a daemon-observed download endpoint.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadChoice {
+    /// Session and endpoint revision displayed with this suggestion.
+    pub token: String,
+    /// Compare paths, use direct, or return to configured routing.
+    pub action: String,
+}
+
+/// Saved application scheduling preset. Game priority remains independently configurable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizerProfile {
+    /// Recognize short interactions and media automatically.
+    #[default]
+    Auto,
+    /// Use the ordinary flow scheduler outside games and voice.
+    Balanced,
+    /// Keep acceleration for games and small voice packets only.
+    Gaming,
+    /// Favor developer tools and coding assistants.
+    Developer,
+    /// Favor communication and assistants.
+    Work,
+    /// Favor media startup and recurring segments.
+    Streaming,
+    /// Use the saved per-application selections.
+    Custom,
+}
+
+/// Local game controls. Omitting the pause leaves its deadline unchanged.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GamingOptions {
+    /// Fetch missing service lists for this catalogue title only.
+    pub load_geo: Option<String>,
+    /// Update just the application preset, independently of the session switches.
+    pub profile: Option<OptimizerProfile>,
+    /// Compare or change one session-local download route, independently of priority.
+    pub download: Option<DownloadChoice>,
+    /// Save this title independently of session-wide switches.
+    pub preference: Option<GamePreference>,
+    /// Allow priority for verified game sockets.
+    pub enabled: bool,
+    /// Start or clear the temporary Windows download filter.
+    pub pause_updates: Option<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_visibility_preserves_legacy_settings_and_round_trips() {
+        let mut window: WindowSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(window.dock_visibility, DockVisibility::Always);
+        assert!(
+            serde_json::to_value(&window)
+                .unwrap()
+                .get("dock_visibility")
+                .is_none()
+        );
+        for mode in [DockVisibility::WhenVisible, DockVisibility::Never] {
+            window.dock_visibility = mode;
+            let saved = serde_json::to_string(&window).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WindowSettings>(&saved).unwrap(),
+                window
+            );
+        }
+        assert!(
+            serde_json::from_str::<WindowSettings>(r#"{"dock_visibility":"sometimes"}"#).is_err()
+        );
+    }
 
     struct MockBackend;
 
@@ -6259,6 +6566,17 @@ mod tests {
             assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
         }
 
+        let mut request = LiveUpdateRequest {
+            transaction: "a".repeat(32),
+            action: "prepare".into(),
+        };
+        assert!(request.valid());
+        assert!(client.live_update(&request).is_err());
+        request.action = "../worker".into();
+        assert!(!request.valid());
+        request.action = "0.1.0".into();
+        request.transaction.clear();
+        assert!(!request.valid());
         let status = client.status().expect("status");
         assert_eq!(status.state, "idle");
         let up = client

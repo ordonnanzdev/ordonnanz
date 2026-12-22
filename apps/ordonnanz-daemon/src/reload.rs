@@ -95,6 +95,7 @@ pub fn reload_profile_with_options_and_dns(
             .snapshot()
             .outbounds()
             .any(|(_, outbound)| outbound.requires_hybrid_key_exchange()),
+        true,
     )?;
     let DaemonProfile {
         dns,

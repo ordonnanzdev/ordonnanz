@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run as the desktop user. Publish only a complete, validated archive.
+set -eu
+umask 077
+dir="$HOME/Library/Application Support/org.ordonnanz.desktop/Previous.noindex"
+archive="$dir/ordonnanz.app.zip"
+[ ! -L "$dir" ] && [ ! -L "$archive" ] && [ ! -d "$archive" ] || exit 1
+/bin/mkdir -p "$dir"
+stage=$(/usr/bin/mktemp -d "$dir/.stage.XXXXXX")
+trap '/bin/rm -rf "$stage"' EXIT
+/usr/bin/ditto -c -k --keepParent --noextattr --noacl --norsrc "$1" "$stage/app.zip"
+/usr/bin/unzip -tq "$stage/app.zip" >/dev/null
+/bin/mv -f "$stage/app.zip" "$archive"

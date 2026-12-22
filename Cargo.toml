@@ -71,6 +71,7 @@ ordonnanz-client-core = { version = "0.1.0", path = "crates/ordonnanz-client-cor
 ordonnanz-config = { version = "0.1.0", path = "crates/ordonnanz-config" }
 ordonnanz-control = { version = "0.1.0", path = "crates/ordonnanz-control" }
 ordonnanz-core = { version = "0.1.0", path = "crates/ordonnanz-core" }
+ordonnanz-gaming = { version = "0.1.0", path = "crates/ordonnanz-gaming" }
 ordonnanz-dns = { version = "0.1.0", path = "crates/ordonnanz-dns" }
 ordonnanz-ipc = { version = "0.1.0", path = "crates/ordonnanz-ipc" }
 ordonnanz-lsp = { version = "0.1.0", path = "crates/ordonnanz-lsp" }

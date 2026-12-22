@@ -7,7 +7,7 @@ import { UiModeProvider } from "../uiMode";
 import { ProfilesScreen, type ProfilesScreenProps } from "./ProfilesScreen";
 import { profileColumns, reorderProfileColumn } from "./ProfilesTable";
 import { ProfileEditorDialog } from "./ProfileEditorDialog";
-import { ProfileTestsDialog } from "./ProfileTestsDialog";
+import { ProfileTestChecks, ProfileTestsDialog } from "./ProfileTestsDialog";
 
 const profiles: ProfileView[] = [
   { name: "work", path: "work.ordn", group: "local", active: true, valid: true, outbound: "proxy" },
@@ -27,6 +27,12 @@ const render = (props: ProfilesScreenProps = {}) => renderToStaticMarkup(
 );
 
 describe("Profiles group workflows", () => {
+  it("offers a direct Add subscription action beside Import profile and in managed groups", () => {
+    const subscriptionAction = /<button[^>]*data-shortcut="profiles.subscriptions-add"[^>]*><span>Add subscription<\/span><\/button>/;
+    expect(render()).toMatch(subscriptionAction);
+    expect(render({ initialGroup: "provider" })).toMatch(subscriptionAction);
+  });
+
   it("shows grouped rows, tests and actions without selected details", () => {
     const html = render();
     expect(html).toMatch(/<button[^>]+data-shortcut="profiles.add"[^>]+aria-expanded="false"[^>]*><span>Add<\/span><\/button>/);
@@ -86,9 +92,21 @@ describe("Profile dialogs", () => {
   });
 
   it("offers separate and full-profile tests with custom endpoints", () => {
-    const html = renderToStaticMarkup(<ProfileTestsDialog profiles={["work"]} onClose={() => undefined} onResult={() => undefined} />);
+    const html = renderToStaticMarkup(<ProfileTestsDialog profiles={["work"]} onClose={() => undefined} />);
     for (const label of ["Test URL", "Test ping", "Test URL &amp; ping", "Test all", "DNS resolver (optional)"]) {
       expect(html).toContain(label);
     }
+  });
+
+  it("shows the chosen path, check label, and inconclusive outcome in test details", () => {
+    const detail = "Network test timed out while opening a stream through the current VPN.";
+    const html = renderToStaticMarkup(<ProfileTestChecks result={{
+      status: "finished", networkPath: "vpn", total: 1,
+      checks: [{ label: "URL", status: "unknown", summary: detail, detail }],
+    }} />);
+    expect(html).toContain("Current VPN");
+    expect(html).toMatch(/<strong>URL<\/strong> .*Inconclusive/);
+    expect(html).toContain(detail);
+    expect(html).not.toContain(">unknown<");
   });
 });

@@ -7,6 +7,7 @@ import { useI18n } from "../i18n";
 import {
   settingsApi,
   type CapabilityView,
+  type TunPriority,
   type SettingsDocument,
   type SettingsResponse,
 } from "../daemonApi";
@@ -14,6 +15,8 @@ import {
   coreConfigurePath,
   coreInstall,
   coreInstallStatus,
+  coreRemovePath,
+  coreUninstall,
   nativeExtensionStatus,
   nativeOpenSystemSettings,
   type CoreInstallStatus,
@@ -44,6 +47,66 @@ import {
   TextField,
 } from "../components/ui";
 import { describeFailure } from "./SettingsScreen";
+
+const defaultPriority: TunPriority = {
+  order: "playback_upload_download",
+  strength: "strong",
+  normal_interval: 4,
+};
+
+const priorityOrders: Record<TunPriority["order"], string> = {
+  playback_upload_download: "Playback → Upload → Download (default)",
+  playback_download_upload: "Playback → Download → Upload",
+  upload_playback_download: "Upload → Playback → Download",
+  upload_download_playback: "Upload → Download → Playback",
+  download_playback_upload: "Download → Playback → Upload",
+  download_upload_playback: "Download → Upload → Playback",
+};
+
+function TunnelPriorityFields({ value, disabled, onChange }: {
+  value: TunPriority;
+  disabled: boolean;
+  onChange: (priority: TunPriority) => void;
+}) {
+  return (
+    <>
+      <h3>Tunnel traffic priority</h3>
+      <SelectField
+        label="Priority order"
+        value={value.order}
+        disabled={disabled}
+        onChange={(event) => onChange({ ...value, order: event.target.value as TunPriority["order"] })}
+        hint="Choose what goes first when traffic competes. Put playback first for video, upload for sending files or download for receiving them."
+      >
+        {Object.entries(priorityOrders).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </SelectField>
+      <div className="settings-fields">
+        <SelectField
+          label="Priority strength"
+          value={value.strength}
+          disabled={disabled}
+          onChange={(event) => onChange({ ...value, strength: event.target.value as TunPriority["strength"] })}
+          hint="Strong gives the first choice more turns. Equal rotates through the three groups in order. These settings do not reserve bandwidth."
+        >
+          <option value="strong">Strong (default)</option>
+          <option value="moderate">Moderate</option>
+          <option value="equal">Equal turns</option>
+        </SelectField>
+        <SelectField
+          label="Ordinary traffic turn"
+          value={value.normal_interval}
+          disabled={disabled}
+          onChange={(event) => onChange({ ...value, normal_interval: Number(event.target.value) as TunPriority["normal_interval"] })}
+          hint="How many priority packets can go before a waiting ordinary reply. Choose a smaller number if browsing feels slow during transfers."
+        >
+          <option value={1}>After 1 packet</option>
+          <option value={2}>After 2 packets</option>
+          <option value={4}>After 4 packets (default)</option>
+        </SelectField>
+      </div>
+    </>
+  );
+}
 
 export const CORE_SECTION_BUTTONS = [
   { id: "core-install", label: "Install & PATH" },
@@ -95,6 +158,7 @@ export const CoreScreen = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
   const [nativeStatus, setNativeStatus] = useState<NativeExtensionStatus | null>(null);
   const [coreStatus, setCoreStatus] = useState<CoreInstallStatus | null>(initialCoreStatus ?? null);
   const [coreLoading, setCoreLoading] = useState(!initialCoreStatus);
@@ -259,14 +323,33 @@ export const CoreScreen = ({
     }
   };
 
-  const addToPath = async (targetId: string) => {
+  const runUninstall = async () => {
+    if (coreBusy) return;
+    setCoreBusy("uninstall");
+    setCoreError(null);
+    try {
+      const status = await coreUninstall();
+      setCoreStatus(status);
+      setConfirmUninstall(false);
+      notify("Per-user core removed. Open a new terminal to pick up PATH changes.");
+    } catch (failure) {
+      setCoreError(describeFailure(failure));
+      const status = await coreInstallStatus().catch(() => null);
+      if (status) setCoreStatus(status);
+    } finally {
+      setCoreBusy(null);
+    }
+  };
+
+  const updatePath = async (targetId: string, remove: boolean) => {
     if (coreBusy) return;
     setCoreBusy(`path:${targetId}`);
     setCoreError(null);
     try {
-      const status = await coreConfigurePath(targetId);
+      const status = await (remove ? coreRemovePath(targetId) : coreConfigurePath(targetId));
       setCoreStatus(status);
-      notify("PATH updated. Open a new terminal to use the core commands.");
+      notify(remove ? "Ordonnanz PATH entry removed. Open a new terminal for the change."
+        : "PATH updated. Open a new terminal to use the core commands.");
     } catch (failure) {
       setCoreError(describeFailure(failure));
     } finally {
@@ -290,8 +373,20 @@ export const CoreScreen = ({
   }
 
   const systemProxyCap = capabilityNote(capabilities, "connection.system_proxy");
-  const { tun_tcp_buffer_kib: bufferKiB, tun_tcp_queue_chunks: queueChunks,
-    tun_poll_interval_ms: pollMs } = draft.connection;
+  const {
+    tun_tcp_buffer_kib: bufferKiB,
+    tun_tcp_queue_chunks: queueChunks,
+    tun_poll_interval_ms: pollMs,
+    tun_adaptive_jitter: adaptiveJitter,
+    tun_stream_buffer_mib: streamMiB,
+    tun_priority: priority,
+  } = draft.connection;
+  const priorityIsDefault = !priority || (
+    priority.order === defaultPriority.order &&
+    priority.strength === defaultPriority.strength &&
+    priority.normal_interval === defaultPriority.normal_interval
+  );
+  const supportsStreaming = adaptiveJitter !== undefined && streamMiB !== undefined;
   const remoteBindCap = capabilityNote(capabilities, "integrations.remote_bind");
   const tunCap = capabilityNote(capabilities, "connection.tun");
   const dnsTimeout = isMac ? draft.connection.macos_tun_dns_timeout_secs : undefined;
@@ -448,26 +543,39 @@ export const CoreScreen = ({
                             its bundled core, then retry.
                           </p>
                         )}
-                        <div className="settings-backup-actions">
-                          <Button
-                            variant="primary"
-                            shortcut="core.install"
-                            loading={coreBusy === "install"}
-                            disabled={!coreStatus.can_install || coreBusy !== null}
-                            onClick={() => { void runInstall(); }}
-                          >
-                            {coreStatus.installed ? "Reinstall / update core" : "Install core"}
-                          </Button>
-                          {coreStatus.installed && !coreStatus.path_configured && (
+                        <div dir="ltr">
+                          <DialogActions dismiss={
+                            <>
+                              {(coreStatus.can_uninstall ?? coreStatus.binaries.some((binary) => binary.installed)) && (
+                                <Button variant="secondary" disabled={coreBusy !== null} onClick={() => {
+                                  setCoreError(null);
+                                  setConfirmUninstall(true);
+                                }}>
+                                  Uninstall core
+                                </Button>
+                              )}
+                              {coreStatus.installed && !coreStatus.path_configured && (
+                                <Button
+                                  variant="ghost"
+                                  shortcut="core.status-refresh"
+                                  loading={coreLoading}
+                                  onClick={refreshCoreStatus}
+                                >
+                                  Refresh status
+                                </Button>
+                              )}
+                            </>
+                          } actions={
                             <Button
-                              variant="ghost"
-                              shortcut="core.status-refresh"
-                              loading={coreLoading}
-                              onClick={refreshCoreStatus}
+                              variant="primary"
+                              shortcut="core.install"
+                              loading={coreBusy === "install"}
+                              disabled={!coreStatus.can_install || coreBusy !== null}
+                              onClick={() => { void runInstall(); }}
                             >
-                              Refresh status
+                              {coreStatus.installed ? "Reinstall / update core" : "Install core"}
                             </Button>
-                          )}
+                          } />
                         </div>
                         {!coreStatus.installed && (
                           <p className="ui-field__hint">
@@ -480,7 +588,7 @@ export const CoreScreen = ({
                       </>
                     )}
                   </Panel>
-                  {coreStatus?.installed && (
+                  {coreStatus && (coreStatus.installed || pathTargets.some((target) => target.can_remove)) && (
                     <Panel
                       id="core-path"
                       title="Add core to PATH"
@@ -516,28 +624,34 @@ export const CoreScreen = ({
                               </strong>
                               <code className="core-path-code" dir="ltr">{target.file}</code>
                             </div>
-                            <div className="core-path-target__actions">
+                            <div className="core-path-target__actions" dir="ltr">
                               <StatusBadge status={target.configured ? "configured" : "not configured"} />
-                              <Button
-                                size="sm"
-                                loading={coreBusy === `path:${target.id}`}
-                                disabled={target.configured || coreBusy !== null}
-                                onClick={() => { void addToPath(target.id); }}
-                              >
-                                {target.configured
-                                  ? "Already in PATH"
-                                  : `Add to PATH (${target.id === "windows" ? "Windows" : target.label})`}
-                              </Button>
+                              {target.can_remove && (
+                                <Button size="sm" loading={coreBusy === `path:${target.id}`}
+                                  disabled={coreBusy !== null}
+                                  aria-label={`Remove from PATH (${target.id === "windows" ? "Windows" : target.label})`}
+                                  onClick={() => { void updatePath(target.id, true); }}>
+                                  Remove from PATH
+                                </Button>
+                              )}
+                              {target.configured ? (
+                                <span className="ui-field__hint">Already in PATH</span>
+                              ) : coreStatus.installed && !target.can_remove && (
+                                <Button size="sm" loading={coreBusy === `path:${target.id}`}
+                                  disabled={coreBusy !== null} onClick={() => { void updatePath(target.id, false); }}>
+                                  Add to PATH ({target.id === "windows" ? "Windows" : target.label})
+                                </Button>
+                              )}
                             </div>
                           </li>
                         ))}
                       </ul>
                       <p className="ui-field__hint">
-                        After adding PATH, open a new terminal window. Existing terminals keep the
+                        After changing PATH, open a new terminal window. Existing terminals keep the
                         old PATH until they are restarted.{" "}
                         {windowsPaths
                           ? "The installer updates only the HKCU user PATH environment variable and preserves other entries."
-                          : "The installer writes only a marked ordonnanz block and preserves the rest of your shell profile."}
+                          : "The app adds or removes only its marked Ordonnanz block. If you added the directory yourself, edit that line in your shell profile."}
                       </p>
                     </Panel>
                   )}
@@ -698,24 +812,23 @@ export const CoreScreen = ({
                 <Panel
                   id="core-limits"
                   title="Connection limits"
-                  description="Limit local proxy connections and tune how the tunnel uses memory and CPU."
+                  description="Set memory use for local proxy transfers and tune tunnel performance."
                 >
                   <div className="settings-fields">
                     <TextField
-                      label="Maximum open connections"
+                      label="Proxy buffer budget (8 KiB units)"
                       shortcut="core.max-connections"
                       type="number"
                       min={1}
                       max={4096}
                       value={draft.connection.max_connections ?? 384}
                       onChange={(event) => update((next) => { next.connection.max_connections = Number(event.target.value); })}
-                      hint="Default 384. Caps simultaneous client connections through the local mixed proxy; when the limit is reached, new local connections are refused while existing ones keep working."
+                      hint="Default 384 units (3 MiB). Each connection starts with 4 KiB of read buffers. Busy transfers can use more. New connections wait when the budget is full."
                     />
                   </div>
                   <p className="ui-field__hint">
-                    How this affects your VPN connection: browsers and apps open several connections
-                    at once. Raise this limit if pages fail to load while connected; lower it to save
-                    memory. Saving applies the new limit to the local proxy.
+                    Raise the budget if pages wait during downloads. Lower it to save buffer memory.
+                    Socket and protocol memory are separate. Save to apply the budget.
                   </p>
                   <h3>Advanced tunnel settings</h3>
                   {bufferKiB === undefined || queueChunks === undefined || pollMs === undefined ? (
@@ -749,12 +862,43 @@ export const CoreScreen = ({
                           <option value={16}>16 chunks</option>
                           <option value={32}>32 chunks (default)</option>
                         </SelectField>
+                        {supportsStreaming && (
+                          <>
+                            <SelectField
+                              label="Network jitter management"
+                              value={adaptiveJitter ? "adaptive" : "fixed"}
+                              disabled={saving}
+                              onChange={(event) => update((next) => {
+                                next.connection.tun_adaptive_jitter = event.target.value === "adaptive";
+                              })}
+                              hint="Adaptive adjusts to uneven arrival times for TCP and UDP. Use fixed thresholds to compare playback on a stable connection."
+                            >
+                              <option value="adaptive">Adaptive (default)</option>
+                              <option value="fixed">Fixed thresholds</option>
+                            </SelectField>
+                            <SelectField
+                              label="Shared TCP streaming buffer"
+                              value={streamMiB}
+                              disabled={saving}
+                              onChange={(event) => update((next) => {
+                                next.connection.tun_stream_buffer_mib = Number(event.target.value);
+                              })}
+                              hint="Extra memory shared by downloads when their queues fill. Raise it for several busy streams or turn it off to use only the base queues."
+                            >
+                              <option value={0}>Off</option>
+                              <option value={1}>1 MiB</option>
+                              <option value={4}>4 MiB (default)</option>
+                              <option value={8}>8 MiB</option>
+                              <option value={16}>16 MiB</option>
+                            </SelectField>
+                          </>
+                        )}
                         <SelectField
                           label="Tunnel polling interval"
                           value={pollMs}
                           disabled={saving}
                           onChange={(event) => update((next) => { next.connection.tun_poll_interval_ms = Number(event.target.value); })}
-                          hint="Longer intervals wake the CPU less often but can delay replies. Incoming packets also trigger a check."
+                          hint="Controls how often the tunnel checks timers and inactive connections. Longer intervals wake the CPU less often."
                         >
                           <option value={5}>5 ms</option>
                           <option value={10}>10 ms (default)</option>
@@ -778,16 +922,33 @@ export const CoreScreen = ({
                         )}
                       </div>
                       <p className="ui-field__hint" aria-live="polite">
-                        Each TCP connection has {2 * bufferKiB} KiB of socket buffers and room for up to{" "}
-                        {queueChunks * (16 + 8)} KiB of queued data. Queues fill on demand. Total RAM use varies.
+                        Each TCP connection starts with up to {2 * bufferKiB} KiB of socket buffers and room for{" "}
+                        {queueChunks * (16 + 8)} KiB of queued data.{" "}
+                        {supportsStreaming && (streamMiB === 0
+                          ? "Extra TCP buffering is off."
+                          : `Each download can borrow up to ${queueChunks * (adaptiveJitter ? 16 : 8)} KiB more from the shared ${streamMiB} MiB pool.`)}
+                        {" "}Queues fill on demand.
                       </p>
+                      {priority && (
+                        <TunnelPriorityFields
+                          value={priority}
+                          disabled={saving}
+                          onChange={(value) => update((next) => { next.connection.tun_priority = value; })}
+                        />
+                      )}
                       <Button
-                        disabled={saving || (bufferKiB === 64 && queueChunks === 32 && pollMs === 10 &&
+                        disabled={saving || (priorityIsDefault && bufferKiB === 64 && queueChunks === 32 && pollMs === 10 &&
+                          (!supportsStreaming || (adaptiveJitter && streamMiB === 4)) &&
                           (dnsTimeout === undefined || dnsTimeout === 5))}
                         onClick={() => update((next) => {
                           next.connection.tun_tcp_buffer_kib = 64;
                           next.connection.tun_tcp_queue_chunks = 32;
                           next.connection.tun_poll_interval_ms = 10;
+                          if (supportsStreaming) {
+                            next.connection.tun_adaptive_jitter = true;
+                            next.connection.tun_stream_buffer_mib = 4;
+                          }
+                          if (priority) next.connection.tun_priority = { ...defaultPriority };
                           if (dnsTimeout !== undefined) next.connection.macos_tun_dns_timeout_secs = 5;
                         })}
                       >
@@ -1045,6 +1206,23 @@ export const CoreScreen = ({
           ]}
         />
       </div>
+
+      <Dialog
+        open={confirmUninstall}
+        title="Uninstall the per-user core?"
+        onClose={() => { if (!coreBusy) setConfirmUninstall(false); }}
+        footer={<DialogActions dismiss={
+          <Button disabled={coreBusy !== null} onClick={() => setConfirmUninstall(false)}>Cancel</Button>
+        } actions={
+          <Button variant="danger" loading={coreBusy === "uninstall"} onClick={() => void runUninstall()}>
+            Uninstall core
+          </Button>
+        } />}
+      >
+        <p>Removes your standalone core commands, manual pages, guide and the Ordonnanz PATH entry. Your profiles, app settings and system helper are kept.</p>
+        <p className="ui-field__hint">Close standalone core commands before uninstalling. Open a new terminal afterward to pick up PATH changes.</p>
+        {coreError && <ErrorBanner message={coreError} />}
+      </Dialog>
 
       <Dialog
         open={confirmReset}

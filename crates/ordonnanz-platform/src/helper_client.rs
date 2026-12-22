@@ -24,6 +24,19 @@ pub fn connect(path: &str) -> io::Result<UnixStream> {
     UnixStream::connect(path)
 }
 
+/// Check for helper socket hangup without reading a reply or blocking.
+#[cfg(target_os = "macos")]
+pub fn peer_closed(stream: &UnixStream) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: descriptor points to a single live pollfd for the borrowed Unix socket.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    ready > 0 && descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
 /// Send one request and read its reply, returning any descriptor the helper attached.
 ///
 /// # Errors

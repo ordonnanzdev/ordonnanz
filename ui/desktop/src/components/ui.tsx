@@ -5,6 +5,7 @@ import {
   useRef,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type Ref,
   type SelectHTMLAttributes,
@@ -303,12 +304,14 @@ export const Switch = ({
   hint,
   disabled,
   shortcut,
+  showState = false,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label: string;
   hint?: string;
   disabled?: boolean;
+  showState?: boolean;
   /** Page-shortcut target key rendered as `data-shortcut`. */
   shortcut?: string;
 }) => {
@@ -325,19 +328,22 @@ export const Switch = ({
           </p>
         )}
       </div>
-      <button
-        id={`${id}-switch`}
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        aria-labelledby={`${id}-label`}
-        className={cx("ui-switch", checked && "ui-switch--on")}
-        data-shortcut={shortcut}
-        disabled={disabled}
-        onClick={() => onChange(!checked)}
-      >
-        <span className="ui-switch__thumb" aria-hidden="true" />
-      </button>
+      <span className="ui-switch-control">
+        <button
+          id={`${id}-switch`}
+          type="button"
+          role="switch"
+          aria-checked={checked}
+          aria-labelledby={`${id}-label`}
+          className={cx("ui-switch", checked && "ui-switch--on")}
+          data-shortcut={shortcut}
+          disabled={disabled}
+          onClick={() => onChange(!checked)}
+        >
+          <span className="ui-switch__thumb" aria-hidden="true" />
+        </button>
+        {showState && <span className="ui-switch__state" aria-hidden="true">{checked ? "On" : "Off"}</span>}
+      </span>
     </div>
   );
 };
@@ -350,6 +356,26 @@ export interface TabItem {
   /** Page-shortcut target key rendered as `data-shortcut` on the tab button. */
   shortcut?: string;
 }
+
+/** Move focus and selection within a horizontal tab list. */
+export const moveTabSelection = (event: ReactKeyboardEvent<HTMLElement>) => {
+  const { key, currentTarget, target } = event;
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+  const tabs = Array.from(currentTarget.querySelectorAll<HTMLButtonElement>(
+    '[role="tab"]:not(:disabled):not([aria-disabled="true"])',
+  ));
+  const index = tabs.findIndex((tab) => tab === target);
+  if (index < 0) return;
+  const rtl = getComputedStyle(currentTarget).direction === "rtl";
+  const step = (key === "ArrowRight") !== rtl ? 1 : -1;
+  const next = key === "Home" ? tabs[0] : key === "End" ? tabs.at(-1)
+    : tabs[(index + step + tabs.length) % tabs.length];
+  if (!next) return;
+  event.preventDefault();
+  next.focus();
+  next.click();
+};
 
 export const Tabs = ({
   tabs,
@@ -368,21 +394,7 @@ export const Tabs = ({
   const activeTab = tabs.find((tab) => tab.id === active) ?? tabs[0];
   return (
     <div className="ui-tabs">
-      <div className="ui-tabs__list" role="tablist" aria-label={ariaLabel} onKeyDown={(event) => {
-        const key = event.key;
-        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
-        const available = tabs.filter((tab) => !tab.disabled);
-        const index = available.findIndex((tab) => tab.id === activeTab?.id);
-        if (index < 0) return;
-        const rtl = getComputedStyle(event.currentTarget).direction === "rtl";
-        const step = (key === "ArrowRight") !== rtl ? 1 : -1;
-        const next = key === "Home" ? available[0] : key === "End" ? available.at(-1)
-          : available[(index + step + available.length) % available.length];
-        if (!next) return;
-        event.preventDefault();
-        document.getElementById(`${id}-${next.id}-tab`)?.focus();
-        onChange(next.id);
-      }}>
+      <div className="ui-tabs__list" role="tablist" aria-label={ariaLabel} onKeyDown={moveTabSelection}>
         {tabs.map((tab) => {
           const selected = tab.id === activeTab?.id;
           return (

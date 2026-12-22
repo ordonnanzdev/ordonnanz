@@ -12,6 +12,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -322,13 +323,22 @@ pub struct H2XhttpStream {
     write_pending: Vec<u8>,
     write_offset: usize,
     upload_closed: bool,
-    connection_task: JoinHandle<()>,
+    _driver: Arc<H2Driver>,
 }
 
-impl Drop for H2XhttpStream {
+struct H2Driver(JoinHandle<()>);
+
+impl Drop for H2Driver {
     fn drop(&mut self) {
-        self.connection_task.abort();
+        self.0.abort();
     }
+}
+
+/// One authenticated transport shared by independent HTTP/2 request streams.
+#[derive(Clone)]
+pub struct H2Session {
+    sender: h2::client::SendRequest<Bytes>,
+    driver: Arc<H2Driver>,
 }
 
 impl H2XhttpStream {
@@ -508,74 +518,114 @@ pub async fn open_h2_stream_one<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if !config.padding.accepts(padding_len) {
-        return Err(XhttpError::InvalidPaddingLength(padding_len));
-    }
-    let path = config.normalized_path();
-    let target = if config.query.is_empty() {
-        path.clone()
-    } else {
-        format!("{path}?{}", config.query)
-    };
-    let padding = "X".repeat(padding_len as usize);
-    let separator = if config.query.is_empty() { '?' } else { '&' };
-    let referer = format!("{scheme}://{authority}{target}{separator}{PADDING_KEY}={padding}");
-    let uri = http::Uri::builder()
-        .scheme(scheme)
-        .authority(authority)
-        .path_and_query(target.as_str())
-        .build()
-        .map_err(|_| XhttpError::InvalidPath(target.clone()))?;
-    let builder = h2::client::Builder::new();
-    let (mut sender, connection) = builder
-        .handshake::<S, Bytes>(stream)
+    H2Session::connect(stream)
+        .await?
+        .open(config, scheme, authority, padding_len)
         .await
-        .map_err(|error| XhttpError::H2(error.to_string()))?;
-    let connection_task = tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let request = http::Request::builder()
-        .method(http::Method::POST)
-        .uri(uri)
-        .header(http::header::USER_AGENT, DEFAULT_USER_AGENT)
-        .header(http::header::ACCEPT, "*/*")
-        .header(http::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-        .header(
-            "sec-ch-ua",
-            r#""Not_A Brand";v="99", "Chromium";v="131", "Google Chrome";v="131""#,
-        )
-        .header("sec-ch-ua-mobile", "?0")
-        .header("sec-ch-ua-platform", r#""Windows""#)
-        .header("dnt", "1")
-        .header("sec-fetch-mode", "cors")
-        .header("sec-fetch-dest", "empty")
-        .header("sec-fetch-site", "same-origin")
-        .header("priority", "u=1, i")
-        .header(http::header::CACHE_CONTROL, "no-cache")
-        .header(http::header::PRAGMA, "no-cache")
-        .header(http::header::REFERER, referer)
-        .header(http::header::CONTENT_TYPE, "application/grpc")
-        .body(())
-        .map_err(|error| XhttpError::H2(error.to_string()))?;
-    let (response_future, send) = match sender.send_request(request, false) {
-        Ok(pair) => pair,
-        Err(error) => {
-            connection_task.abort();
-            return Err(XhttpError::H2(error.to_string()));
+}
+
+impl H2Session {
+    /// Start an HTTP/2 driver on a stream supplied by the connector.
+    ///
+    /// # Errors
+    /// Returns an error when the HTTP/2 handshake fails.
+    pub async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        stream: S,
+    ) -> Result<Self, XhttpError> {
+        let mut builder = h2::client::Builder::new();
+        builder.initial_connection_window_size(4 * 1024 * 1024);
+        let (sender, connection) = builder
+            .handshake::<S, Bytes>(stream)
+            .await
+            .map_err(|error| XhttpError::H2(error.to_string()))?;
+        let driver = Arc::new(H2Driver(tokio::spawn(async move {
+            let _ = connection.await;
+        })));
+        Ok(Self { sender, driver })
+    }
+
+    /// Avoid queueing more work behind a closed or busy transport.
+    pub fn available(&self) -> bool {
+        // The pool owns one reference. Each checked-out session reserves a
+        // slot until the stream takes over that reference or opening fails.
+        let limit = self.sender.current_max_send_streams().min(8);
+        !self.driver.0.is_finished() && Arc::strong_count(&self.driver) <= limit
+    }
+
+    /// Begin an independent upload/download pair. Dropping it leaves sibling streams intact.
+    ///
+    /// # Errors
+    /// Returns an error for invalid request settings or a closed connection.
+    pub async fn open(
+        &self,
+        config: &XhttpConfig,
+        scheme: &str,
+        authority: &str,
+        padding_len: u32,
+    ) -> Result<H2XhttpStream, XhttpError> {
+        if !config.padding.accepts(padding_len) {
+            return Err(XhttpError::InvalidPaddingLength(padding_len));
         }
-    };
-    Ok(H2XhttpStream {
-        send,
-        response: Some(Box::pin(response_future)),
-        recv: None,
-        read_buffer: Vec::new(),
-        read_position: 0,
-        read_eof: false,
-        write_pending: Vec::new(),
-        write_offset: 0,
-        upload_closed: false,
-        connection_task,
-    })
+        let path = config.normalized_path();
+        let target = if config.query.is_empty() {
+            path.clone()
+        } else {
+            format!("{path}?{}", config.query)
+        };
+        let padding = "X".repeat(padding_len as usize);
+        let separator = if config.query.is_empty() { '?' } else { '&' };
+        let referer = format!("{scheme}://{authority}{target}{separator}{PADDING_KEY}={padding}");
+        let uri = http::Uri::builder()
+            .scheme(scheme)
+            .authority(authority)
+            .path_and_query(target.as_str())
+            .build()
+            .map_err(|_| XhttpError::InvalidPath(target.clone()))?;
+        let mut sender = self
+            .sender
+            .clone()
+            .ready()
+            .await
+            .map_err(|error| XhttpError::H2(error.to_string()))?;
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(uri)
+            .header(http::header::USER_AGENT, DEFAULT_USER_AGENT)
+            .header(http::header::ACCEPT, "*/*")
+            .header(http::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(
+                "sec-ch-ua",
+                r#""Not_A Brand";v="99", "Chromium";v="131", "Google Chrome";v="131""#,
+            )
+            .header("sec-ch-ua-mobile", "?0")
+            .header("sec-ch-ua-platform", r#""Windows""#)
+            .header("dnt", "1")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-site", "same-origin")
+            .header("priority", "u=1, i")
+            .header(http::header::CACHE_CONTROL, "no-cache")
+            .header(http::header::PRAGMA, "no-cache")
+            .header(http::header::REFERER, referer)
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .body(())
+            .map_err(|error| XhttpError::H2(error.to_string()))?;
+        let (response_future, send) = sender
+            .send_request(request, false)
+            .map_err(|error| XhttpError::H2(error.to_string()))?;
+        Ok(H2XhttpStream {
+            send,
+            response: Some(Box::pin(response_future)),
+            recv: None,
+            read_buffer: Vec::new(),
+            read_position: 0,
+            read_eof: false,
+            write_pending: Vec::new(),
+            write_offset: 0,
+            upload_closed: false,
+            _driver: self.driver.clone(),
+        })
+    }
 }
 
 /// A parsed HTTP/1.x response status line.
@@ -1028,5 +1078,103 @@ mod tests {
         assert_eq!(response, b"download");
         drop(stream);
         server.await.expect("server");
+    }
+    #[tokio::test]
+    async fn h2_reuse_tracks_peer_capacity_and_closure() {
+        use tokio::io::AsyncReadExt;
+        let (client, server) = tokio::io::duplex(8192);
+        let peer = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .max_concurrent_streams(1)
+                .handshake::<_, Bytes>(server)
+                .await
+                .unwrap();
+            let (_request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            send.send_data(Bytes::from_static(b"ok"), false).unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let config =
+            XhttpConfig::from_settings(Some("/"), Some("stream-one"), Some("100-1000")).unwrap();
+        let session = H2Session::connect(client).await.unwrap();
+        let mut first = session
+            .open(&config, "https", "example.org", 120)
+            .await
+            .unwrap();
+        let mut reply = [0; 2];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            first.read_exact(&mut reply),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&reply, b"ok");
+        assert!(
+            !session.available(),
+            "peer has just one open slot, already in use"
+        );
+        drop(first);
+        assert!(session.available());
+        peer.abort();
+        let _ = peer.await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while session.available() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn h2_session_keeps_sibling_alive_after_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, server) = tokio::io::duplex(128 * 1024);
+        let task = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let mut count = 0;
+            while let Some(result) = connection.accept().await {
+                let (request, mut respond) = result.unwrap();
+                count += 1;
+                let mut tx = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                tokio::spawn(async move {
+                    let mut body = request.into_body();
+                    if let Some(Ok(bytes)) = body.data().await {
+                        let _ = tx.send_data(bytes, true);
+                    }
+                });
+            }
+            count
+        });
+        let config =
+            XhttpConfig::from_settings(Some("/"), Some("stream-one"), Some("100-1000")).unwrap();
+        let session = H2Session::connect(client).await.unwrap();
+        let mut a = session
+            .open(&config, "https", "example.org", 120)
+            .await
+            .unwrap();
+        let mut b = session
+            .open(&config, "https", "example.org", 120)
+            .await
+            .unwrap();
+        a.write_all(b"first").await.unwrap();
+        a.shutdown().await.unwrap();
+        let mut first = Vec::new();
+        a.read_to_end(&mut first).await.unwrap();
+        assert_eq!(first, b"first");
+        drop(a);
+        drop(session);
+        b.write_all(b"second").await.unwrap();
+        b.shutdown().await.unwrap();
+        let mut second = Vec::new();
+        b.read_to_end(&mut second).await.unwrap();
+        assert_eq!(second, b"second");
+        drop(b);
+        assert_eq!(task.await.unwrap(), 2);
     }
 }

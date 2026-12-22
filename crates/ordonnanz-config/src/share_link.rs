@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     DnsConfig, LogConfig, Outbound, OutboundKind, RealitySettings, RootConfig, RouteConfig,
-    SUPPORTED_CONFIG_VERSION, TlsSettings, TransportKind, TransportSettings,
+    SUPPORTED_CONFIG_VERSION, TlsSettings, TransportKind, TransportSettings, VlessPacketEncoding,
 };
 
 /// How much a source parameter was changed or dropped.
@@ -83,6 +83,9 @@ pub enum ImportError {
     /// The link uses an unknown flow value.
     #[error("unsupported flow `{0}`")]
     UnsupportedFlow(String),
+    /// The link requests an unsupported VLESS UDP encoding.
+    #[error("unsupported VLESS packet encoding; use xudp, none, or disabled")]
+    UnsupportedPacketEncoding,
     /// The link requests an unsupported or malformed VLESS Encryption value.
     #[error(
         "set VLESS encryption to none, or supply a native 1-RTT value with one public key and leave Flow unset"
@@ -218,6 +221,7 @@ fn import_proxy_endpoint(
         obfs: None,
         obfs_password: None,
         flow: None,
+        packet_encoding: None,
         encryption: None,
         tls: None,
         transport: None,
@@ -523,11 +527,28 @@ fn import_vless_link(text: &str) -> Result<ImportOutcome, ImportError> {
             taken.push("flow".to_string());
             None
         }
-        Some(value) if value == "xtls-rprx-vision" => {
+        Some(value)
+            if matches!(
+                value.as_str(),
+                "xtls-rprx-vision" | "xtls-rprx-vision-udp443"
+            ) =>
+        {
             taken.push("flow".to_string());
             Some(value.clone())
         }
         Some(value) => return Err(ImportError::UnsupportedFlow(value.clone())),
+    };
+    let camel_encoding = params.get("packetEncoding");
+    let snake_encoding = params.get("packet_encoding");
+    if matches!((camel_encoding, snake_encoding), (Some(camel), Some(snake)) if camel != snake) {
+        return Err(ImportError::ConflictingParameter("packetEncoding".into()));
+    }
+    let packet_encoding = match camel_encoding.or(snake_encoding).map(String::as_str) {
+        None => None,
+        Some("xudp") => Some(VlessPacketEncoding::Xudp),
+        Some("" | "none" | "length-prefixed") => Some(VlessPacketEncoding::LengthPrefixed),
+        Some("disabled") => Some(VlessPacketEncoding::Disabled),
+        Some(_) => return Err(ImportError::UnsupportedPacketEncoding),
     };
     let encryption = match params.get("encryption") {
         None => None,
@@ -558,6 +579,8 @@ fn import_vless_link(text: &str) -> Result<ImportOutcome, ImportError> {
         "spx",
         "pqv",
         "flow",
+        "packetEncoding",
+        "packet_encoding",
         "encryption",
         "path",
         "mode",
@@ -603,6 +626,7 @@ fn import_vless_link(text: &str) -> Result<ImportOutcome, ImportError> {
         obfs: None,
         obfs_password: None,
         flow,
+        packet_encoding,
         encryption,
         tls,
         transport: if transport_used {
@@ -912,6 +936,7 @@ fn import_password_tls_link(
         obfs: None,
         obfs_password: None,
         flow: None,
+        packet_encoding: None,
         encryption: None,
         tls,
         transport,
@@ -1038,6 +1063,7 @@ fn import_ss_link(text: &str) -> Result<ImportOutcome, ImportError> {
         obfs: None,
         obfs_password: None,
         flow: None,
+        packet_encoding: None,
         encryption: None,
         tls: None,
         transport: None,
@@ -1216,6 +1242,7 @@ fn import_vmess_link(text: &str) -> Result<ImportOutcome, ImportError> {
         obfs: None,
         obfs_password: None,
         flow: None,
+        packet_encoding: None,
         encryption,
         tls,
         transport,
@@ -1287,6 +1314,7 @@ fn import_hysteria2_link(text: &str) -> Result<ImportOutcome, ImportError> {
         obfs,
         obfs_password,
         flow: None,
+        packet_encoding: None,
         encryption: None,
         tls: sni.map(|server_name| TlsSettings {
             server_name: Some(server_name),
@@ -1375,6 +1403,14 @@ pub fn export_vless_link(config: &RootConfig, tag: &str) -> Result<String, Impor
     append_tls_query(&mut query, outbound)?;
     if let Some(flow) = &outbound.flow {
         query.push(("flow".to_string(), flow.clone()));
+    }
+    if let Some(encoding) = outbound.packet_encoding {
+        let value = match encoding {
+            VlessPacketEncoding::Disabled => "disabled",
+            VlessPacketEncoding::LengthPrefixed => "none",
+            VlessPacketEncoding::Xudp => "xudp",
+        };
+        query.push(("packetEncoding".to_string(), value.to_string()));
     }
     if let Some(encryption) = &outbound.encryption {
         query.push(("encryption".to_string(), encryption.clone()));
@@ -2162,6 +2198,22 @@ mod tests {
         assert!(outcome.losses.is_empty(), "{:?}", outcome.losses);
         let link = export_vless_link(&outcome.config, &outcome.tag).expect("exports");
         assert!(link.contains("@[2001:db8::1]:443?"), "{link}");
+    }
+
+    #[test]
+    fn vless_share_links_preserve_xudp_and_the_udp443_flow() {
+        let link = "vless://00112233-4455-6677-8899-aabbccddeeff@example.com:443?security=tls&packetEncoding=xudp&flow=xtls-rprx-vision-udp443";
+        let imported = import_share_link(link).expect("import");
+        let exported = export_vless_link(&imported.config, &imported.tag).expect("export");
+        let restored = import_share_link(&exported).expect("reimport");
+        let outbound = &restored.config.outbounds[0];
+        assert_eq!(outbound.packet_encoding, Some(VlessPacketEncoding::Xudp));
+        assert_eq!(outbound.flow.as_deref(), Some("xtls-rprx-vision-udp443"));
+        assert!(restored.losses.is_empty());
+        assert!(matches!(
+            import_share_link(&link.replace("packetEncoding=xudp", "packetEncoding=packetaddr")),
+            Err(ImportError::UnsupportedPacketEncoding)
+        ));
     }
 
     #[test]

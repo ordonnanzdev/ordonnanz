@@ -8,19 +8,21 @@
 //! leak invariants pass under the platform's policy.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ordonnanz_client_core::connector::OutboundConfig;
-use ordonnanz_client_core::dns_server::{LocalResolver, ResolutionObserver};
+use ordonnanz_client_core::dns_server::{LocalResolver, OutboundDnsUpstream, ResolutionObserver};
 use ordonnanz_client_core::handoff::FlowHandoff;
 use ordonnanz_client_core::netstack::{NetstackConfig, run_flow_loop, run_flow_loop_with_observer};
 use ordonnanz_client_core::platform::{Family, Ipv6Policy, PlatformState};
 use ordonnanz_client_core::probes::{
-    canary_transfer, dns_query_a, stun_binding, stun_binding_through_outbound,
+    canary_transfer, canary_transfer_async, check_local_dns, dns_query_a, stun_binding,
+    stun_binding_through_outbound,
 };
 use ordonnanz_client_core::tun::TunDevice;
 use ordonnanz_client_core::{FlowObserver, Runtime, RuntimeSnapshot, evaluate};
@@ -40,14 +42,30 @@ pub(crate) enum SessionProbeMode {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     CheckResolver,
     /// Collect all probes concurrently and fail the session on failures or inconclusive
-    /// results (Linux behavior).
-    CollectAndStrict,
+    /// results. Windows probes the captured resolver because strict-route blocks raw DNS.
+    #[cfg_attr(
+        target_os = "macos",
+        allow(dead_code, reason = "Used by Linux and Windows")
+    )]
+    CollectAndStrict { use_local_dns: bool },
 }
+
+/// Previously resolved Linux transport addresses keyed by the original host and port.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) type ReconnectEndpoints = BTreeMap<(String, u16), SocketAddr>;
 
 /// One validated profile revision shared by the daemon and the platform tunnel.
 pub(crate) struct PreparedSession {
     /// Report a bounded, non-sensitive operation name to the current connection attempt.
     pub(crate) report: Box<dyn Fn(&'static str) + Send + Sync>,
+    /// Wait for the VPN endpoint on the restored physical path before rebuilding.
+    pub(crate) automatic_reconnect: bool,
+    /// Resolved through the old tunnel before its routes were removed.
+    pub(crate) switch_endpoints: Option<std::collections::BTreeMap<(String, u16), SocketAddr>>,
+
+    /// Reuse endpoints while the kill switch blocks system DNS.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) reconnect_endpoints: Option<ReconnectEndpoints>,
     /// Per-upstream timeout independent of the platform leak probes.
     #[cfg(target_os = "macos")]
     pub(crate) dns_timeout: Duration,
@@ -67,9 +85,12 @@ pub(crate) struct SessionOptions {
     pub(crate) prepared: Option<PreparedSession>,
     pub(crate) route_overlay: Option<RouteConfig>,
     pub(crate) rule_sets_dir: Option<PathBuf>,
+    pub(crate) private_direct: bool,
     pub(crate) report_proxy_readback: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) linux_networkmanager_connectivity_workaround: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) kill_switch: bool,
     pub(crate) dns_preferences: DnsPreferences,
     /// Configured IPv6 policy (`block` or `tunnel` on Windows; `nat64` is refused there).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -96,6 +117,7 @@ pub(crate) struct ProbeEvidence {
     pub(crate) resolver: Option<IpAddr>,
     pub(crate) stun_observed: Option<IpAddr>,
     pub(crate) canary_verified: bool,
+    canary_failure: Option<&'static str>,
 }
 
 /// Typed probe-gate failure returned by [`start_session`].
@@ -103,6 +125,7 @@ pub(crate) struct ProbeEvidence {
 pub(crate) struct SessionProbeFailure {
     pub(crate) failed: Vec<&'static str>,
     pub(crate) inconclusive: Vec<&'static str>,
+    canary_failure: Option<&'static str>,
     strict: bool,
 }
 
@@ -114,7 +137,11 @@ impl std::fmt::Display for SessionProbeFailure {
                 "not connected; failing invariants: [{}]; inconclusive invariants: [{}]; torn down",
                 self.failed.join(", "),
                 self.inconclusive.join(", ")
-            )
+            )?;
+            if let Some(reason) = self.canary_failure {
+                write!(formatter, "; LI-13 TCP echo: {reason}")?;
+            }
+            Ok(())
         } else {
             write!(
                 formatter,
@@ -127,10 +154,33 @@ impl std::fmt::Display for SessionProbeFailure {
 
 impl std::error::Error for SessionProbeFailure {}
 
+/// The physical path returned but the selected VPN endpoint is not yet reachable.
+#[derive(Debug)]
+pub(crate) enum ReconnectNetworkPending {
+    /// The operating system resolver has no usable address for a profile endpoint.
+    EndpointDns,
+    /// The freshly resolved endpoint cannot be reached on the physical network.
+    EndpointTransport,
+}
+
+impl std::fmt::Display for ReconnectNetworkPending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::EndpointDns => "waiting for DNS to resolve the VPN server",
+            Self::EndpointTransport => "waiting for the VPN server on the restored network",
+        })
+    }
+}
+
+impl std::error::Error for ReconnectNetworkPending {}
+
 /// Platform-specific pieces of a desktop tunnel session.
 pub(crate) trait SessionPlatform: Sized + Send + 'static {
     /// TUN device type returned by the privileged bring-up path.
     type Device: TunDevice + 'static;
+
+    /// Arm or finish the transition using the running helper session.
+    fn set_profile_switch_guard(&self, enabled: bool) -> Result<()>;
 
     /// Linux routing mark applied to profile transport sockets, if any.
     fn profile_mark() -> Option<u32>;
@@ -208,26 +258,77 @@ pub(crate) trait SessionPlatform: Sized + Send + 'static {
 
     /// Idempotently restore machine state and shut down the privileged helper.
     fn teardown(&mut self);
+
+    /// Restore machine state and report a rejected or unconfirmed helper shutdown.
+    fn teardown_checked(&mut self) -> Result<()> {
+        self.teardown();
+        Ok(())
+    }
 }
 
+#[derive(Debug)]
+pub(crate) struct TunnelCleanupPending;
+
+impl std::fmt::Display for TunnelCleanupPending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Tunnel cleanup could not be confirmed")
+    }
+}
 /// A running shared tunnel session bound to one platform adapter.
 pub(crate) struct RunningTunnel<P: SessionPlatform> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) update: Option<Arc<crate::update_worker::Coordinator>>,
     platform: P,
+    routes: Arc<RoutedFlowDialer>,
+    service_tests: crate::control::service_tests::Pool,
     runtime: Option<tokio::runtime::Runtime>,
     flow_task: Option<JoinHandle<Result<(), ordonnanz_client_core::netstack::NetstackError>>>,
     watcher: Option<JoinHandle<()>>,
     observer_task: Option<JoinHandle<()>>,
+    dns_selection_task: Option<JoinHandle<()>>,
     resolver: Option<LocalResolver>,
     upstream: Option<Arc<dyn ordonnanz_dns::Upstream + Send + Sync>>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     flow_failure: Arc<Mutex<Option<String>>>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     permit_server: SocketAddr,
+    #[cfg(target_os = "macos")]
+    startup_dns_warning: Arc<Mutex<Option<ordonnanz_control::daemon::StartupDnsWarning>>>,
+    #[cfg(target_os = "macos")]
+    dns_check_task: Option<JoinHandle<()>>,
 }
 
 impl<P: SessionPlatform> RunningTunnel<P> {
+    pub(crate) fn service_tests(
+        &self,
+    ) -> Option<(tokio::runtime::Handle, crate::control::service_tests::Pool)> {
+        Some((
+            self.runtime.as_ref()?.handle().clone(),
+            self.service_tests.clone(),
+        ))
+    }
+    pub(crate) fn domain_routes(&self) -> &crate::tun_routing::downloads::Advisor {
+        &self.routes.downloads
+    }
+
+    pub(crate) fn download_status(
+        &self,
+        choice: Option<ordonnanz_control::daemon::DownloadChoice>,
+        session: &str,
+    ) -> Result<serde_json::Value, ordonnanz_control::daemon::DaemonError> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| ordonnanz_control::daemon::DaemonError::invalid("Tunnel stopped"))?;
+        self.routes
+            .download_status(choice, session, runtime.handle())
+    }
+
+    /// Change the transition guard before tearing down the current tunnel or after bring-up.
+    pub(crate) fn set_profile_switch_guard(&self, enabled: bool) -> Result<()> {
+        self.platform.set_profile_switch_guard(enabled)
+    }
+
     /// A finished packet task cannot carry traffic, including after a panic or cancellation.
     #[cfg(target_os = "windows")]
     pub(crate) fn packet_loop_stopped(&self) -> bool {
@@ -254,6 +355,11 @@ impl<P: SessionPlatform> RunningTunnel<P> {
         self.permit_server
     }
 
+    /// Socket binding for an explicitly requested direct profile test.
+    pub(crate) fn direct_test_egress(&self) -> Option<Arc<dyn crate::tun_routing::DirectEgress>> {
+        self.platform.direct_egress()
+    }
+
     /// The active platform DNS upstream, used by the control DNS test query so the query
     /// follows the same local/remote split path as live TUN traffic.
     #[allow(dead_code)]
@@ -261,8 +367,29 @@ impl<P: SessionPlatform> RunningTunnel<P> {
         self.upstream.clone()
     }
 
+    /// Advisory DNS finding from the background startup check.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn startup_dns_warning(
+        &self,
+    ) -> Option<ordonnanz_control::daemon::StartupDnsWarning> {
+        self.startup_dns_warning
+            .lock()
+            .ok()
+            .and_then(|warning| *warning)
+    }
+
     /// Tear the tunnel down, abort its tasks and restore machine state through the platform.
-    pub(crate) fn stop(mut self) {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn stop(self) {
+        let _ = self.stop_checked();
+    }
+
+    /// Stop the session and report whether platform cleanup succeeded.
+    pub(crate) fn stop_checked(mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(handle) = self.dns_check_task.take() {
+            handle.abort();
+        }
         if let Some(handle) = self.flow_task.take() {
             handle.abort();
         }
@@ -272,11 +399,15 @@ impl<P: SessionPlatform> RunningTunnel<P> {
         if let Some(handle) = self.observer_task.take() {
             handle.abort();
         }
-        self.platform.teardown();
+        if let Some(handle) = self.dns_selection_task.take() {
+            handle.abort();
+        }
+        let cleanup = self.platform.teardown_checked();
         self.resolver.take();
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+        cleanup
     }
 }
 
@@ -294,8 +425,14 @@ pub(crate) fn start_session<P: SessionPlatform>(
         .profile
         .clone()
         .context("serve tunnel mode requires a profile file")?;
+    #[cfg(target_os = "macos")]
+    let report_dns_health = options.prepared.is_some();
     let PreparedSession {
         report: progress,
+        automatic_reconnect,
+        switch_endpoints,
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        reconnect_endpoints,
         #[cfg(target_os = "macos")]
         dns_timeout,
         netstack,
@@ -320,6 +457,7 @@ pub(crate) fn start_session<P: SessionPlatform>(
                 options.rule_sets_dir.as_deref(),
                 &options.dns_preferences,
                 false,
+                options.private_direct,
             )?;
             let runtime = Arc::new(runtime_from_parts(
                 router,
@@ -330,6 +468,10 @@ pub(crate) fn start_session<P: SessionPlatform>(
             )?);
             PreparedSession {
                 report: Box::new(|_| {}),
+                automatic_reconnect: false,
+                switch_endpoints: None,
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                reconnect_endpoints: None,
                 #[cfg(target_os = "macos")]
                 dns_timeout: Duration::from_secs(args.probe_timeout_secs.max(1)),
                 netstack: NetstackConfig::default(),
@@ -348,7 +490,81 @@ pub(crate) fn start_session<P: SessionPlatform>(
         bail!("this tunnel driver cannot activate the profile's outbound routing");
     }
     progress("server");
-    let endpoints = TunnelEndpoints::resolve(&snapshot, &outbound_tag, args.server.as_deref())?;
+    let resolve_endpoints = |resolve: &mut dyn FnMut(&OutboundConfig) -> Result<SocketAddr>| {
+        TunnelEndpoints::resolve(&snapshot, &outbound_tag, args.server.as_deref(), resolve)
+    };
+    #[cfg(target_os = "linux")]
+    let resolve_current = || {
+        if options.kill_switch {
+            if let Some(previous) = &reconnect_endpoints {
+                resolve_endpoints(&mut |config| {
+                    previous
+                        .get(&(config.server().to_owned(), config.port()))
+                        .copied()
+                        .context("The saved VPN endpoint is unavailable")
+                })
+            } else {
+                let needs_dns = snapshot.outbounds().any(|(_, config)| {
+                    config
+                        .server()
+                        .trim()
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_err()
+                });
+                crate::driver::with_guarded_endpoint_dns(args, needs_dns, |resolvers| {
+                    resolve_endpoints(&mut |config| {
+                        crate::driver::resolve_guarded_endpoint(
+                            config,
+                            resolvers,
+                            options.stop.as_ref(),
+                        )
+                    })
+                })
+            }
+        } else {
+            resolve_endpoints(&mut resolve_outbound_server)
+        }
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let resolve_current = || {
+        if options.kill_switch {
+            if let Some(previous) = &reconnect_endpoints {
+                resolve_endpoints(&mut |config| {
+                    previous
+                        .get(&(config.server().to_owned(), config.port()))
+                        .copied()
+                        .context("The saved VPN endpoint is unavailable")
+                })
+            } else {
+                #[cfg(target_os = "macos")]
+                use crate::driver_macos::with_guarded_endpoint_dns;
+                #[cfg(target_os = "windows")]
+                use crate::driver_windows::with_guarded_endpoint_dns;
+                with_guarded_endpoint_dns(args, resolve_endpoints, options.stop.as_ref())
+            }
+        } else {
+            resolve_endpoints(&mut resolve_outbound_server)
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let resolve_current = || resolve_endpoints(&mut resolve_outbound_server);
+    let endpoints = if let Some(resolved) = &switch_endpoints {
+        resolve_endpoints(&mut |config| {
+            resolved
+                .get(&(config.server().to_owned(), config.port()))
+                .copied()
+                .context("The protected switch has no address for this server")
+        })
+    } else {
+        resolve_current()
+    };
+    let endpoints = endpoints.map_err(|error| {
+        if automatic_reconnect && error.is::<std::io::Error>() {
+            return ReconnectNetworkPending::EndpointDns.into();
+        }
+        error
+    })?;
     let permit_server = endpoints
         .addresses
         .get(outbound_tag.as_str())
@@ -368,8 +584,34 @@ pub(crate) fn start_session<P: SessionPlatform>(
         .enable_all()
         .build()
         .context("cannot start the tunnel runtime")?;
+    #[cfg(windows)]
+    let executable = std::env::current_exe()?.with_file_name("ordonnanzd.exe");
+    #[cfg(windows)]
+    let (initial, installed_version) = runtime
+        .block_on(crate::update_worker::Worker::initial(&executable))
+        .context("cannot start the installed transport core")?;
     #[cfg(not(target_os = "macos"))]
     let dns_timeout = Duration::from_secs(args.probe_timeout_secs.max(5));
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let guarded_reconnect =
+        automatic_reconnect && (options.kill_switch || switch_endpoints.is_some());
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let guarded_reconnect = false;
+    if automatic_reconnect && !guarded_reconnect {
+        progress("server");
+        let mut physical = outbound.clone();
+        physical.set_mark(None);
+        let endpoint = check_transport_endpoint(
+            permit_server,
+            Some(&physical),
+            dns_timeout.min(Duration::from_secs(5)),
+        );
+        match runtime.block_on(until_stopped(options.stop.clone(), endpoint)) {
+            None => bail!("Connection cancelled"),
+            Some(Ok(())) if platform.fault().is_none() => {}
+            Some(_) => return Err(ReconnectNetworkPending::EndpointTransport.into()),
+        }
+    }
     progress("resolver");
     let session_dns = match platform.prepare_dns(
         args,
@@ -381,8 +623,9 @@ pub(crate) fn start_session<P: SessionPlatform>(
     ) {
         Ok(dns) => dns,
         Err(error) => {
-            platform.teardown();
+            let cleanup = platform.teardown_checked();
             runtime.shutdown_background();
+            cleanup.context(TunnelCleanupPending)?;
             return Err(error);
         }
     };
@@ -391,14 +634,15 @@ pub(crate) fn start_session<P: SessionPlatform>(
         .as_ref()
         .is_some_and(|stop| stop.has_changed().unwrap_or(true))
     {
-        platform.teardown();
+        let cleanup = platform.teardown_checked();
         runtime.shutdown_background();
+        cleanup.context(TunnelCleanupPending)?;
         bail!("Connection cancelled");
     }
     let domain_cache = Arc::new(DomainCache::default());
     let cache_for_resolver = Arc::clone(&domain_cache);
     let resolution_observer: ResolutionObserver = Arc::new(move |domain, answers| {
-        cache_for_resolver.record(domain, answers);
+        cache_for_resolver.record_resolution(domain, answers);
     });
     let entered = runtime.enter();
     let control_upstream = Arc::clone(&session_dns.upstream);
@@ -407,8 +651,9 @@ pub(crate) fn start_session<P: SessionPlatform>(
             Ok(resolver) => resolver,
             Err(error) => {
                 drop(entered);
-                platform.teardown();
+                let cleanup = platform.teardown_checked();
                 runtime.shutdown_background();
+                cleanup.context(TunnelCleanupPending)?;
                 return Err(error.context("cannot bind the local DNS resolver"));
             }
         };
@@ -424,17 +669,19 @@ pub(crate) fn start_session<P: SessionPlatform>(
     ) {
         Ok(tun) => tun,
         Err(error) => {
-            platform.teardown();
+            let cleanup = platform.teardown_checked();
             drop(resolver);
             runtime.shutdown_background();
+            cleanup.context(TunnelCleanupPending)?;
             return Err(error);
         }
     };
     if let Err(error) = platform.post_bring_up(args, &tun) {
-        platform.teardown();
+        let cleanup = platform.teardown_checked();
         drop(tun);
         drop(resolver);
         runtime.shutdown_background();
+        cleanup.context(TunnelCleanupPending)?;
         return Err(error);
     }
     let direct_egress = platform.direct_egress();
@@ -445,8 +692,13 @@ pub(crate) fn start_session<P: SessionPlatform>(
     let watcher_rule_sets = options.rule_sets_dir.clone();
     let watcher_dns_preferences = options.dns_preferences.clone();
     let observer = options.observer.clone();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let mut update = None;
+    let routes = Arc::new(RoutedFlowDialer::new(
+        Arc::clone(&runtime_state),
+        Arc::clone(&domain_cache),
+        direct_egress.clone(),
+    ));
     let (mut flow_task, watcher) = runtime.block_on(async {
         let watcher = spawn_profile_watcher_with_options(
             Arc::clone(&runtime_state),
@@ -457,18 +709,26 @@ pub(crate) fn start_session<P: SessionPlatform>(
             watcher_rule_sets,
             watcher_dns_preferences,
         );
-        let worker = Arc::new(RoutedFlowDialer::new(
-            Arc::clone(&runtime_state),
-            Arc::clone(&domain_cache),
-            direct_egress,
-        ));
+        let worker = routes.clone();
+        // The coordinator must retain only the routing template. Holding a second
+        // reference to the initial worker here would prevent retirement forever.
+        #[cfg(windows)]
+        let dialer = Arc::new(FlowHandoff::new(Arc::new(worker.generation(initial))));
+        #[cfg(not(windows))]
         let dialer = Arc::new(FlowHandoff::new(worker.clone()));
+        #[cfg(windows)]
+        let candidate = Some((executable, installed_version));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let (Some(canary), Ok(executable)) = (args.probe_canary, std::env::current_exe()) {
+        let candidate = std::env::current_exe()
+            .ok()
+            .map(|path| (path, env!("CARGO_PKG_VERSION").to_owned()));
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let (Some(canary), Some((executable, version))) = (args.probe_canary, candidate) {
             update = Some(crate::update_worker::Coordinator::new(
                 dialer.clone(),
                 worker,
                 executable,
+                version,
                 canary,
                 outbound.clone(),
             ));
@@ -514,13 +774,29 @@ pub(crate) fn start_session<P: SessionPlatform>(
     ));
     let probe_mode = P::probe_mode();
     let checks = async {
+        if guarded_reconnect {
+            progress("server");
+            check_transport_endpoint(permit_server, Some(&outbound), dns_timeout)
+                .await
+                .map_err(|_| ReconnectNetworkPending::EndpointTransport)?;
+        }
         match probe_mode {
-            SessionProbeMode::CollectAndStrict => {
+            SessionProbeMode::CollectAndStrict { use_local_dns } => {
                 progress("probes");
-                Ok(collect_probes(args, Some(&outbound)).await)
+                Ok(collect_probes(
+                    args,
+                    Some(&outbound),
+                    use_local_dns.then_some(redirect_port),
+                )
+                .await)
             }
             SessionProbeMode::CheckResolver => {
                 progress("readiness");
+                #[cfg(target_os = "macos")]
+                if report_dns_health {
+                    check_transport_endpoint(permit_server, Some(&outbound), dns_timeout).await?;
+                    return Ok(ProbeEvidence::default());
+                }
                 check_tun_ready(
                     permit_server,
                     Some(&outbound),
@@ -555,11 +831,12 @@ pub(crate) fn start_session<P: SessionPlatform>(
                 .iter()
                 .map(|result| result.invariant.id())
                 .collect();
-            let strict = probe_mode == SessionProbeMode::CollectAndStrict;
+            let strict = matches!(probe_mode, SessionProbeMode::CollectAndStrict { .. });
             if !failed.is_empty() || (strict && !inconclusive.is_empty()) {
                 Err(anyhow::Error::new(SessionProbeFailure {
                     failed,
                     inconclusive,
+                    canary_failure: evidence.canary_failure,
                     strict,
                 }))
             } else {
@@ -571,24 +848,162 @@ pub(crate) fn start_session<P: SessionPlatform>(
         flow_task.abort();
         watcher.abort();
         observer_task.abort();
-        platform.teardown();
+        let cleanup = platform.teardown_checked();
         drop(resolver);
         runtime.shutdown_background();
+        cleanup.context(TunnelCleanupPending)?;
         return Err(error);
     }
+    let dns_selection_task = runtime.spawn(measure_automatic_dns(
+        Arc::clone(&runtime_state),
+        Arc::clone(&control_upstream),
+        Arc::new(OutboundDnsUpstream::new(
+            outbound.clone(),
+            dns_timeout,
+            runtime.handle().clone(),
+        )),
+        direct_egress.filter(|_| options.dns_preferences.local == "auto" && !options.kill_switch),
+        outbound.requires_hybrid_key_exchange(),
+    ));
+    #[cfg(target_os = "macos")]
+    let startup_dns_warning = Arc::new(Mutex::new(None));
+    #[cfg(target_os = "macos")]
+    let dns_check_task = report_dns_health.then(|| {
+        let warning = Arc::clone(&startup_dns_warning);
+        let upstream = Arc::clone(&control_upstream);
+        let canary = args.canary_domain.clone();
+        runtime.spawn(async move {
+            let result = crate::startup_dns::inspect_startup_dns(
+                &runtime_state,
+                &dns,
+                upstream,
+                redirect_port,
+                &canary,
+                dns_timeout,
+            )
+            .await;
+            if let Ok(mut warning) = warning.lock() {
+                *warning = result;
+            }
+        })
+    });
     Ok(RunningTunnel {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         update,
         platform,
+        routes,
+        service_tests: Default::default(),
         runtime: Some(runtime),
         flow_task: Some(flow_task),
         watcher: Some(watcher),
         observer_task: Some(observer_task),
+        dns_selection_task: Some(dns_selection_task),
         resolver: Some(resolver),
         upstream: Some(control_upstream),
+        #[cfg(target_os = "macos")]
+        startup_dns_warning,
+        #[cfg(target_os = "macos")]
+        dns_check_task,
         flow_failure,
         permit_server,
     })
+}
+
+/// Measure fixed test questions on each resolver's path after tunnel startup.
+async fn measure_automatic_dns(
+    runtime: Arc<Runtime>,
+    local_upstream: Arc<dyn ordonnanz_dns::Upstream + Send + Sync>,
+    vpn_upstream: Arc<dyn ordonnanz_dns::Upstream + Send + Sync>,
+    country_egress: Option<Arc<dyn DirectEgress>>,
+    require_hybrid: bool,
+) {
+    loop {
+        let snapshot = runtime.snapshot();
+        let generation = snapshot.generation();
+        let pipeline = snapshot.dns_pipeline();
+        let mut probes = tokio::task::JoinSet::new();
+        // Measure the connected VPN even if the profile routes or rejects the test name
+        // differently. The pinned outbound used here belongs to this TUN session.
+        for server in pipeline.automatic_servers(None).filter(|server| {
+            ordonnanz_dns::server_path_label(server, ordonnanz_dns::RouteDisposition::Proxy)
+                == "tunnel"
+        }) {
+            spawn_dns_probe(
+                &mut probes,
+                server.clone(),
+                Arc::clone(&vpn_upstream),
+                generation,
+            );
+        }
+
+        let country = match country_egress
+            .as_ref()
+            .filter(|_| pipeline.needs_local_country_lookup())
+        {
+            Some(egress) => {
+                crate::dns_region::direct_country(Arc::clone(egress), require_hybrid).await
+            }
+            None => None,
+        };
+        if generation == runtime.snapshot().generation() {
+            for server in pipeline
+                .automatic_servers(country.as_deref())
+                .filter(|server| {
+                    ordonnanz_dns::server_path_label(server, ordonnanz_dns::RouteDisposition::Proxy)
+                        == "local"
+                })
+            {
+                spawn_dns_probe(
+                    &mut probes,
+                    server.clone(),
+                    Arc::clone(&local_upstream),
+                    generation,
+                );
+            }
+        }
+        let mut results = std::collections::HashMap::new();
+        while let Some(reply) = probes.join_next().await {
+            if let Ok((tag, elapsed)) = reply {
+                results.insert(tag, elapsed);
+            }
+        }
+        pipeline.record_probe_times(results, country);
+        // Refresh on policy reload, or periodically on the same connection.
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if runtime.snapshot().generation() != generation {
+                break;
+            }
+        }
+    }
+}
+
+fn spawn_dns_probe(
+    probes: &mut tokio::task::JoinSet<(String, Option<Duration>)>,
+    server: ordonnanz_dns::Server,
+    upstream: Arc<dyn ordonnanz_dns::Upstream + Send + Sync>,
+    generation: u64,
+) {
+    use ordonnanz_dns::{Question, RecordType};
+
+    probes.spawn_blocking(move || {
+        let question = Question {
+            name: "example.com".to_string(),
+            qtype: RecordType::A,
+        };
+        let started = std::time::Instant::now();
+        let elapsed = upstream
+            .query_at_generation(&server, &question, generation)
+            .ok()
+            .filter(|answer| {
+                answer
+                    .addresses
+                    .iter()
+                    .any(|ip| ip.is_ipv4() && crate::control::is_public_ip(*ip))
+            })
+            .map(|_| started.elapsed());
+        (server.tag, elapsed)
+    });
 }
 
 /// Build the common invariant snapshot from shared evidence and platform facts.
@@ -634,11 +1049,12 @@ impl<'a> TunnelEndpoints<'a> {
         snapshot: &'a RuntimeSnapshot,
         primary_tag: &str,
         server_override: Option<&str>,
+        mut resolve: impl FnMut(&OutboundConfig) -> Result<SocketAddr>,
     ) -> Result<Self> {
         let primary_config = snapshot
             .outbound(primary_tag)
             .context("primary transport is missing from the profile")?;
-        let primary = resolve_outbound_server(primary_config)?;
+        let primary = resolve(primary_config)?;
         if let Some(raw) = server_override {
             if resolve_endpoint(raw)? != primary {
                 bail!("--server does not match the profile outbound endpoint");
@@ -652,7 +1068,7 @@ impl<'a> TunnelEndpoints<'a> {
             let endpoint = match resolved.entry((config.server(), config.port())) {
                 std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    *entry.insert(resolve_outbound_server(config)?)
+                    *entry.insert(resolve(config)?)
                 }
             };
             addresses.insert(tag, endpoint);
@@ -685,6 +1101,75 @@ pub(crate) fn transport_permit_rules(servers: &BTreeSet<SocketAddr>) -> Vec<Stri
             })
         })
         .collect()
+}
+
+/// Resolve an endpoint through a physical DNS socket whose firewall permit is scoped to
+/// the bound port, resolver, and lifetime of the query.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn with_scoped_endpoint_dns<T>(
+    resolve: impl FnOnce(&mut dyn FnMut(&OutboundConfig) -> Result<SocketAddr>) -> Result<T>,
+    stop: Option<&tokio::sync::watch::Receiver<()>>,
+    default_route_interface: impl FnOnce() -> std::io::Result<String>,
+    system_dns_servers: impl FnOnce() -> std::io::Result<Vec<std::net::IpAddr>>,
+    bind: impl Fn(&std::net::UdpSocket, &str, SocketAddr) -> std::io::Result<()>,
+    mut permit: impl FnMut(u16, SocketAddr, bool) -> Result<()>,
+) -> Result<T> {
+    use ordonnanz_client_core::dns_server::UdpUpstream;
+    use ordonnanz_dns::{Question, RecordType};
+    use std::net::UdpSocket;
+
+    let physical =
+        default_route_interface().context("no physical interface for VPN endpoint DNS")?;
+    let servers: Vec<_> = system_dns_servers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+        .take(4)
+        .collect();
+    let upstream = UdpUpstream::new(Duration::from_secs(1), None);
+
+    resolve(&mut |config| {
+        let host = config.server().trim();
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse() {
+            return Ok(SocketAddr::new(ip, config.port()));
+        }
+        for server in &servers {
+            let address = SocketAddr::new(*server, 53);
+            for qtype in [RecordType::A, RecordType::Aaaa] {
+                if stop.is_some_and(|stop| stop.has_changed().unwrap_or(true)) {
+                    bail!("Connection cancelled");
+                }
+                let socket = UdpSocket::bind(if address.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                })?;
+                let source_port = socket.local_addr()?.port();
+                bind(&socket, &physical, address)?;
+                permit(source_port, address, true)?;
+                let answer = upstream.query_bound(
+                    &socket,
+                    address,
+                    &Question {
+                        name: host.into(),
+                        qtype,
+                    },
+                );
+                permit(source_port, address, false)?;
+                if let Ok(answer) = answer {
+                    if let Some(ip) = answer
+                        .addresses
+                        .into_iter()
+                        .find(|ip| !ip.is_loopback() && !ip.is_multicast() && !ip.is_unspecified())
+                    {
+                        return Ok(SocketAddr::new(ip, config.port()));
+                    }
+                }
+            }
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context("Could not resolve the VPN server through the physical DNS resolver while the kill switch is on. Check system DNS or use the server IP.")
+    })
 }
 
 /// Resolve the explicit server endpoint for a standalone tunnel probe.
@@ -722,6 +1207,7 @@ mod endpoint_tests {
                 (
                     tag.to_string(),
                     OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+                        udp_mode: Default::default(),
                         server: server.to_string(),
                         port: *port,
                         uuid: "00000000-0000-4000-8000-000000000001".to_string(),
@@ -749,8 +1235,13 @@ mod endpoint_tests {
             ("ipv6", "2001:db8::1", 443),
         ]);
         let snapshot = runtime.snapshot();
-        let plan = TunnelEndpoints::resolve(&snapshot, "primary", Some("192.0.2.10:443"))
-            .expect("endpoint plan");
+        let plan = TunnelEndpoints::resolve(
+            &snapshot,
+            "primary",
+            Some("192.0.2.10:443"),
+            resolve_outbound_server,
+        )
+        .expect("endpoint plan");
 
         assert_eq!(plan.addresses.len(), 4);
         assert_eq!(plan.addresses["same"], plan.addresses["primary"]);
@@ -776,8 +1267,13 @@ mod endpoint_tests {
         let runtime = runtime(&[("primary", "192.0.2.10", 443)]);
         let snapshot = runtime.snapshot();
 
-        let error = TunnelEndpoints::resolve(&snapshot, "primary", Some("192.0.2.10:8443"))
-            .expect_err("mismatched override");
+        let error = TunnelEndpoints::resolve(
+            &snapshot,
+            "primary",
+            Some("192.0.2.10:8443"),
+            resolve_outbound_server,
+        )
+        .expect_err("mismatched override");
         assert!(error.to_string().contains("--server does not match"));
     }
 
@@ -786,8 +1282,12 @@ mod endpoint_tests {
         let runtime = runtime(&[("primary", "192.0.2.10", 443), ("incomplete", "", 0)]);
         let snapshot = runtime.snapshot();
 
-        assert!(TunnelEndpoints::resolve(&snapshot, "primary", None).is_err());
-        assert!(TunnelEndpoints::resolve(&snapshot, "missing", None).is_err());
+        assert!(
+            TunnelEndpoints::resolve(&snapshot, "primary", None, resolve_outbound_server).is_err()
+        );
+        assert!(
+            TunnelEndpoints::resolve(&snapshot, "missing", None, resolve_outbound_server).is_err()
+        );
     }
 }
 
@@ -853,9 +1353,15 @@ pub(crate) async fn check_transport_endpoint(
                 .await
                 .context("VPN server did not complete a verified QUIC handshake")?;
         } else {
-            tokio::net::TcpStream::connect(address)
-                .await
-                .context("VPN server did not accept a TCP connection")?;
+            ordonnanz_transport::dial(
+                address,
+                ordonnanz_transport::TcpOptions {
+                    mark: outbound.and_then(OutboundConfig::mark),
+                    ..ordonnanz_transport::TcpOptions::default()
+                },
+            )
+            .await
+            .context("VPN server did not accept a TCP connection")?;
         }
         Ok(())
     })
@@ -903,14 +1409,67 @@ async fn until_stopped<T>(
     }
 }
 
+const TUN_CANARY_BYTES: usize = 1400;
+const WINDOWS_CANARY_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+fn canary_failure(kind: ErrorKind) -> (&'static str, bool) {
+    match kind {
+        ErrorKind::TimedOut => ("timed out waiting for the echo", true),
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe => {
+            ("TCP connection closed during the exchange", true)
+        }
+        ErrorKind::UnexpectedEof => ("TCP connection closed before the full echo arrived", true),
+        ErrorKind::ConnectionRefused => ("TCP connection refused", true),
+        ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => {
+            ("TCP echo target unreachable", true)
+        }
+        ErrorKind::InvalidData => ("reply did not match the probe payload", false),
+        _ => ("TCP socket error during the exchange", false),
+    }
+}
+
+async fn verify_windows_canary(
+    server: SocketAddr,
+    timeout: Duration,
+) -> Result<usize, &'static str> {
+    let exchange = async {
+        match canary_transfer_async(server, TUN_CANARY_BYTES).await {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => {
+                let (reason, retry) = canary_failure(error.kind());
+                if !retry {
+                    return Err(reason);
+                }
+                tokio::time::sleep(WINDOWS_CANARY_RETRY_DELAY).await;
+                canary_transfer_async(server, TUN_CANARY_BYTES)
+                    .await
+                    .map_err(|error| canary_failure(error.kind()).0)
+            }
+        }
+    };
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .unwrap_or(Err("timed out during the TCP echo exchange"))
+}
+
 /// Collect DNS, STUN and canary probes concurrently with one shared timeout window.
 pub(crate) async fn collect_probes(
     args: &UpArgs,
     outbound: Option<&OutboundConfig>,
+    local_dns_port: Option<u16>,
 ) -> ProbeEvidence {
     let timeout = Duration::from_secs(args.probe_timeout_secs);
 
     let dns_probe = async {
+        if let Some(port) = local_dns_port {
+            return match check_local_dns(port, &args.canary_domain, timeout).await {
+                Ok(()) => Some(Ipv4Addr::LOCALHOST.into()),
+                Err(error) => {
+                    eprintln!("ordonnanzd: captured DNS probe failed: {error}");
+                    None
+                }
+            };
+        }
         match args.probe_dns {
             Some(server) => {
                 let domain = args.canary_domain.clone();
@@ -966,40 +1525,106 @@ pub(crate) async fn collect_probes(
 
     let canary_probe = async {
         match args.probe_canary {
-            Some(server) => {
-                match tokio::task::spawn_blocking(move || canary_transfer(server, 1400, timeout))
-                    .await
-                {
-                    Ok(Ok(bytes)) => {
+            Some(server) if cfg!(windows) && local_dns_port.is_some() => {
+                match verify_windows_canary(server, timeout).await {
+                    Ok(bytes) => {
                         println!("ordonnanzd: canary echoed {bytes} bytes");
-                        true
+                        (true, None)
                     }
-                    Ok(Err(error)) => {
-                        eprintln!("ordonnanzd: canary probe failed: {error}");
-                        false
-                    }
-                    Err(error) => {
-                        eprintln!("ordonnanzd: canary probe task failed: {error}");
-                        false
+                    Err(reason) => {
+                        eprintln!("ordonnanzd: canary probe failed: {reason}");
+                        (false, Some(reason))
                     }
                 }
             }
-            None => false,
+            Some(server) => {
+                match tokio::task::spawn_blocking(move || {
+                    canary_transfer(server, TUN_CANARY_BYTES, timeout)
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => {
+                        println!("ordonnanzd: canary echoed {bytes} bytes");
+                        (true, None)
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("ordonnanzd: canary probe failed: {error}");
+                        (false, None)
+                    }
+                    Err(error) => {
+                        eprintln!("ordonnanzd: canary probe task failed: {error}");
+                        (false, None)
+                    }
+                }
+            }
+            None => (false, None),
         }
     };
 
-    let (resolver, stun_observed, canary_verified) =
+    let (resolver, stun_observed, (canary_verified, canary_failure)) =
         tokio::join!(dns_probe, stun_probe, canary_probe);
     ProbeEvidence {
         resolver,
         stun_observed,
         canary_verified,
+        canary_failure,
     }
 }
 
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn windows_canary_retries_when_the_first_connection_closes_early() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut payload = [0; TUN_CANARY_BYTES];
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.read_exact(&mut payload).await.unwrap();
+            first.shutdown().await.unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            second.read_exact(&mut payload).await.unwrap();
+            second.write_all(&payload).await.unwrap();
+        });
+
+        assert_eq!(
+            verify_windows_canary(address, Duration::from_secs(2)).await,
+            Ok(TUN_CANARY_BYTES)
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn windows_canary_reports_a_mismatched_echo() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut payload = [0; TUN_CANARY_BYTES];
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_exact(&mut payload).await.unwrap();
+            payload[0] ^= 1;
+            stream.write_all(&payload).await.unwrap();
+        });
+
+        let failure = verify_windows_canary(address, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        let summary = SessionProbeFailure {
+            failed: vec![],
+            inconclusive: vec!["LI-13"],
+            canary_failure: Some(failure),
+            strict: true,
+        };
+        assert!(summary.to_string().ends_with(
+            "inconclusive invariants: [LI-13]; torn down; LI-13 TCP echo: reply did not match the probe payload"
+        ));
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn packet_loop_exit_interrupts_pending_checks() {

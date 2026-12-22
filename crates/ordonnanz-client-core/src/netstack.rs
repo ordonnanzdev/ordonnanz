@@ -7,7 +7,8 @@
 //! each smoltcp socket to the outbound byte stream: upload bytes go to the dialer, remote
 //! EOF maps to the outbound writer shutdown (half-close), outbound read EOF maps to a TCP
 //! FIN, and dial/IO failures abort the TCP connection. Every flow is accounted in the
-//! [`FlowTable`] and reported in [`FlowSummary`] when reaped.
+//! [`FlowTable`]. The packet loop reports closed flows to its observer, and standalone
+//! terminators expose the accounting through [`FlowSummary`].
 //!
 //! UDP packets are relayed by [`DatagramTerminator`] through a bounded association per
 //! five-tuple; replies are rebuilt as checksummed IPv4 or IPv6 UDP packets.
@@ -22,19 +23,23 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ordonnanz_core::priority::{PriorityOrder, PriorityStrength, TunPriority};
 use ordonnanz_core::{FlowId, Host, Target};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::connector::{OutboundConfig, connect_outbound, connect_outbound_udp};
+use crate::connector::{OutboundConfig, connect_outbound_udp, connect_pooled};
 use crate::datagrams::{DatagramHalves, DatagramTerminator};
-use crate::flows::{FlowKey, FlowTable, Transport};
+use crate::flows::{
+    AppFocus, ArrivalVariation, DownloadPace, FlowKey, FlowTable, FocusSignal, ReplyClass,
+    Transport,
+};
 #[cfg(test)]
 use crate::outbound::VlessOutboundConfig;
 use crate::outbound::{OutboundError, OutboundIo};
@@ -101,6 +106,11 @@ pub struct FlowRouteInfo {
 
 /// A pluggable outbound dialer for terminated TCP and UDP flows.
 pub trait FlowDialer: Send + Sync {
+    /// Optional local DNS hint for scheduling. Never resolve a name on this path.
+    fn cached_domain(&self, _ip: std::net::IpAddr) -> Option<String> {
+        None
+    }
+
     /// Dial `target` and return a bidirectional byte stream.
     fn dial(
         &self,
@@ -151,25 +161,40 @@ pub trait FlowDialer: Send + Sync {
 /// The outbound dialer for a single validated profile connector.
 #[derive(Debug, Clone)]
 pub struct ProfileDialer {
+    pool: crate::outbound::XhttpPool,
     config: OutboundConfig,
+    domains: Option<Arc<crate::domain_cache::DomainCache>>,
 }
 
 impl ProfileDialer {
     /// Build a dialer from a parsed outbound configuration.
     pub fn new(config: impl Into<OutboundConfig>) -> Self {
         Self {
+            pool: Default::default(),
             config: config.into(),
+            domains: None,
         }
+    }
+
+    /// Use the session resolver's observations for scheduling only.
+    pub fn with_domains(mut self, domains: Arc<crate::domain_cache::DomainCache>) -> Self {
+        self.domains = Some(domains);
+        self
     }
 }
 
 impl FlowDialer for ProfileDialer {
+    fn cached_domain(&self, ip: IpAddr) -> Option<String> {
+        self.domains.as_ref()?.scheduling_hint(ip)
+    }
+
     fn dial(
         &self,
         target: Target,
     ) -> BoxFuture<'static, Result<Box<dyn OutboundIo>, OutboundError>> {
         let config = self.config.clone();
-        Box::pin(async move { connect_outbound(&config, target).await })
+        let pool = self.pool.clone();
+        Box::pin(async move { connect_pooled(&config, target, &pool, 0, "profile").await })
     }
 
     fn dial_observed(
@@ -228,14 +253,20 @@ pub struct NetstackConfig {
     pub local_prefix_v6: u8,
     /// Interface MTU.
     pub mtu: usize,
-    /// Maximum concurrent TCP flows (and separately UDP flows); excess SYN tuples
-    /// get a reset from smoltcp and excess UDP flows evict the least-recently-seen mapping.
+    /// Normal per-protocol flow budget. TCP bursts use smaller rings.
+    /// Gaming has bounded extra slots. UDP can replace unprotected associations.
     pub max_flows: usize,
     /// Per-socket receive and transmit ring size.
     pub tcp_buffer: usize,
-    /// Maximum queued chunks per TCP direction.
+    /// Base queued chunks per direction. Sustained downloads may borrow extra slots.
     pub tcp_queue_chunks: usize,
-    /// Periodic TUN wakeup interval. Incoming packets also trigger a poll.
+    /// Adjust burst capacity and segment detection using observed inter-arrival variation.
+    pub adaptive_jitter: bool,
+    /// Shared TCP download overflow budget in MiB. Zero disables borrowing.
+    pub stream_buffer_mib: usize,
+    /// Per-session TUN reply scheduling and transfer order.
+    pub priority: TunPriority,
+    /// Timer interval for TUN maintenance. Incoming packets and ready replies also wake the loop.
     pub poll_interval_ms: u64,
     /// Idle lifetime in seconds before a UDP association is torn down.
     pub udp_idle_secs: u64,
@@ -252,6 +283,9 @@ impl Default for NetstackConfig {
             max_flows: 1024,
             tcp_buffer: DEFAULT_TCP_BUFFER,
             tcp_queue_chunks: CHANNEL_CAPACITY,
+            adaptive_jitter: true,
+            stream_buffer_mib: 4,
+            priority: TunPriority::default(),
             poll_interval_ms: 10,
             udp_idle_secs: 60,
         }
@@ -271,12 +305,138 @@ pub struct FlowSummary {
     pub bytes_down: u64,
 }
 
+/// Admission under pressure is separate from packet scheduling.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Admission {
+    /// No access to extra slots.
+    Ordinary,
+    /// Recognized launchers and chat clients share the first half.
+    Application,
+    /// Priority games may use the entire reserve.
+    Game,
+}
+
+pub(crate) fn reserve_size(base: usize) -> usize {
+    base.div_ceil(32).clamp(2, 32)
+}
+
+impl Admission {
+    pub(crate) fn extra(self, base: usize) -> usize {
+        match self {
+            Self::Ordinary => 0,
+            Self::Application => reserve_size(base) / 2,
+            Self::Game => reserve_size(base),
+        }
+    }
+}
+
+struct PendingOwner {
+    started: std::time::Instant,
+    receiver: tokio::sync::oneshot::Receiver<Admission>,
+    packets: Vec<Vec<u8>>,
+}
+
+/// Keep the first SYN or a small UDP burst while the OS identifies a socket.
+/// No socket buffers, outbound dials or flow records until admission.
+#[derive(Default)]
+pub(crate) struct AdmissionQueue(HashMap<FlowKey, PendingOwner>);
+
+impl AdmissionQueue {
+    pub(crate) fn defer(
+        &mut self,
+        observer: Option<&dyn FlowObserver>,
+        key: &FlowKey,
+        packet: &[u8],
+    ) -> bool {
+        if let Some(waiting) = self.0.get_mut(key) {
+            if key.transport == Transport::Udp && waiting.packets.len() < 4 {
+                waiting.packets.push(packet.to_vec());
+            }
+            return true;
+        }
+        if self.0.len() >= 32 {
+            return false;
+        }
+        let Some(receiver) = observer.and_then(|o| o.admission(key)) else {
+            return false;
+        };
+        self.0.insert(
+            key.clone(),
+            PendingOwner {
+                started: std::time::Instant::now(),
+                receiver,
+                packets: vec![packet.to_vec()],
+            },
+        );
+        true
+    }
+
+    pub(crate) fn ready(&mut self) -> Vec<(FlowKey, Admission, Vec<Vec<u8>>)> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let mut ready = Vec::new();
+        self.0.retain(|key, pending| {
+            if pending.started.elapsed() > Duration::from_millis(250) {
+                return false;
+            }
+            match pending.receiver.try_recv() {
+                Ok(class) => ready.push((key.clone(), class, std::mem::take(&mut pending.packets))),
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Closed) => {}
+            }
+            false
+        });
+        ready
+    }
+
+    pub(crate) fn contains(&self, key: &FlowKey) -> bool {
+        self.0.contains_key(key)
+    }
+}
+
 /// Receives bounded flow lifecycle callbacks for tracing without payload access.
 ///
 /// TCP flow ids are the shared raw `FlowId` values; UDP ids set the high bit so TCP and
 /// UDP spans cannot collide in one flow loop. Callbacks must not block for long or retain
 /// payload data.
 pub trait FlowObserver: Send + Sync {
+    /// Optional application scheduling signal. This never selects an outbound.
+    fn app_focus(&self, _id: u64) -> Option<Arc<FocusSignal>> {
+        None
+    }
+    /// Nonblocking owner lookup for a new tuple when ordinary slots are full.
+    fn admission(&self, _key: &FlowKey) -> Option<tokio::sync::oneshot::Receiver<Admission>> {
+        None
+    }
+    /// Recheck a quiet UDP owner without blocking. The inner value is true for
+    /// the original owner, false for a missing or replaced socket, None on lookup error.
+    fn udp_owner_present(&self, _id: u64) -> Option<tokio::sync::oneshot::Receiver<Option<bool>>> {
+        None
+    }
+    /// Live UDP eviction protection, independent of packet priority.
+    fn udp_protection(
+        &self,
+        _id: u64,
+        _class: Admission,
+    ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+    /// Per-flow ownership signal. None inside the channel means lookup is pending.
+    fn gaming(&self, _id: u64) -> Option<tokio::sync::watch::Receiver<Option<bool>>> {
+        None
+    }
+    /// Optional per-association hint for small, bidirectional chat datagrams.
+    fn interactive_udp(&self, _id: u64) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+    /// Subscribe for route selection only while game mode is enabled.
+    fn game_route(&self, id: u64) -> Option<tokio::sync::watch::Receiver<Option<bool>>> {
+        self.gaming(id)
+    }
+    /// Optional temporary download filter for unambiguous DNS names.
+    fn block_background(&self, _host: &str) -> bool {
+        false
+    }
+
     /// A new flow was admitted.
     fn opened(&self, flow_id: u64, key: &FlowKey);
     /// The outbound dial for an admitted flow completed successfully.
@@ -297,7 +457,11 @@ enum UploadMsg {
 }
 
 enum DownloadMsg {
-    Data(Vec<u8>),
+    Data(
+        Vec<u8>,
+        Option<OwnedSemaphorePermit>,
+        crate::traffic::ResponseWindow,
+    ),
     Finished,
     Failed(String),
 }
@@ -305,11 +469,17 @@ enum DownloadMsg {
 struct FlowEntry {
     id: FlowId,
     socket: SocketHandle,
+    ack_delay: Option<smoltcp::time::Duration>,
     target: Target,
     dial_started: bool,
     upload_tx: Option<mpsc::Sender<UploadMsg>>,
     download_rx: Option<mpsc::Receiver<DownloadMsg>>,
     pending_download: Option<(Vec<u8>, usize)>,
+    gaming: Option<tokio::sync::watch::Receiver<Option<bool>>>,
+    game_batch: bool,
+    focus: Option<Arc<FocusSignal>>,
+    focus_batch: AppFocus,
+    pace: DownloadPace,
     upload_finished: bool,
     upload_finish_sent: bool,
     download_finished: bool,
@@ -402,10 +572,14 @@ pub struct TcpTerminator {
     sockets: SocketSet<'static>,
     flows: HashMap<FlowKey, FlowEntry>,
     table: FlowTable,
-    completed: Vec<FlowSummary>,
+    ordinary_limit: usize,
+    pending: AdmissionQueue,
+    completed: Option<Vec<FlowSummary>>,
     dialer: Arc<dyn FlowDialer>,
     config: NetstackConfig,
     observer: Option<Arc<dyn FlowObserver>>,
+    reply_ready: Option<Arc<Notify>>,
+    download_pool: Arc<Semaphore>,
     started: std::time::Instant,
     shutting_down: bool,
 }
@@ -442,6 +616,16 @@ impl TcpTerminator {
             return Err(NetstackError::InvalidConfig(
                 "TCP queue must hold 1 to 32 chunks and poll interval must be 5 to 20 ms"
                     .to_string(),
+            ));
+        }
+        if !config.priority.is_valid() {
+            return Err(NetstackError::InvalidConfig(
+                "Normal traffic interval must be 1, 2 or 4 packets".to_string(),
+            ));
+        }
+        if !matches!(config.stream_buffer_mib, 0 | 1 | 4 | 8 | 16) {
+            return Err(NetstackError::InvalidConfig(
+                "Stream buffer must be 0, 1, 4, 8 or 16 MiB".to_string(),
             ));
         }
         if config.max_flows == 0 {
@@ -493,20 +677,43 @@ impl TcpTerminator {
             .map_err(|error| NetstackError::Listen(error.to_string()))?;
         iface.set_any_ip(true);
         let sockets = SocketSet::new(Vec::new());
-        let table = FlowTable::new(config.max_flows);
+        // One extra compact connection per four normal flows during bursts.
+        let ordinary_limit = config
+            .max_flows
+            .saturating_add(config.max_flows.div_ceil(4));
+        let table = FlowTable::new(ordinary_limit.saturating_add(reserve_size(config.max_flows)));
         Ok(Self {
             iface,
             device,
             sockets,
             flows: HashMap::new(),
             table,
-            completed: Vec::new(),
+            ordinary_limit,
+            pending: AdmissionQueue::default(),
+            completed: Some(Vec::new()),
             dialer,
+            download_pool: Arc::new(Semaphore::new(
+                config.stream_buffer_mib * 1024 * 1024 / PUMP_CHUNK,
+            )),
             config,
             observer: None,
+            reply_ready: None,
+
             started: std::time::Instant::now(),
             shutting_down: false,
         })
+    }
+
+    fn for_tun(
+        dialer: Arc<dyn FlowDialer>,
+        config: NetstackConfig,
+        reply_ready: Arc<Notify>,
+    ) -> Result<Self, NetstackError> {
+        let mut engine = Self::new(dialer, config)?;
+        engine.reply_ready = Some(reply_ready);
+        // The packet loop runs for the entire connection and reports closures via its observer.
+        engine.completed = None;
+        Ok(engine)
     }
 
     /// Attach a lifecycle observer for tracing; callbacks fire for flows admitted after this.
@@ -522,7 +729,10 @@ impl TcpTerminator {
 
     /// Take the summaries of flows that ended since the last call.
     pub fn take_completed(&mut self) -> Vec<FlowSummary> {
-        std::mem::take(&mut self.completed)
+        self.completed
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Feed one IP packet from the TUN device into the engine.
@@ -546,7 +756,16 @@ impl TcpTerminator {
         if let Some(header) = parse_tcp_header(packet) {
             if header.syn && !header.ack {
                 let key = FlowKey::new(Transport::Tcp, header.client, header.target);
-                if !self.flows.contains_key(&key) && self.flows.len() < self.config.max_flows {
+                if !self.flows.contains_key(&key) {
+                    if self.flows.len() >= self.ordinary_limit || self.pending.contains(&key) {
+                        if self.flows.len() < self.table.capacity()
+                            && packet.len() <= self.config.mtu
+                        {
+                            self.pending.defer(self.observer.as_deref(), &key, packet);
+                        }
+                        // Unidentified peers can retry without resetting any established stream.
+                        return Ok(());
+                    }
                     self.create_listener(&key, header.target)?;
                 }
             }
@@ -556,8 +775,13 @@ impl TcpTerminator {
     }
 
     fn create_listener(&mut self, key: &FlowKey, target: SocketAddr) -> Result<(), NetstackError> {
-        let rx = tcp::SocketBuffer::new(vec![0_u8; self.config.tcp_buffer]);
-        let tx = tcp::SocketBuffer::new(vec![0_u8; self.config.tcp_buffer]);
+        let ring = if self.flows.len() >= self.config.max_flows {
+            self.config.tcp_buffer.min(16 * 1024)
+        } else {
+            self.config.tcp_buffer
+        };
+        let rx = tcp::SocketBuffer::new(vec![0_u8; ring]);
+        let tx = tcp::SocketBuffer::new(vec![0_u8; ring]);
         let mut socket = TcpSocket::new(rx, tx);
         socket.set_nagle_enabled(false);
         socket
@@ -566,6 +790,7 @@ impl TcpTerminator {
                 port: target.port(),
             })
             .map_err(|error| NetstackError::Listen(error.to_string()))?;
+        let ack_delay = socket.ack_delay();
         let handle = self.sockets.add(socket);
         let flow = self.table.get_or_insert(key.clone());
         let host = match target.ip() {
@@ -573,16 +798,29 @@ impl TcpTerminator {
             IpAddr::V6(address) => Host::Ipv6(address),
         };
         let target = Target::new(host, target.port());
+        let gaming = self.observer.as_ref().and_then(|observer| {
+            observer.opened(flow.id.as_u64(), key);
+            observer.gaming(flow.id.as_u64())
+        });
         self.flows.insert(
             key.clone(),
             FlowEntry {
                 id: flow.id,
                 socket: handle,
+                ack_delay,
                 target,
                 dial_started: false,
                 upload_tx: None,
                 download_rx: None,
                 pending_download: None,
+                focus: self
+                    .observer
+                    .as_ref()
+                    .and_then(|o| o.app_focus(flow.id.as_u64())),
+                focus_batch: AppFocus::Standard,
+                game_batch: gaming.as_ref().is_some_and(|rx| *rx.borrow() == Some(true)),
+                gaming,
+                pace: DownloadPace::default(),
                 upload_finished: false,
                 upload_finish_sent: false,
                 download_finished: false,
@@ -593,9 +831,7 @@ impl TcpTerminator {
                 task: None,
             },
         );
-        if let Some(observer) = &self.observer {
-            observer.opened(flow.id.as_u64(), key);
-        }
+
         Ok(())
     }
 
@@ -610,6 +846,17 @@ impl TcpTerminator {
         if self.shutting_down {
             return Vec::new();
         }
+        for (key, class, packets) in self.pending.ready() {
+            let limit = self
+                .ordinary_limit
+                .saturating_add(class.extra(self.config.max_flows));
+            if self.flows.len() < limit
+                && !self.flows.contains_key(&key)
+                && self.create_listener(&key, key.destination).is_ok()
+            {
+                self.device.rx.extend(packets);
+            }
+        }
         let now = SmolInstant::from_millis(now_ms);
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.pump_flows();
@@ -620,19 +867,61 @@ impl TcpTerminator {
         self.device.tx.drain(..).collect()
     }
 
+    fn reply_class(&self, packet: &[u8], now: std::time::Instant) -> ReplyClass {
+        let Some(reply) = parse_tcp_header(packet) else {
+            return ReplyClass::Normal;
+        };
+        let key = FlowKey::new(Transport::Tcp, reply.target, reply.client);
+        self.flows.get(&key).map_or(ReplyClass::Normal, |entry| {
+            if entry.game_batch {
+                ReplyClass::Gaming
+            } else {
+                entry.pace.focused_reply(now, entry.focus_batch)
+            }
+        })
+    }
+
     fn pump_flows(&mut self) {
         let dialer = &self.dialer;
         let observer = &self.observer;
         for (key, flow) in &mut self.flows {
+            flow.focus_batch = flow
+                .focus
+                .as_ref()
+                .map_or(AppFocus::Standard, |hint| hint.get());
+            // Keep every packet of this flow in the same FIFO throughout a poll.
+            if let Some(rx) = &mut flow.gaming {
+                if rx.has_changed().unwrap_or(true) {
+                    flow.game_batch = *rx.borrow_and_update() == Some(true);
+                }
+            }
             let socket = self.sockets.get_mut::<TcpSocket>(flow.socket);
+            let delay = if flow.game_batch {
+                None
+            } else {
+                flow.ack_delay
+            };
+            if socket.ack_delay() != delay {
+                socket.set_ack_delay(delay);
+            }
             let state = socket.state();
             if matches!(state, tcp::State::Listen | tcp::State::SynReceived) {
                 continue;
             }
             if !flow.dial_started {
                 flow.dial_started = true;
+                flow.pace = DownloadPace::new(self.config.adaptive_jitter)
+                    .with_domain(dialer.cached_domain(key.destination.ip()));
                 let (upload_tx, upload_rx) = mpsc::channel(self.config.tcp_queue_chunks);
-                let (download_tx, download_rx) = mpsc::channel(self.config.tcp_queue_chunks);
+                let depth = self.config.tcp_queue_chunks;
+                let capacity = if self.config.stream_buffer_mib == 0 {
+                    depth
+                } else if self.config.adaptive_jitter {
+                    3 * depth
+                } else {
+                    2 * depth
+                };
+                let (download_tx, download_rx) = mpsc::channel(capacity);
                 flow.upload_tx = Some(upload_tx);
                 flow.download_rx = Some(download_rx);
                 let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -649,7 +938,14 @@ impl TcpTerminator {
                 flow.task = Some(handle.spawn(run_outbound(
                     future,
                     upload_rx,
-                    download_tx,
+                    DownloadQueue {
+                        sender: download_tx,
+                        base: depth,
+                        adaptive: self.config.adaptive_jitter,
+                        upload_first: self.config.priority.order.upload_first(),
+                        pool: self.download_pool.clone(),
+                    },
+                    self.reply_ready.clone(),
                     self.observer.clone(),
                     flow.id.as_u64(),
                     key.clone(),
@@ -678,6 +974,7 @@ impl TcpTerminator {
                             break;
                         }
                         chunk.truncate(read);
+                        flow.pace.request(std::time::Instant::now(), read);
                         permit.send(UploadMsg::Data(chunk));
                         let delta = read as u64;
                         flow.bytes_up = flow.bytes_up.saturating_add(delta);
@@ -714,7 +1011,13 @@ impl TcpTerminator {
             while let Some(rx) = flow.download_rx.as_mut() {
                 if flow.pending_download.is_none() {
                     match rx.try_recv() {
-                        Ok(DownloadMsg::Data(chunk)) => flow.pending_download = Some((chunk, 0)),
+                        Ok(DownloadMsg::Data(chunk, credit, limit)) => {
+                            if limit.end > 0 || limit.explicit_type {
+                                flow.pace.response(limit);
+                            }
+                            drop(credit);
+                            flow.pending_download = Some((chunk, 0));
+                        }
                         Ok(DownloadMsg::Finished)
                         | Err(mpsc::error::TryRecvError::Disconnected) => {
                             flow.download_finished = true;
@@ -746,6 +1049,7 @@ impl TcpTerminator {
                     flow.pending_download = None;
                 }
                 let delta = sent as u64;
+                flow.pace.record(std::time::Instant::now(), delta);
                 flow.bytes_down = flow.bytes_down.saturating_add(delta);
                 if let Some(observer) = observer {
                     observer.metered(flow.id.as_u64(), key, 0, delta);
@@ -800,12 +1104,14 @@ impl TcpTerminator {
                     reason,
                 );
             }
-            self.completed.push(FlowSummary {
-                id: flow.id,
-                key,
-                bytes_up: flow.bytes_up,
-                bytes_down: flow.bytes_down,
-            });
+            if let Some(completed) = &mut self.completed {
+                completed.push(FlowSummary {
+                    id: flow.id,
+                    key,
+                    bytes_up: flow.bytes_up,
+                    bytes_down: flow.bytes_down,
+                });
+            }
         }
     }
 
@@ -828,7 +1134,8 @@ impl TcpTerminator {
             }
             let _ = self.sockets.remove(flow.socket);
         }
-        self.table = FlowTable::new(self.config.max_flows);
+        self.pending = AdmissionQueue::default();
+        self.table = FlowTable::new(self.table.capacity());
         self.device.rx.clear();
         self.device.tx.clear();
     }
@@ -880,7 +1187,12 @@ async fn run_flow_loop_inner<D: TunDevice>(
     if tun.mtu() > 0 {
         max_transmission_unit = max_transmission_unit.max(tun.mtu());
     }
-    let mut engine = TcpTerminator::new(Arc::clone(&dialer), config.clone())?;
+    let reply_ready = Arc::new(Notify::new());
+    let mut engine = TcpTerminator::for_tun(
+        Arc::clone(&dialer),
+        config.clone(),
+        Arc::clone(&reply_ready),
+    )?;
     if let Some(observer) = &observer {
         engine = engine.with_observer(Arc::clone(observer));
     }
@@ -890,7 +1202,10 @@ async fn run_flow_loop_inner<D: TunDevice>(
         config.max_flows,
         Duration::from_secs(config.udp_idle_secs),
     )
-    .map_err(NetstackError::InvalidConfig)?;
+    .map_err(NetstackError::InvalidConfig)?
+    .with_adaptive_jitter(config.adaptive_jitter)
+    .with_upload_first(config.priority.order.upload_first())
+    .with_reply_notification(Arc::clone(&reply_ready));
     if let Some(observer) = &observer {
         datagrams = datagrams.with_observer(Arc::clone(observer));
     }
@@ -908,12 +1223,30 @@ async fn run_flow_loop_inner<D: TunDevice>(
                 engine.ingress_packet(packet)?;
                 datagrams.ingress_packet(packet);
             }
+            _ = reply_ready.notified() => {}
             _ = tick.tick() => {}
         }
-        for packet in engine.poll() {
-            tun.write_packet(&packet).await?;
+        let tcp = engine.poll();
+        let udp = datagrams.poll();
+        if udp.is_empty() && (tcp.len() < 2 || engine.active_flows() <= 1) {
+            for packet in tcp {
+                tun.write_packet(&packet).await?;
+            }
+            continue;
         }
-        for packet in datagrams.poll() {
+        if tcp.is_empty() && (udp.len() < 2 || datagrams.active_flows() <= 1) {
+            for packet in udp {
+                tun.write_packet(&packet).await?;
+            }
+            continue;
+        }
+        let mut replies = ReplyBatch::new(config.priority);
+        let now = std::time::Instant::now();
+        for packet in udp {
+            replies.push(datagrams.reply_class(&packet, now), packet);
+        }
+        replies.add_tcp(&engine, tcp);
+        for packet in replies {
             tun.write_packet(&packet).await?;
         }
     }
@@ -922,14 +1255,268 @@ async fn run_flow_loop_inner<D: TunDevice>(
     Ok(())
 }
 
+// Keep each flow in one FIFO per poll. Empty classes consume no turns.
+struct ReplyBatch {
+    games: VecDeque<Vec<u8>>,
+    chat: VecDeque<Vec<u8>>,
+    chat_served: bool,
+    game_run: u8,
+    order: [ReplyClass; 3],
+    queues: [VecDeque<Vec<u8>>; 3],
+    normal: VecDeque<Vec<u8>>,
+    policy: TunPriority,
+    first_run: u8,
+    second_run: u8,
+    priority_run: u8,
+    cursor: usize,
+}
+
+#[cfg(test)]
+impl Default for ReplyBatch {
+    fn default() -> Self {
+        Self::new(TunPriority::default())
+    }
+}
+
+impl ReplyBatch {
+    fn new(policy: TunPriority) -> Self {
+        use ReplyClass::{Download, Playback, Upload};
+        let order = match policy.order {
+            PriorityOrder::PlaybackUploadDownload => [Playback, Upload, Download],
+            PriorityOrder::PlaybackDownloadUpload => [Playback, Download, Upload],
+            PriorityOrder::UploadPlaybackDownload => [Upload, Playback, Download],
+            PriorityOrder::UploadDownloadPlayback => [Upload, Download, Playback],
+            PriorityOrder::DownloadPlaybackUpload => [Download, Playback, Upload],
+            PriorityOrder::DownloadUploadPlayback => [Download, Upload, Playback],
+        };
+        Self {
+            order,
+            queues: Default::default(),
+            games: VecDeque::new(),
+            chat: VecDeque::new(),
+            chat_served: false,
+            game_run: 0,
+            normal: VecDeque::new(),
+            policy,
+            first_run: 0,
+            second_run: 0,
+            priority_run: 0,
+            cursor: 0,
+        }
+    }
+
+    fn add_tcp(&mut self, engine: &TcpTerminator, packets: Vec<Vec<u8>>) {
+        let now = std::time::Instant::now();
+        for packet in packets {
+            self.push(engine.reply_class(&packet, now), packet);
+        }
+    }
+
+    fn push(&mut self, class: ReplyClass, packet: Vec<u8>) {
+        if class == ReplyClass::Gaming {
+            self.games.push_back(packet);
+        } else if class == ReplyClass::Interactive {
+            self.chat.push_back(packet);
+        } else if let Some(rank) = self.order.iter().position(|candidate| *candidate == class) {
+            self.queues[rank].push_back(packet);
+        } else {
+            self.normal.push_back(packet);
+        }
+    }
+
+    fn next_rank(&mut self) -> usize {
+        let (first, second) = match self.policy.strength {
+            PriorityStrength::Equal => {
+                for _ in 0..3 {
+                    let rank = self.cursor;
+                    self.cursor = (rank + 1) % 3;
+                    if !self.queues[rank].is_empty() {
+                        return rank;
+                    }
+                }
+                return 0;
+            }
+            PriorityStrength::Moderate => (2, 1),
+            PriorityStrength::Strong => (4, 2),
+        };
+        let [high, middle, low] = &self.queues;
+        if !high.is_empty() && (self.first_run < first || (middle.is_empty() && low.is_empty())) {
+            self.first_run = self.first_run.saturating_add(1);
+            return 0;
+        }
+        self.first_run = 0;
+        if !middle.is_empty() && (self.second_run < second || low.is_empty()) {
+            self.second_run = self.second_run.saturating_add(1);
+            return 1;
+        }
+        self.second_run = 0;
+        2
+    }
+}
+
+#[test]
+fn gaming_burst_yields_to_other_traffic() {
+    let mut batch = ReplyBatch::default();
+    for i in 0..8 {
+        batch.push(ReplyClass::Gaming, vec![i]);
+    }
+    batch.push(ReplyClass::Normal, vec![10]);
+    assert_eq!(
+        batch.flatten().collect::<Vec<_>>(),
+        [0, 1, 2, 10, 3, 4, 5, 6, 7]
+    );
+}
+#[test]
+fn gaming_chat_and_download_each_make_progress_in_order() {
+    let mut batch = ReplyBatch::default();
+    for i in 0..7 {
+        batch.push(ReplyClass::Gaming, vec![i]);
+    }
+    for i in 10..14 {
+        batch.push(ReplyClass::Interactive, vec![i]);
+    }
+    for i in 20..23 {
+        batch.push(ReplyClass::Download, vec![i]);
+    }
+    assert_eq!(
+        batch.flatten().collect::<Vec<_>>(),
+        [0, 1, 2, 10, 20, 3, 4, 5, 11, 21, 6, 12, 22, 13]
+    );
+}
+
+impl Iterator for ReplyBatch {
+    type Item = Vec<u8>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Each round reserves up to three game replies, one chat reply and
+        // one turn of the existing scheduler. Skip empty lanes immediately.
+        if !self.games.is_empty() && self.game_run < 3 {
+            self.game_run += 1;
+            return self.games.pop_front();
+        }
+        if !self.chat_served && !self.chat.is_empty() {
+            self.chat_served = true;
+            return self.chat.pop_front();
+        }
+        self.game_run = 0;
+        self.chat_served = false;
+        if self.normal.is_empty() && self.queues.iter().all(VecDeque::is_empty) {
+            if !self.games.is_empty() {
+                self.game_run = 1;
+                return self.games.pop_front();
+            }
+            self.chat_served = true;
+            return self.chat.pop_front();
+        }
+        if !self.normal.is_empty()
+            && (self.priority_run >= self.policy.normal_interval
+                || self.queues.iter().all(VecDeque::is_empty))
+        {
+            self.priority_run = 0;
+            return self.normal.pop_front();
+        }
+        self.priority_run = self.priority_run.saturating_add(1);
+        let rank = self.next_rank();
+        self.queues[rank].pop_front()
+    }
+}
+
+// Measure bytes across reads so packet boundaries do not decide whether a busy
+// stream can borrow queue space. This never delays a read to collect a sample.
+#[derive(Default)]
+struct DownloadBurst {
+    sample_start: Option<tokio::time::Instant>,
+    variation: ArrivalVariation,
+    bytes: usize,
+    hinted: bool,
+    until: Option<tokio::time::Instant>,
+}
+
+impl DownloadBurst {
+    fn record(&mut self, now: tokio::time::Instant, bytes: usize, read_wait: Option<Duration>) {
+        if let Some(wait) = read_wait {
+            self.variation.observe(wait);
+        }
+        let tolerance = self.variation.tolerance_ms();
+        if self
+            .sample_start
+            .is_none_or(|start| now.duration_since(start) > Duration::from_millis(40 + tolerance))
+        {
+            self.sample_start = Some(now);
+            self.bytes = 0;
+        }
+        self.bytes += bytes;
+        let threshold = if self.hinted { 2048 } else { 4096 };
+        if self.bytes >= threshold {
+            self.until = Some(now + Duration::from_millis(150 + 4 * tolerance));
+            self.sample_start = None;
+        }
+    }
+
+    fn deadline(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        self.until.filter(|end| *end > now)
+    }
+
+    fn extra_slots(&self, base: usize) -> usize {
+        base + base * self.variation.tolerance_ms() as usize
+            / ArrivalVariation::MAX_TOLERANCE_MS as usize
+    }
+}
+
+struct DownloadQueue {
+    upload_first: bool,
+    base: usize,
+    adaptive: bool,
+    sender: mpsc::Sender<DownloadMsg>,
+    pool: Arc<Semaphore>,
+}
+
+impl DownloadQueue {
+    // A single producer reserves only enough slots to enforce the current depth.
+    // Extra payload always needs a shared credit, even when the channel has room.
+    async fn reserve(
+        &self,
+        extra: usize,
+    ) -> Option<(mpsc::Permit<'_, DownloadMsg>, Option<OwnedSemaphorePermit>)> {
+        let capacity = self.sender.max_capacity();
+        if self.sender.capacity() > capacity - self.base {
+            return Some((self.sender.reserve().await.ok()?, None));
+        }
+        if extra > 0 && capacity > self.base {
+            let limit = (self.base + extra).min(capacity);
+            let mut slots = self.sender.reserve_many(capacity - limit + 1).await.ok()?;
+            let slot = slots.next()?;
+            drop(slots);
+            if self.sender.capacity() >= capacity - self.base {
+                return Some((slot, None));
+            }
+            if let Ok(credit) = self.pool.clone().try_acquire_owned() {
+                return Some((slot, Some(credit)));
+            }
+        }
+        let mut slots = self
+            .sender
+            .reserve_many(capacity - self.base + 1)
+            .await
+            .ok()?;
+        Some((slots.next()?, None))
+    }
+}
+
 async fn run_outbound(
     dial: BoxFuture<'static, Result<Box<dyn OutboundIo>, OutboundError>>,
     mut upload_rx: mpsc::Receiver<UploadMsg>,
-    download_tx: mpsc::Sender<DownloadMsg>,
+    downloads: DownloadQueue,
+    reply_ready: Option<Arc<Notify>>,
     observer: Option<Arc<dyn FlowObserver>>,
     flow_id: u64,
     key: FlowKey,
 ) {
+    let wake_loop = || {
+        if let Some(reply_ready) = &reply_ready {
+            reply_ready.notify_one();
+        }
+    };
     let outbound = match dial.await {
         Ok(stream) => {
             if let Some(observer) = &observer {
@@ -941,56 +1528,153 @@ async fn run_outbound(
             if let Some(observer) = &observer {
                 observer.dial_failed(flow_id, &key, &error.to_string());
             }
-            let _ = download_tx
+            if downloads
+                .sender
                 .send(DownloadMsg::Failed(error.to_string()))
-                .await;
+                .await
+                .is_ok()
+            {
+                wake_loop();
+            }
             return;
         }
     };
     let (mut reader, mut writer) = tokio::io::split(outbound);
-    let upload = async move {
-        loop {
-            match upload_rx.recv().await {
-                Some(UploadMsg::Data(chunk)) => {
-                    if writer.write_all(&chunk).await.is_err() {
-                        return;
-                    }
-                }
-                Some(UploadMsg::Finish) | None => {
-                    let _ = writer.flush().await;
-                    let _ = writer.shutdown().await;
-                    return;
-                }
-            }
-        }
-    };
+    let upload = pump_upload(&mut writer, &mut upload_rx, reply_ready.as_deref());
     let download = async {
-        let mut buffer = [0_u8; PUMP_CHUNK];
+        let mut buffer = crate::splice::AdaptiveReadBuffer::new(PUMP_CHUNK);
+        let mut burst = DownloadBurst::default();
+        let mut hint = crate::traffic::ResponseHint::default();
+        let mut received = 0u64;
+        let mut consecutive_reads = 0;
+        let mut limit = 0;
         loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) => {
-                    let _ = download_tx.send(DownloadMsg::Finished).await;
-                    return;
+            let deadline = burst.deadline(tokio::time::Instant::now());
+            let extra = if deadline.is_some() {
+                burst.extra_slots(downloads.base)
+            } else {
+                0
+            };
+            let Some((permit, credit)) = downloads.reserve(extra).await else {
+                return;
+            };
+            // Measure only the read wait. Queue pressure is local, not network jitter.
+            let started = downloads.adaptive.then(tokio::time::Instant::now);
+            let read = if let (Some(until), Some(_)) = (deadline, &credit) {
+                if tokio::time::Instant::now() >= until {
+                    continue;
                 }
-                Ok(read) => {
-                    if download_tx
-                        .send(DownloadMsg::Data(buffer[..read].to_vec()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                match tokio::time::timeout_at(until, buffer.read(&mut reader)).await {
+                    Ok(result) => result,
+                    Err(_) => continue,
                 }
-                Err(error) => {
-                    let _ = download_tx
-                        .send(DownloadMsg::Failed(error.to_string()))
-                        .await;
-                    return;
+            } else {
+                buffer.read(&mut reader).await
+            };
+            let message = match read {
+                Ok([]) => DownloadMsg::Finished,
+                Ok(data) => {
+                    let now = tokio::time::Instant::now();
+                    let response = hint.feed(data);
+                    limit = limit.max(response);
+                    received = received.saturating_add(data.len() as u64);
+                    burst.hinted = downloads.adaptive && received <= limit;
+                    burst.record(
+                        now,
+                        data.len(),
+                        started.map(|start| now.duration_since(start)),
+                    );
+                    DownloadMsg::Data(data.to_vec(), credit, hint.window(response))
+                }
+                Err(error) => DownloadMsg::Failed(error.to_string()),
+            };
+            let finished = !matches!(message, DownloadMsg::Data(..));
+            permit.send(message);
+            wake_loop();
+            if finished {
+                return;
+            }
+            if !downloads.upload_first {
+                consecutive_reads += 1;
+                if consecutive_reads == 8 {
+                    consecutive_reads = 0;
+                    tokio::task::yield_now().await;
                 }
             }
         }
     };
-    tokio::join!(upload, download);
+    let receive = async {
+        download.await;
+        Ok(())
+    };
+    let result = if downloads.upload_first {
+        tokio::try_join!(biased; upload, receive)
+    } else {
+        tokio::try_join!(biased; receive, upload)
+    };
+    if let Err(error) = result {
+        if downloads
+            .sender
+            .send(DownloadMsg::Failed(error.to_string()))
+            .await
+            .is_ok()
+        {
+            wake_loop();
+        }
+    }
+}
+
+// Combine only chunks already queued. A short request never waits for a larger batch.
+async fn pump_upload<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    uploads: &mut mpsc::Receiver<UploadMsg>,
+    wake: Option<&Notify>,
+) -> io::Result<()> {
+    let mut written = 0;
+    while let Some(UploadMsg::Data(mut pending)) = uploads.recv().await {
+        let mut consumed = 1;
+        let mut finished = false;
+        while pending.len() < CHANNEL_CHUNK && consumed < 16 {
+            match uploads.try_recv() {
+                Ok(UploadMsg::Data(chunk)) => {
+                    consumed += 1;
+                    if pending.len() + chunk.len() > CHANNEL_CHUNK {
+                        writer.write_all(&pending).await?;
+                        written += pending.len();
+                        pending = chunk;
+                        break;
+                    }
+                    pending.extend_from_slice(&chunk);
+                }
+                Ok(UploadMsg::Finish) => {
+                    finished = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        // A newly available slot can unblock unread socket data or a pending FIN.
+        if uploads.capacity() <= consumed {
+            if let Some(wake) = wake {
+                wake.notify_one();
+            }
+        }
+        writer.write_all(&pending).await?;
+        if finished {
+            break;
+        }
+        written += pending.len();
+        if uploads.is_empty() {
+            writer.flush().await?;
+            written = 0;
+        } else if written >= 4 * CHANNEL_CHUNK {
+            // Let the download half run even with a continuously ready writer.
+            written = 0;
+            tokio::task::yield_now().await;
+        }
+    }
+    writer.flush().await?;
+    writer.shutdown().await
 }
 
 fn parse_tcp_header(packet: &[u8]) -> Option<TcpHeader> {
@@ -1405,6 +2089,755 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn competing_http_flows_keep_payload_order_and_only_media_extends_priority() {
+        struct Peers(mpsc::UnboundedSender<(u16, tokio::io::DuplexStream)>);
+        impl FlowDialer for Peers {
+            fn dial(
+                &self,
+                target: Target,
+            ) -> BoxFuture<'static, Result<Box<dyn OutboundIo>, OutboundError>> {
+                let (stream, peer) = duplex(128 * 1024);
+                self.0.send((target.port, peer)).unwrap();
+                Box::pin(async move { Ok(Box::new(stream) as Box<dyn OutboundIo>) })
+            }
+        }
+        let (sender, mut peers) = mpsc::unbounded_channel();
+        let mut engine = TcpTerminator::new(
+            Arc::new(crate::handoff::FlowHandoff::new(Arc::new(Peers(sender)))),
+            NetstackConfig::default(),
+        )
+        .unwrap();
+        let mut clients = [
+            TestClient::new(Ipv4Addr::new(203, 0, 113, 1), 80),
+            TestClient::new(Ipv4Addr::new(203, 0, 113, 2), 81),
+        ];
+        let mut servers = Vec::new();
+        for client in &mut clients {
+            wait_established(client, &mut engine).await;
+            pump(client, &mut engine, 40).await;
+            servers.push(peers.try_recv().unwrap());
+        }
+        let mut expected = Vec::new();
+        for (port, server) in &mut servers {
+            let mime = if *port == 80 {
+                "text/plain"
+            } else {
+                "video/mp4"
+            };
+            let mut response =
+                format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: 98304\r\n\r\n")
+                    .into_bytes();
+            response.extend((0..98304).map(|i| (i % 251) as u8));
+            server.write_all(&response[..22]).await.unwrap();
+            tokio::task::yield_now().await;
+            server.write_all(&response[22..]).await.unwrap();
+            expected.push(response);
+        }
+        let mut received = [Vec::new(), Vec::new()];
+        let mut competed = false;
+        for tick in 0..200 {
+            tokio::task::yield_now().await;
+            let now = 50 + tick * 10;
+            for client in &mut clients {
+                client.poll(now);
+                for packet in client.device.tx.drain(..) {
+                    engine.ingress_packet(&packet).unwrap();
+                }
+            }
+            let mut batch = ReplyBatch::default();
+            let packets = engine.poll_at(now);
+            batch.add_tcp(&engine, packets);
+            if !batch.queues[0].is_empty() && !batch.queues[2].is_empty() {
+                competed = true;
+                for (queue, port) in [(&batch.queues[0], 81), (&batch.queues[2], 80)] {
+                    assert!(
+                        queue
+                            .iter()
+                            .all(|packet| parse_tcp_header(packet).unwrap().client.port() == port)
+                    );
+                }
+            }
+            for packet in batch {
+                let index = usize::from(parse_tcp_header(&packet).unwrap().client.port() - 80);
+                clients[index].device.rx.push_back(packet);
+            }
+            for (client, bytes) in clients.iter_mut().zip(&mut received) {
+                client.poll(now);
+                while client.socket().can_recv() {
+                    let mut buf = [0; 8192];
+                    let n = client.socket_mut().recv_slice(&mut buf).unwrap();
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+            }
+            if received
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.len() == b.len())
+            {
+                break;
+            }
+        }
+        assert!(competed);
+        assert!(received.iter().zip(expected).all(|(a, b)| *a == b));
+    }
+
+    #[tokio::test]
+    async fn seek_on_an_open_tcp_flow_overtakes_a_competing_download() {
+        let mut engine = TcpTerminator::new(
+            Arc::new(EchoDialer {
+                targets: Arc::default(),
+            }),
+            NetstackConfig::default(),
+        )
+        .unwrap();
+        let mut bulk = TestClient::new(Ipv4Addr::new(203, 0, 113, 1), 80);
+        let mut media = TestClient::new(Ipv4Addr::new(203, 0, 113, 2), 443);
+        for client in [&mut bulk, &mut media] {
+            wait_established(client, &mut engine).await;
+            pump(client, &mut engine, 40).await;
+        }
+        assert_eq!(engine.active_flows(), 2);
+        for flow in engine.flows.values_mut() {
+            flow.pace.record(std::time::Instant::now(), 3 * 1024 * 1024);
+        }
+        media.socket_mut().send_slice(&[1; 200]).unwrap();
+        exchange_packets(&mut media, &mut engine, 50);
+        for flow in engine.flows.values_mut() {
+            let (sender, receiver) = mpsc::channel(2);
+            flow.download_rx = Some(receiver);
+            let byte = if flow.target.port == 443 { 7 } else { 8 };
+            sender
+                .try_send(DownloadMsg::Data(
+                    vec![byte; 8192],
+                    None,
+                    Default::default(),
+                ))
+                .unwrap();
+        }
+        let mut packets = engine.poll_at(60);
+        packets.sort_by_key(|p| parse_tcp_header(p).unwrap().client.port());
+        assert_eq!(parse_tcp_header(&packets[0]).unwrap().client.port(), 80);
+        let mut batch = ReplyBatch::default();
+        batch.add_tcp(&engine, packets);
+        let packets: Vec<_> = batch.collect();
+        assert_eq!(parse_tcp_header(&packets[0]).unwrap().client.port(), 443);
+        for packet in packets {
+            let client = if parse_tcp_header(&packet).unwrap().client.port() == 443 {
+                &mut media
+            } else {
+                &mut bulk
+            };
+            client.device.rx.push_back(packet);
+        }
+        for (client, byte) in [(&mut media, 7), (&mut bulk, 8)] {
+            client.poll(60);
+            let mut payload = [0; 8192];
+            let count = client.socket_mut().recv_slice(&mut payload).unwrap();
+            assert!(count > 0);
+            assert!(payload[..count].iter().all(|value| *value == byte));
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_upload_acknowledgments_lead_a_busy_download() {
+        let mut engine = TcpTerminator::new(
+            Arc::new(EchoDialer {
+                targets: Arc::default(),
+            }),
+            NetstackConfig::default(),
+        )
+        .unwrap();
+        let mut client = TestClient::new(Ipv4Addr::new(203, 0, 113, 1), 443);
+        wait_established(&mut client, &mut engine).await;
+        pump(&mut client, &mut engine, 40).await;
+        let sent = client.socket_mut().send_slice(&[7; 48 * 1024]).unwrap();
+        assert_eq!(sent, 48 * 1024);
+        for tick in 5..100 {
+            let now = tick * 10;
+            client.poll(now);
+            for packet in client.device.tx.drain(..) {
+                engine.ingress_packet(&packet).unwrap();
+            }
+            let replies = engine.poll_at(now);
+            if engine.flows.values().next().unwrap().bytes_up >= 16 * 1024 && !replies.is_empty() {
+                let mut batch = ReplyBatch::default();
+                batch.push(ReplyClass::Download, vec![1]);
+                batch.add_tcp(&engine, replies);
+                assert!(!batch.queues[1].is_empty());
+                assert_eq!(
+                    parse_tcp_header(&batch.next().unwrap())
+                        .unwrap()
+                        .client
+                        .port(),
+                    443
+                );
+                assert_eq!(batch.last().unwrap(), vec![1]);
+                return;
+            }
+            client.device.rx.extend(replies);
+            tokio::task::yield_now().await;
+        }
+        panic!("no upload acknowledgment reached the scheduler");
+    }
+
+    #[test]
+    fn selected_priority_orders_apply_weights_and_bound_ordinary_waits() {
+        use PriorityOrder::*;
+        use ReplyClass::{Download, Normal, Playback, Upload};
+        for (order, ranks) in [
+            (PlaybackUploadDownload, [Playback, Upload, Download]),
+            (PlaybackDownloadUpload, [Playback, Download, Upload]),
+            (UploadPlaybackDownload, [Upload, Playback, Download]),
+            (UploadDownloadPlayback, [Upload, Download, Playback]),
+            (DownloadPlaybackUpload, [Download, Playback, Upload]),
+            (DownloadUploadPlayback, [Download, Upload, Playback]),
+        ] {
+            assert_eq!(
+                order.upload_first(),
+                ranks.iter().find(|c| **c != Playback) == Some(&Upload)
+            );
+            for (strength, expected) in [
+                (PriorityStrength::Equal, [0, 1, 2, 0, 1, 2]),
+                (PriorityStrength::Moderate, [0, 0, 1, 0, 0, 2]),
+                (PriorityStrength::Strong, [0, 0, 0, 0, 1, 0]),
+            ] {
+                for interval in [1, 2, 4] {
+                    let mut batch = ReplyBatch::new(TunPriority {
+                        order,
+                        strength,
+                        normal_interval: interval,
+                    });
+                    for seq in 0..32 {
+                        for (id, class) in ranks.into_iter().chain([Normal]).enumerate() {
+                            batch.push(class, vec![id as u8, seq]);
+                        }
+                    }
+                    let mut seen = [0; 4];
+                    let mut priority = Vec::new();
+                    let mut gap = 0;
+                    for packet in batch {
+                        let id = packet[0] as usize;
+                        assert_eq!(packet[1], seen[id]);
+                        seen[id] += 1;
+                        if id == 3 {
+                            gap = 0;
+                        } else {
+                            priority.push(packet[0]);
+                            gap += 1;
+                            assert!(seen[3] == 32 || gap <= interval);
+                        }
+                    }
+                    assert_eq!(&priority[..6], &expected);
+                    assert_eq!(seen, [32; 4]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reject_invalid_ordinary_service_interval() {
+        let config = NetstackConfig {
+            priority: TunPriority {
+                normal_interval: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            TcpTerminator::new(Arc::new(FailingDialer), config),
+            Err(NetstackError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn active_uploads_lead_downloads_and_all_waiting_classes_progress() {
+        use ReplyClass::{Download, Normal, Playback, Upload};
+        let mut batch = ReplyBatch::default();
+        for i in 0..12 {
+            batch.push(Download, vec![100 + i]);
+            batch.push(Upload, vec![i]);
+        }
+        let first = batch.by_ref().take(6).flatten().collect::<Vec<_>>();
+        assert_eq!(first, [0, 1, 100, 2, 3, 101]);
+        let mut mixed = ReplyBatch::default();
+        for i in 0..64 {
+            for (id, class) in [Normal, Download, Upload, Playback].into_iter().enumerate() {
+                mixed.push(class, vec![id as u8, i]);
+            }
+        }
+        let mut counts = [0; 4];
+        for (index, packet) in mixed.enumerate() {
+            let id = packet[0] as usize;
+            assert_eq!(packet[1], counts[id]);
+            counts[id] += 1;
+            if index < 4 {
+                assert_eq!(id, 3);
+            }
+            if index == 4 {
+                assert_eq!(id, 0);
+            }
+            if index == 19 {
+                assert!(counts.iter().all(|count| *count > 0));
+            }
+        }
+        assert_eq!(counts, [64; 4]);
+    }
+
+    #[tokio::test]
+    async fn backlogged_upload_polls_download_before_draining() {
+        let (sender, mut uploads) = mpsc::channel(16);
+        for _ in 0..16 {
+            sender
+                .try_send(UploadMsg::Data(vec![1; CHANNEL_CHUNK]))
+                .unwrap();
+        }
+        drop(sender);
+        let mut sink = tokio::io::sink();
+        let upload = pump_upload(&mut sink, &mut uploads, None);
+        tokio::pin!(upload);
+        tokio::select! {
+            biased;
+            _ = &mut upload => panic!("upload did not yield"),
+            _ = std::future::ready(()) => {}
+        }
+        upload.await.unwrap();
+    }
+
+    #[test]
+    fn resumed_segments_move_ahead_of_bulk_without_reordering_or_starving_it() {
+        let start = std::time::Instant::now();
+        let mut segment = DownloadPace::default();
+        let mut continuous = DownloadPace::default();
+        for pace in [&mut segment, &mut continuous] {
+            pace.record(start, 32 * 1024);
+            assert!(pace.prefers_low_latency());
+            pace.record(start, 128 * 1024);
+            assert!(!pace.prefers_low_latency());
+        }
+        segment.record(start + Duration::from_secs(1), 128 * 1024);
+        assert!(segment.prefers_low_latency());
+        let mut batch = ReplyBatch::default();
+        for i in 0..64 {
+            batch.push(continuous.reply_class(start), vec![i]);
+        }
+        for i in 64..72 {
+            batch.push(segment.reply_class(start + Duration::from_secs(1)), vec![i]);
+        }
+        let sent: Vec<_> = batch.map(|packet| packet[0]).collect();
+        assert_eq!(&sent[..10], &[64, 65, 66, 67, 0, 68, 69, 70, 71, 1]);
+        assert!(sent[10..].iter().copied().eq(2..64));
+        segment.record(start + Duration::from_secs(1), 2 * 1024 * 1024);
+        assert!(!segment.prefers_low_latency());
+        segment.record(start + Duration::from_secs(30), 128 * 1024);
+        assert!(!segment.prefers_low_latency());
+    }
+
+    #[tokio::test]
+    async fn full_upload_resumes_and_flushes_short_requests_before_fin() {
+        let (sender, mut uploads) = mpsc::channel(2);
+        sender.try_send(UploadMsg::Data(b"first".to_vec())).unwrap();
+        sender
+            .try_send(UploadMsg::Data(b"second".to_vec()))
+            .unwrap();
+        let (stream, mut peer) = duplex(32);
+        let wake = Arc::new(Notify::new());
+        let notification = wake.clone();
+        let worker = tokio::spawn(async move {
+            let mut writer = tokio::io::BufWriter::new(stream);
+            pump_upload(&mut writer, &mut uploads, Some(&notification)).await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            wake.notified().await;
+            let mut request = [0; 11];
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"firstsecond");
+            sender
+                .send(UploadMsg::Data(vec![9; CHANNEL_CHUNK]))
+                .await
+                .unwrap();
+            sender.send(UploadMsg::Finish).await.unwrap();
+            let mut tail = Vec::new();
+            peer.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(tail, vec![9; CHANNEL_CHUNK]);
+            worker.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn downloads_borrow_only_available_burst_slots_and_return_them_on_cancel() {
+        let pool = Arc::new(Semaphore::new(1));
+        let (sender, mut receiver) = mpsc::channel(4);
+        let queue = DownloadQueue {
+            base: 2,
+            adaptive: false,
+            upload_first: true,
+            sender,
+            pool: pool.clone(),
+        };
+        for _ in 0..2 {
+            let (slot, credit) = queue.reserve(0).await.unwrap();
+            assert!(credit.is_none());
+            slot.send(DownloadMsg::Data(vec![1], credit, Default::default()));
+        }
+        let (slot, credit) = queue.reserve(2).await.unwrap();
+        slot.send(DownloadMsg::Data(vec![2], credit, Default::default()));
+        assert_eq!(pool.available_permits(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), queue.reserve(2))
+                .await
+                .is_err()
+        );
+        assert_eq!(receiver.len(), 3);
+        receiver.close();
+        drop(receiver);
+        assert_eq!(pool.available_permits(), 1);
+    }
+
+    #[derive(Default)]
+    struct GamingObserver;
+    impl FlowObserver for GamingObserver {
+        fn opened(&self, _: u64, _: &FlowKey) {}
+        fn closed(&self, _: u64, _: &FlowKey, _: u64, _: u64, _: &str) {}
+        fn admission(&self, key: &FlowKey) -> Option<tokio::sync::oneshot::Receiver<Admission>> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(match key.destination.port() {
+                83 | 84 => Admission::Application,
+                85 | 86 => Admission::Game,
+                _ => Admission::Ordinary,
+            })
+            .unwrap();
+            Some(rx)
+        }
+    }
+
+    #[test]
+    fn gaming_lookup_queue_caps_bursts_expires_and_releases_capacity() {
+        let mut queue = AdmissionQueue::default();
+        let observer = GamingObserver;
+        for port in 1..=33 {
+            let key = FlowKey::new(
+                Transport::Udp,
+                "10.0.0.2:30000".parse().unwrap(),
+                SocketAddr::from(([203, 0, 113, 1], port)),
+            );
+            for n in 0..6 {
+                assert_eq!(queue.defer(Some(&observer), &key, &[n]), port <= 32);
+            }
+        }
+        assert_eq!(queue.0.len(), 32);
+        for pending in queue.0.values_mut() {
+            assert_eq!(pending.packets, [vec![0], vec![1], vec![2], vec![3]]);
+            pending.started -= Duration::from_secs(1);
+        }
+        assert!(queue.ready().is_empty());
+        assert!(queue.0.is_empty());
+        assert_eq!(reserve_size(1024), 32);
+        assert_eq!(Admission::Application.extra(1024), 16);
+        assert_eq!(Admission::Game.extra(usize::MAX), 32);
+    }
+
+    #[test]
+    fn gaming_tcp_reserve_preserves_streams_and_restores_ack_delay() {
+        let config = NetstackConfig {
+            max_flows: 1,
+            ..Default::default()
+        };
+        let mut engine = TcpTerminator::new(Arc::new(FailingDialer), config)
+            .unwrap()
+            .with_observer(Arc::new(GamingObserver));
+        for port in 80..=86 {
+            let mut client = TestClient::new(Ipv4Addr::new(203, 0, 113, 10), port);
+            client.poll(0);
+            let syn = client.device.tx.pop_front().unwrap();
+            engine.ingress_packet(&syn).unwrap();
+            let replies = engine.poll_at(0);
+            assert_eq!(
+                replies.len(),
+                usize::from(matches!(port, 80 | 81 | 83 | 85)),
+                "port {port}"
+            );
+        }
+        assert_eq!(engine.active_flows(), 4);
+        let game = engine
+            .flows
+            .values_mut()
+            .find(|f| f.target.port == 85)
+            .unwrap();
+        let handle = game.socket;
+        let normal = game.ack_delay;
+        assert!(normal.is_some());
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        game.gaming = Some(rx);
+        tx.send(Some(true)).unwrap();
+        engine.poll_at(1);
+        assert!(
+            engine
+                .sockets
+                .get::<TcpSocket>(handle)
+                .ack_delay()
+                .is_none()
+        );
+        tx.send(Some(false)).unwrap();
+        engine.poll_at(2);
+        assert_eq!(engine.sockets.get::<TcpSocket>(handle).ack_delay(), normal);
+        assert_eq!(engine.active_flows(), 4);
+    }
+
+    #[test]
+    fn burst_syn_uses_compact_rings_and_saturation_allows_retry() {
+        let config = NetstackConfig {
+            max_flows: 1,
+            ..Default::default()
+        };
+        let mut engine = TcpTerminator::new(Arc::new(FailingDialer), config).unwrap();
+        for port in 80..83 {
+            let mut client = TestClient::new(Ipv4Addr::new(203, 0, 113, 10), port);
+            client.poll(0);
+            let syn = client.device.tx.pop_front().unwrap();
+            engine.ingress_packet(&syn).unwrap();
+            let packets = engine.poll_at(0);
+            if port == 82 {
+                assert!(packets.is_empty());
+                assert_eq!(engine.active_flows(), 2);
+                break;
+            }
+            assert_eq!(packets.len(), 1);
+            let flow = engine
+                .flows
+                .values()
+                .find(|f| f.target.port == port)
+                .unwrap();
+            let socket = engine.sockets.get::<TcpSocket>(flow.socket);
+            assert_eq!(
+                socket.recv_capacity(),
+                if port == 80 {
+                    DEFAULT_TCP_BUFFER
+                } else {
+                    16384
+                }
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn irregular_reads_expand_the_window_then_release_extra_capacity() {
+        let mut adaptive = DownloadBurst::default();
+        let mut fixed = DownloadBurst::default();
+        let mut now = tokio::time::Instant::now();
+        for gap in [1, 25, 1, 25] {
+            let wait = Duration::from_millis(gap);
+            now += wait;
+            adaptive.record(now, 1024, Some(wait));
+            fixed.record(now, 1024, None);
+        }
+        assert!(fixed.deadline(now).is_none());
+        assert!(
+            adaptive
+                .deadline(now + Duration::from_millis(151))
+                .is_some()
+        );
+        assert!(adaptive.extra_slots(32) > 32);
+        for gap in [180, 1, 180, 1] {
+            let wait = Duration::from_millis(gap);
+            now += wait;
+            adaptive.record(now, 4096, Some(wait));
+        }
+        assert_eq!(adaptive.extra_slots(32), 64);
+        assert_eq!(
+            adaptive.deadline(now).unwrap() - now,
+            Duration::from_millis(470)
+        );
+        for _ in 0..32 {
+            now += Duration::from_millis(5);
+            adaptive.record(now, 4096, Some(Duration::from_millis(5)));
+        }
+        assert_eq!(adaptive.extra_slots(32), 32);
+        assert!(
+            adaptive
+                .deadline(now + Duration::from_millis(150))
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_media_borrows_early_and_bulk_still_gets_turns() {
+        let (mut peer, stream) = duplex(1024);
+        let (upload, uploads) = mpsc::channel(1);
+        let (sender, mut received) = mpsc::channel(6);
+        let pool = Arc::new(Semaphore::new(1));
+        let task = tokio::spawn(run_outbound(
+            Box::pin(async move { Ok(Box::new(stream) as Box<dyn OutboundIo>) }),
+            uploads,
+            DownloadQueue {
+                base: 2,
+                adaptive: true,
+                upload_first: true,
+                sender,
+                pool: pool.clone(),
+            },
+            None,
+            None,
+            1,
+            FlowKey::new(
+                Transport::Tcp,
+                "10.0.0.2:40000".parse().unwrap(),
+                "203.0.113.1:80".parse().unwrap(),
+            ),
+        ));
+        let mut payload = vec![1; 3072];
+        let header = b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n\r\n";
+        payload[..header.len()].copy_from_slice(header);
+        peer.write_all(&payload).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(received.len(), 3);
+        assert_eq!(pool.available_permits(), 0);
+        let mut bytes = Vec::new();
+        let mut media = DownloadPace::default();
+        for _ in 0..3 {
+            let Some(DownloadMsg::Data(data, _, limit)) = received.recv().await else {
+                panic!("missing data")
+            };
+            if limit.end > 0 || limit.explicit_type {
+                media.response(limit);
+            }
+            bytes.extend(data);
+        }
+        assert_eq!(bytes, payload);
+        let now = std::time::Instant::now();
+        media.record(now, 128 * 1024);
+        let mut ordinary = DownloadPace::default();
+        ordinary.record(now, 128 * 1024);
+        let mut batch = ReplyBatch::default();
+        for i in 0..10 {
+            batch.push(ordinary.reply_class(now), vec![100 + i]);
+            batch.push(media.reply_class(now), vec![i]);
+        }
+        assert_eq!(
+            batch.take(10).flatten().collect::<Vec<_>>(),
+            [0, 1, 2, 3, 100, 4, 5, 6, 7, 101]
+        );
+        media.record(now, 2 * 1024 * 1024);
+        assert!(!media.prefers_low_latency());
+        drop(upload);
+        peer.shutdown().await.unwrap();
+        task.await.unwrap();
+        assert_eq!(pool.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fragmented_burst_uses_spare_slots_without_losing_order() {
+        let (mut peer, stream) = duplex(1024);
+        let (upload, uploads) = mpsc::channel(1);
+        let (downloads, mut received) = mpsc::channel(8);
+        let pool = Arc::new(Semaphore::new(4));
+        let task = tokio::spawn(run_outbound(
+            Box::pin(async move { Ok(Box::new(stream) as Box<dyn OutboundIo>) }),
+            uploads,
+            DownloadQueue {
+                base: downloads.max_capacity() / 2,
+                adaptive: false,
+                upload_first: true,
+                sender: downloads,
+                pool: pool.clone(),
+            },
+            None,
+            None,
+            1,
+            FlowKey::new(
+                Transport::Tcp,
+                "10.0.0.2:40000".parse().unwrap(),
+                "203.0.113.1:443".parse().unwrap(),
+            ),
+        ));
+        tokio::time::timeout(Duration::from_millis(100), async {
+            for (index, gap) in [1, 8, 3, 10, 4, 12, 6].into_iter().enumerate() {
+                peer.write_all(&[index as u8 + 1; 1024]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+            }
+        })
+        .await
+        .expect("small reads should borrow slots once the base queue fills");
+        assert!(received.len() > 4);
+        assert_eq!(pool.available_permits(), 0);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            pool.available_permits(),
+            1,
+            "idle reader returns its unused slot"
+        );
+        peer.shutdown().await.unwrap();
+        for value in 1..=7 {
+            let Some(DownloadMsg::Data(data, _, _)) = received.recv().await else {
+                panic!("expected data");
+            };
+            assert_eq!(data, vec![value; 1024]);
+        }
+        assert!(matches!(received.recv().await, Some(DownloadMsg::Finished)));
+        drop(upload);
+        task.await.unwrap();
+        assert_eq!(pool.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn full_download_queue_stops_reads_until_the_consumer_resumes() {
+        for upload_first in [true, false] {
+            check_stalled_download(upload_first).await;
+        }
+    }
+
+    async fn check_stalled_download(upload_first: bool) {
+        let (mut peer, stream) = duplex(2048);
+        let (upload, uploads) = mpsc::channel(1);
+        let (downloads, mut received) = mpsc::channel(2);
+        let task = tokio::spawn(run_outbound(
+            Box::pin(async move { Ok(Box::new(stream) as Box<dyn OutboundIo>) }),
+            uploads,
+            DownloadQueue {
+                base: downloads.max_capacity() / 2,
+                adaptive: false,
+                upload_first,
+                sender: downloads,
+                pool: Arc::new(Semaphore::new(1)),
+            },
+            None,
+            None,
+            1,
+            FlowKey::new(
+                Transport::Tcp,
+                "10.0.0.2:40000".parse().unwrap(),
+                "203.0.113.1:80".parse().unwrap(),
+            ),
+        ));
+        peer.write_all(&[1; 2048]).await.unwrap();
+        peer.write_all(&[2; 2048]).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), peer.write_all(&[3]))
+                .await
+                .is_err()
+        );
+        upload.send(UploadMsg::Data(vec![9])).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), peer.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            9
+        );
+        for value in [1, 2] {
+            let Some(DownloadMsg::Data(data, _, _)) = received.recv().await else {
+                panic!("expected data");
+            };
+            assert_eq!(data, vec![value; 2048]);
+        }
+        peer.shutdown().await.unwrap();
+        assert!(matches!(received.recv().await, Some(DownloadMsg::Finished)));
+        drop(upload);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn slow_peers_bound_both_directions_and_resume_in_order() {
         struct PendingDialer;
         impl FlowDialer for PendingDialer {
@@ -1445,7 +2878,11 @@ mod tests {
             }
             if queued < BLOCKS && downloads.capacity() > 0 {
                 downloads
-                    .try_send(DownloadMsg::Data(vec![(queued % 251) as u8; PUMP_CHUNK]))
+                    .try_send(DownloadMsg::Data(
+                        vec![(queued % 251) as u8; PUMP_CHUNK],
+                        None,
+                        Default::default(),
+                    ))
                     .expect("queue");
                 queued += 1;
             }
@@ -1598,11 +3035,12 @@ mod tests {
     #[tokio::test]
     async fn observer_records_tcp_open_close_and_byte_counters() {
         let observer = Arc::new(RecordingObserver::default());
-        let mut engine = TcpTerminator::new(
+        let mut engine = TcpTerminator::for_tun(
             Arc::new(EchoDialer {
                 targets: Arc::new(Mutex::new(Vec::new())),
             }),
             NetstackConfig::default(),
+            Arc::new(Notify::new()),
         )
         .expect("engine")
         .with_observer(Arc::clone(&observer) as Arc<dyn FlowObserver>);
@@ -1658,6 +3096,10 @@ mod tests {
         let dialed = observer.dialed.lock().expect("dialed");
         assert_eq!(dialed.len(), 1);
         assert_eq!(dialed[0].1.destination, closed[0].1.destination);
+        assert!(
+            engine.take_completed().is_empty(),
+            "the TUN packet loop must not retain closed flows"
+        );
     }
 
     #[test]
@@ -1665,6 +3107,7 @@ mod tests {
         let observer = Arc::new(RecordingObserver::default());
         let observer_trait: Arc<dyn FlowObserver> = observer.clone();
         let dialer = ProfileDialer::new(VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: "127.0.0.1".to_string(),
             port: 9,
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),
@@ -1723,12 +3166,24 @@ mod tests {
         assert_eq!(flow.upload_tx.as_ref().expect("upload").max_capacity(), 4);
         assert_eq!(
             flow.download_rx.as_ref().expect("download").max_capacity(),
-            4
+            12
         );
     }
 
     #[test]
     fn invalid_tun_queue_or_timer_is_rejected_before_startup() {
+        for mib in [0, 1, 4, 8, 16, 2, usize::MAX] {
+            let config = NetstackConfig {
+                stream_buffer_mib: mib,
+                ..Default::default()
+            };
+            let engine = TcpTerminator::new(Arc::new(FailingDialer), config);
+            if matches!(mib, 0 | 1 | 4 | 8 | 16) {
+                assert_eq!(engine.unwrap().download_pool.available_permits(), mib * 128);
+            } else {
+                assert!(matches!(engine, Err(NetstackError::InvalidConfig(_))));
+            }
+        }
         for (tcp_queue_chunks, poll_interval_ms) in [(0, 10), (33, 10), (32, 0), (32, 21)] {
             let config = NetstackConfig {
                 tcp_queue_chunks,
@@ -1818,6 +3273,73 @@ mod tests {
         .await
         .expect("loop exits promptly");
         assert!(result.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_flow_loop_relays_tcp_before_the_next_tick() {
+        let (tun, mut handle) = crate::tun::MockTun::pair("tun0", 1420);
+        let loop_task = tokio::spawn(run_flow_loop(
+            tun,
+            Arc::new(EchoDialer {
+                targets: Arc::new(Mutex::new(Vec::new())),
+            }),
+            NetstackConfig::default(),
+        ));
+        let mut client = TestClient::new(Ipv4Addr::new(203, 0, 113, 10), 80);
+        client.poll(0);
+        handle
+            .inbound
+            .send(client.device.tx.pop_front().expect("SYN"))
+            .await
+            .expect("inject SYN");
+        let syn_ack = tokio::time::timeout(Duration::from_secs(1), handle.outbound.recv())
+            .await
+            .expect("SYN-ACK timeout")
+            .expect("SYN-ACK");
+        client.device.rx.push_back(syn_ack);
+        client.poll(0);
+
+        client
+            .socket_mut()
+            .send_slice(b"request")
+            .expect("send data");
+        client.socket_mut().close();
+        client.poll(0);
+        let started = tokio::time::Instant::now();
+        while let Some(packet) = client.device.tx.pop_front() {
+            handle.inbound.send(packet).await.expect("inject request");
+        }
+        let expected = b"HTTP/1.1 200 OK\r\n\r\nrequest";
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while response.len() < expected.len() {
+                let packet = handle.outbound.recv().await.expect("response packet");
+                client.device.rx.push_back(packet);
+                client.poll(0);
+                if client.socket().can_recv() {
+                    client
+                        .socket_mut()
+                        .recv(|data| {
+                            response.extend_from_slice(data);
+                            (data.len(), ())
+                        })
+                        .expect("read response");
+                }
+            }
+        })
+        .await
+        .expect("response timeout");
+        assert_eq!(response, expected);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "reply waited for a timer"
+        );
+        drop(handle.inbound);
+        loop_task
+            .await
+            .expect("packet loop joined")
+            .expect("packet loop exited");
     }
 
     #[tokio::test]

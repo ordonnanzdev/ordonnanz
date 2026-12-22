@@ -90,6 +90,50 @@ describe("desktop core screen", () => {
     expect(html).toContain("Update the core");
   });
 
+  it("shows adaptive and fixed download budgets and supports older tunnel settings", () => {
+    const initial = structuredClone(baseSettingsResponse);
+    const connection = initial.settings.connection;
+    expect(render()).toContain("512 KiB more from the shared 4 MiB pool");
+    connection.tun_adaptive_jitter = false;
+    connection.tun_stream_buffer_mib = 8;
+    const fixed = render(installedCore, initial);
+    expect(fixed).toContain('value="fixed" selected=""');
+    expect(fixed).toContain("256 KiB more from the shared 8 MiB pool");
+    connection.tun_stream_buffer_mib = 0;
+    expect(render(installedCore, initial)).toContain("Extra TCP buffering is off.");
+    delete connection.tun_adaptive_jitter;
+    delete connection.tun_stream_buffer_mib;
+    const older = render(installedCore, initial);
+    expect(older).toContain("TCP queue depth");
+    expect(older).not.toContain("Shared TCP streaming buffer");
+    expect(older).not.toContain("Network jitter management");
+  });
+
+  it("shows all six priority orders and restores defaults even when only priority changed", () => {
+    const initial = structuredClone(baseSettingsResponse);
+    const defaults = render(installedCore, initial);
+    expect(defaults).toContain('value="playback_upload_download" selected=""');
+    expect(defaults).toContain('value="strong" selected=""');
+    expect(defaults).toContain('value="4" selected="">After 4 packets');
+    expect(defaults).toMatch(/<button[^>]*disabled[^>]*><span>Restore tunnel defaults/);
+    const connection = initial.settings.connection;
+    for (const order of [
+      "playback_upload_download", "playback_download_upload", "upload_playback_download",
+      "upload_download_playback", "download_playback_upload", "download_upload_playback",
+    ] as const) {
+      connection.tun_priority = { order, strength: "moderate", normal_interval: 2 };
+      const html = render(installedCore, initial);
+      expect(html).toContain(`value="${order}" selected=""`);
+      expect(html).toContain('value="moderate" selected=""');
+      expect(html).toContain('value="2" selected="">After 2 packets');
+      expect(html).not.toMatch(/<button[^>]*disabled[^>]*><span>Restore tunnel defaults/);
+    }
+    delete connection.tun_priority;
+    const older = render(installedCore, initial);
+    expect(older).not.toContain("Tunnel traffic priority");
+    expect(older).toContain("Shared TCP streaming buffer");
+  });
+
   it("shows the helper DNS timeout only on macOS", () => {
     for (const userAgent of ["Windows NT 10.0", "X11; Linux x86_64"]) {
       vi.stubGlobal("navigator", { userAgent });
@@ -113,6 +157,9 @@ describe("desktop core screen", () => {
     expect(html).toContain("Manual pages: installed (5)");
     expect(html).toContain("Documentation: installed (18 pages)");
     expect(html).toContain("Reinstall / update core");
+    expect(html).toContain("Uninstall core");
+    expect(html).toMatch(/ui-dialog-actions__primary"><button[^>]*data-shortcut="core.install"[^>]*><span>Reinstall \/ update core<\/span>/);
+    expect(html.indexOf("Uninstall core")).toBeLessThan(html.indexOf("Reinstall / update core"));
   });
 
   it("shows the PATH option only after core installation and offers zsh and bash", () => {
@@ -128,8 +175,24 @@ describe("desktop core screen", () => {
 
     const pending = render(notInstalledCore);
     expect(pending).toContain("Install core");
+    expect(pending).not.toContain("Uninstall core");
+    expect(render({ ...notInstalledCore, can_uninstall: true })).toContain("Uninstall core");
     expect(pending).not.toContain("Add core to PATH");
     expect(pending).toContain("After installing the core, the PATH option appears here");
+  });
+
+  it("offers PATH removal only for a managed entry, before the existing PATH text", () => {
+    const html = render({
+      ...installedCore,
+      path_configured: true,
+      path_targets: installedCore.path_targets.map((target) => ({
+        ...target, configured: true, can_remove: target.id === "zsh",
+      })),
+    });
+    const row = html.match(/<li[^>]*class="core-path-target">.*?<\/li>/)?.[0] ?? "";
+    expect(row).toContain('aria-label="Remove from PATH (zsh)"');
+    expect(row.indexOf("Remove from PATH (zsh)")).toBeLessThan(row.indexOf("Already in PATH"));
+    expect(html).not.toContain('aria-label="Remove from PATH (bash)"');
   });
 
   it("shows the Windows user environment PATH option on Windows", () => {
@@ -206,7 +269,7 @@ describe("desktop core screen", () => {
       expect(html).toContain(`id="${section.id}"`);
     }
     expect(html).toContain("Tunnel or system-proxy mode and local listener options for the daemon core.");
-    expect(html).toContain("Maximum open connections");
+    expect(html).toContain("Proxy buffer budget (8 KiB units)");
     expect(html).toContain("Testing defaults");
     expect(html).toContain("Service checks");
     expect(html).toContain("Custom provider parameters (JSON)");

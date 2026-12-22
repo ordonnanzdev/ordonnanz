@@ -8,8 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dev-dependencies]
+h2.workspace = true
 ordonnanz-testkit.workspace = true
 quinn.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [dependencies]
 ordonnanz-core.workspace = true

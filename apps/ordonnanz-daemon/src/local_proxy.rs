@@ -2,16 +2,17 @@
 //!
 //! Invariants: binds loopback unless `allow_lan` is explicitly enabled; only TCP CONNECT
 //! streams are forwarded through the active tunnel outbound; no request header or URL is
-//! logged; errors close the client connection without leaking credentials. Concurrent
-//! client flows are capped so per-flow copy buffers and tunnel streams cannot grow memory
-//! without bound.
+//! logged; errors close the client connection without leaking credentials. Admission and read buffer
+//! growth share a bounded budget. Excess clients wait in the listener backlog.
 
-/// Maximum concurrent local mixed-proxy flows kept alive at once (default test cap).
+/// Default local proxy budget in full-size flow equivalents.
 #[cfg(test)]
 const MAX_LOCAL_PROXY_FLOWS: usize = 384;
 
-/// Per-direction copy chunk size for proxied streams (keeps idle flows small).
-const COPY_BUFFER_BYTES: usize = 4 * 1024;
+/// Memory budget per configured unit, independent of the maximum size of a bulk read.
+const FLOW_BUDGET_BYTES: usize = 8 * 1024;
+const BULK_READ_BYTES: usize = 64 * 1024;
+const INITIAL_FLOW_BYTES: u32 = 2 * 2048;
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -21,16 +22,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ordonnanz_client_core::connector::{OutboundConfig, connect_outbound};
+#[cfg(test)]
+use ordonnanz_client_core::connector::connect_outbound;
+use ordonnanz_client_core::connector::{OutboundConfig, connect_pooled};
 use ordonnanz_client_core::netstack::FlowBalancerDecision;
 use ordonnanz_client_core::outbound::OutboundIo;
 use ordonnanz_client_core::snapshot::BalancerActivity;
+use ordonnanz_client_core::splice::AdaptiveReadBuffer;
 use ordonnanz_client_core::{FlowOutcome, FlowRouteInfo, Runtime, RuntimeSnapshot};
 use ordonnanz_config::{DIRECT_OUTBOUND, REJECT_OUTBOUND};
 use ordonnanz_core::{Host, Target};
 use ordonnanz_route::{Network, Query, balancer::Outcome};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 use crate::routing_log::RoutingLogSink;
 use crate::traces::FlowLedger;
@@ -129,6 +134,66 @@ pub(crate) fn resolve_connection_route(
     query: &Query<'_>,
     domain: Option<&str>,
 ) -> (String, FlowRouteInfo) {
+    let (_, mut info) = base_connection_route(snapshot, query, domain);
+    apply_ordinary_route(snapshot, query.network, &mut info);
+    (info.outbound.clone(), info)
+}
+
+pub(crate) fn apply_ordinary_route(
+    snapshot: &RuntimeSnapshot,
+    network: Network,
+    info: &mut FlowRouteInfo,
+) {
+    if let Some((ordinary, _)) = measured_choices(snapshot, network, info) {
+        apply_exit(snapshot, info, &ordinary, false);
+    }
+}
+
+/// Compare permitted exits without advancing the configured balancer a second time.
+pub(crate) fn measured_choices(
+    snapshot: &RuntimeSnapshot,
+    network: Network,
+    info: &FlowRouteInfo,
+) -> Option<(String, String)> {
+    let b = info.balancer.as_ref()?;
+    if info.outcome != FlowOutcome::Proxy || !matches!(b.selection, BalancerActivity::Member(_)) {
+        return None;
+    }
+    let probes = snapshot.observatory()?;
+    let (_, group) = snapshot.balancers().find(|(t, _)| *t == b.tag)?;
+    let (ordinary, game) = probes.preferred_routes(group, &info.outbound, |tag| {
+        tag != DIRECT_OUTBOUND
+            && tag != REJECT_OUTBOUND
+            && snapshot
+                .outbound(tag)
+                .is_some_and(|c| network != Network::Udp || c.supports_udp_association())
+    });
+    (ordinary != info.outbound || game != info.outbound)
+        .then(|| (ordinary.to_owned(), game.to_owned()))
+}
+
+pub(crate) fn apply_exit(
+    snapshot: &RuntimeSnapshot,
+    info: &mut FlowRouteInfo,
+    tag: &str,
+    game: bool,
+) {
+    if tag == info.outbound {
+        return;
+    }
+    if let Some(b) = info.balancer.as_mut() {
+        info.outbound = tag.to_owned();
+        info.stage = if game { "gaming" } else { "measured" }.into();
+        b.selection = BalancerActivity::Member(info.outbound.clone());
+        snapshot.record_balancer_activity(&b.tag, b.selection.clone());
+    }
+}
+
+pub(crate) fn base_connection_route(
+    snapshot: &RuntimeSnapshot,
+    query: &Query<'_>,
+    domain: Option<&str>,
+) -> (String, FlowRouteInfo) {
     let decision = snapshot.route(query);
     let balancer = snapshot
         .choose_balancer(&decision.outbound)
@@ -174,8 +239,11 @@ pub(crate) fn resolve_connection_route(
 /// A named decision uses the connector in the same snapshot. A single tunnel connector can
 /// override it when the platform has already pinned and permitted that endpoint.
 pub fn routed_dialer(runtime: Arc<Runtime>, tunnel: Option<OutboundConfig>) -> Dialer {
+    let pool = ordonnanz_client_core::outbound::XhttpPool::default();
     Arc::new(move |target: Target, route: &mut Option<FlowRouteInfo>| {
         let snapshot = runtime.snapshot();
+        let generation = snapshot.generation();
+        let pool = pool.clone();
         let (outbound, info) = route_tcp_decision(&snapshot, &target);
         let config = tunnel
             .clone()
@@ -197,9 +265,11 @@ pub fn routed_dialer(runtime: Arc<Runtime>, tunnel: Option<OutboundConfig>) -> D
                     "selected outbound has no connector",
                 )
             })?;
-            connect_outbound(&config, target).await.map_err(|error| {
-                std::io::Error::other(ordonnanz_observe::redaction::redact(&error.to_string()))
-            })
+            connect_pooled(&config, target, &pool, generation, &outbound)
+                .await
+                .map_err(|error| {
+                    std::io::Error::other(ordonnanz_observe::redaction::redact(&error.to_string()))
+                })
         })
     })
 }
@@ -309,7 +379,7 @@ pub fn start_local_proxy_with_traffic(
     )
 }
 
-/// Start a mixed HTTP/SOCKS5 proxy with configurable concurrent-flow cap and live
+/// Start a mixed HTTP/SOCKS5 proxy with a configurable buffer budget and live
 /// connection counting.
 ///
 /// # Errors
@@ -401,7 +471,7 @@ fn start_local_proxy_bounded_with_connections(
     let thread_stop = Arc::clone(&stop);
     let max_flows = max_flows.max(1);
     let thread = std::thread::spawn(move || {
-        let permits = Arc::new(tokio::sync::Semaphore::new(max_flows));
+        let budget = Arc::new(Semaphore::new(max_flows * FLOW_BUDGET_BYTES));
         let result = runtime.block_on(async move {
             let listener = TcpListener::from_std(listener)?;
             loop {
@@ -410,18 +480,23 @@ fn start_local_proxy_bounded_with_connections(
                 }
                 match tokio::time::timeout(Duration::from_millis(100), listener.accept()).await {
                     Ok(Ok((stream, _peer))) => {
-                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                            drop(stream);
-                            emit_routing(
-                                &routing_log,
-                                "warn",
-                                "inbound",
-                                format!(
-                                    "inbound/mixed[mixed-in]: concurrent flow limit {max_flows} reached; connection rejected"
-                                ),
-                            );
-                            continue;
+                        // Hold at most one waiting socket outside the OS backlog.
+                        let permit = loop {
+                            if thread_stop.load(Ordering::SeqCst) {
+                                return Ok(());
+                            }
+                            match tokio::time::timeout(
+                                Duration::from_millis(100),
+                                budget.clone().acquire_many_owned(INITIAL_FLOW_BYTES),
+                            )
+                            .await
+                            {
+                                Ok(Ok(permit)) => break permit,
+                                Ok(Err(_)) => return Ok(()),
+                                Err(_) => continue,
+                            }
                         };
+                        let pool = budget.clone();
                         let dialer = Arc::clone(&dialer);
                         let routing_log = routing_log.clone();
                         let traffic = traffic.clone();
@@ -433,7 +508,9 @@ fn start_local_proxy_bounded_with_connections(
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _connection_guard = connection_guard;
-                            let _ = handle_client(stream, dialer, routing_log, traffic, ledger).await;
+                            let _ =
+                                handle_client(stream, dialer, routing_log, traffic, ledger, pool)
+                                    .await;
                         });
                     }
                     Ok(Err(_)) => continue,
@@ -551,6 +628,7 @@ async fn handle_client(
     routing_log: Option<RoutingLogSink>,
     traffic: Option<TrafficSink>,
     ledger: Option<Arc<FlowLedger>>,
+    pool: Arc<Semaphore>,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let peer_addr = stream.peer_addr().ok();
@@ -573,13 +651,13 @@ async fn handle_client(
         _ => None,
     };
     let mut first = [0_u8; 1];
-    if stream.read(&mut first).await? == 0 {
+    if tokio::time::timeout(Duration::from_secs(10), stream.read(&mut first)).await?? == 0 {
         return Ok(());
     }
     match first[0] {
-        0x05 => handle_socks5(stream, dialer, routing_log, traffic, flow).await,
+        0x05 => handle_socks5(stream, dialer, routing_log, traffic, flow, pool).await,
         byte if byte.is_ascii_alphabetic() => {
-            handle_http(stream, byte, dialer, routing_log, traffic, flow).await
+            handle_http(stream, byte, dialer, routing_log, traffic, flow, pool).await
         }
         _ => Ok(()),
     }
@@ -596,16 +674,31 @@ async fn copy_bidirectional_counted(
     client: &mut TcpStream,
     outbound: &mut dyn OutboundIo,
     traffic: &Option<TrafficSink>,
+    pool: Arc<Semaphore>,
 ) -> std::io::Result<(u64, u64)> {
-    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut client_read, mut client_write) = client.split();
     let (mut outbound_read, mut outbound_write) = tokio::io::split(outbound);
     let upload = async {
-        let total = copy_direction(&mut client_read, &mut outbound_write, traffic, true).await?;
+        let total = copy_direction(
+            &mut client_read,
+            &mut outbound_write,
+            traffic,
+            true,
+            pool.clone(),
+        )
+        .await?;
         outbound_write.shutdown().await?;
         Ok::<u64, std::io::Error>(total)
     };
     let download = async {
-        let total = copy_direction(&mut outbound_read, &mut client_write, traffic, false).await?;
+        let total = copy_direction(
+            &mut outbound_read,
+            &mut client_write,
+            traffic,
+            false,
+            pool.clone(),
+        )
+        .await?;
         client_write.shutdown().await?;
         Ok::<u64, std::io::Error>(total)
     };
@@ -617,20 +710,31 @@ async fn copy_direction<R, W>(
     writer: &mut W,
     traffic: &Option<TrafficSink>,
     upload: bool,
+    pool: Arc<Semaphore>,
 ) -> std::io::Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+    let mut buffer = AdaptiveReadBuffer::pooled(BULK_READ_BYTES, pool);
     let mut total = 0_u64;
     loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
+        // Drain buffered protocol frames when input pauses, without delaying a ready read.
+        let read = buffer.read(reader);
+        tokio::pin!(read);
+        let chunk = tokio::select! {
+            biased;
+            chunk = &mut read => chunk?,
+            flushed = writer.flush(), if total > 0 => {
+                flushed?;
+                read.await?
+            }
+        };
+        if chunk.is_empty() {
             break;
         }
-        writer.write_all(&buffer[..read]).await?;
-        let read = read as u64;
+        writer.write_all(chunk).await?;
+        let read = chunk.len() as u64;
         total = total.saturating_add(read);
         if upload {
             report_traffic(traffic, read, 0);
@@ -720,6 +824,7 @@ async fn handle_socks5(
     routing_log: Option<RoutingLogSink>,
     traffic: Option<TrafficSink>,
     flow: Option<ProxyFlowContext>,
+    pool: Arc<Semaphore>,
 ) -> std::io::Result<()> {
     let mut method_count = [0_u8; 1];
     stream.read_exact(&mut method_count).await?;
@@ -800,7 +905,7 @@ async fn handle_socks5(
             stream.flush().await?;
             let flow_traffic = guard.traffic_sink(&traffic);
             let result =
-                copy_bidirectional_counted(&mut stream, &mut *outbound, &flow_traffic).await;
+                copy_bidirectional_counted(&mut stream, &mut *outbound, &flow_traffic, pool).await;
             match &result {
                 Ok((up, down)) => guard.close(*up, *down, "eof"),
                 Err(_) => guard.close(0, 0, "error"),
@@ -825,6 +930,7 @@ async fn handle_http(
     routing_log: Option<RoutingLogSink>,
     traffic: Option<TrafficSink>,
     flow: Option<ProxyFlowContext>,
+    pool: Arc<Semaphore>,
 ) -> std::io::Result<()> {
     let mut head = vec![first];
     while !head.ends_with(b"\r\n\r\n") {
@@ -889,7 +995,8 @@ async fn handle_http(
                 stream.flush().await?;
                 let flow_traffic = guard.traffic_sink(&traffic);
                 let result =
-                    copy_bidirectional_counted(&mut stream, &mut *outbound, &flow_traffic).await;
+                    copy_bidirectional_counted(&mut stream, &mut *outbound, &flow_traffic, pool)
+                        .await;
                 match &result {
                     Ok((up, down)) => guard.close(*up, *down, "eof"),
                     Err(_) => guard.close(0, 0, "error"),
@@ -985,7 +1092,7 @@ async fn handle_http(
             let header_bytes = forwarded.len() as u64;
             report_traffic(&flow_traffic, header_bytes, 0);
             let result =
-                copy_bidirectional_counted(&mut stream, &mut *outbound, &flow_traffic).await;
+                copy_bidirectional_counted(&mut stream, &mut *outbound, &flow_traffic, pool).await;
             match &result {
                 Ok((up, down)) => guard.close(header_bytes.saturating_add(*up), *down, "eof"),
                 Err(_) => guard.close(header_bytes, 0, "error"),
@@ -1040,6 +1147,125 @@ mod tests {
     use std::sync::Mutex;
 
     use ordonnanz_dns::{Pipeline, PipelineConfig};
+
+    #[test]
+    #[ignore = "manual single-connection loopback throughput measurement"]
+    fn measure_single_stream() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let copies = Arc::new(AtomicUsize::new(0));
+        let counter = copies.clone();
+        let proxy = start_local_proxy_with_traffic(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            direct_dialer(),
+            None,
+            Some(Arc::new(move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            })),
+        )
+        .unwrap();
+        let mut client = std::net::TcpStream::connect(proxy.local_addr()).unwrap();
+        client
+            .write_all(format!("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+            .unwrap();
+        let timeout = Some(Duration::from_secs(10));
+        client.set_read_timeout(timeout).unwrap();
+        assert!(read_until(&client, b"\r\n\r\n").starts_with(b"HTTP/1.1 200"));
+        let (mut peer, _) = listener.accept().unwrap();
+        for socket in [&client, &peer] {
+            socket.set_read_timeout(timeout).unwrap();
+            socket.set_write_timeout(timeout).unwrap();
+        }
+        let payload: Vec<u8> = (0..=250).cycle().take(32 * 1024 * 1024).collect();
+        let mut output = vec![0; payload.len()];
+        for direction in ["upload", "download"] {
+            let (source, destination) = if direction == "upload" {
+                (&mut client, &mut peer)
+            } else {
+                (&mut peer, &mut client)
+            };
+            let mut rates = Vec::new();
+            for round in 0..8 {
+                output.fill(0);
+                copies.store(0, Ordering::Relaxed);
+                let start = Instant::now();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| source.write_all(&payload).unwrap());
+                    destination.read_exact(&mut output).unwrap();
+                });
+                let rate = 32.0 / start.elapsed().as_secs_f64();
+                assert!(output == payload);
+                if round > 0 {
+                    rates.push(rate as usize);
+                }
+            }
+            rates.sort_unstable();
+            eprintln!(
+                "{direction} MiB/s {rates:?}, last transfer copies {}",
+                copies.load(Ordering::Relaxed)
+            );
+        }
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn buffered_request_reaches_peer_before_client_half_close() {
+        let (mut client, mut input) = tokio::io::duplex(128);
+        let (output, mut peer) = tokio::io::duplex(128);
+        let task = tokio::spawn(async move {
+            let mut writer = tokio::io::BufWriter::new(output);
+            copy_direction(
+                &mut input,
+                &mut writer,
+                &None,
+                true,
+                Arc::new(Semaphore::new(0)),
+            )
+            .await
+        });
+        client.write_all(b"request").await.unwrap();
+        let mut request = [0; 7];
+        tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&request, b"request");
+        client.shutdown().await.unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn proxy_bursts_preserve_bytes_and_bound_each_copy() {
+        let payload: Vec<u8> = (0..=250).cycle().take(1024 * 1024 + 17).collect();
+        for upload in [true, false] {
+            let chunks = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&chunks);
+            let sink: TrafficSink = Arc::new(move |up, down| {
+                assert_eq!(if upload { down } else { up }, 0);
+                recorded.lock().unwrap().push((up + down) as usize);
+            });
+            let mut output = Vec::new();
+            let pool = Arc::new(Semaphore::new(256 * 1024));
+            let total = copy_direction(
+                &mut payload.as_slice(),
+                &mut output,
+                &Some(sink),
+                upload,
+                pool.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(output, payload);
+            assert_eq!(total, payload.len() as u64);
+            let chunks = chunks.lock().unwrap();
+            assert_eq!(chunks.iter().sum::<usize>(), payload.len());
+            assert!(chunks[0] < BULK_READ_BYTES);
+            assert_eq!(chunks.iter().copied().max(), Some(BULK_READ_BYTES));
+            assert_eq!(pool.available_permits(), 256 * 1024);
+        }
+    }
 
     fn direct_dialer() -> Dialer {
         Arc::new(|target: Target, decision: &mut Option<FlowRouteInfo>| {
@@ -1113,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_flow_limit_rejects_excess_connections() {
+    fn light_connections_share_capacity_and_waiters_resume_without_reconnecting() {
         let entries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink_entries = Arc::clone(&entries);
         let sink: RoutingLogSink = Arc::new(move |_level, _category, message| {
@@ -1124,7 +1350,7 @@ mod tests {
             direct_dialer(),
             Some(sink),
             None,
-            2,
+            1,
         )
         .expect("proxy starts");
         let proxy = handle.local_addr();
@@ -1151,21 +1377,24 @@ mod tests {
         third
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("timeout");
-        let mut byte = [0_u8; 1];
-        assert_eq!(
-            third.read(&mut byte).expect("rejected flow closes"),
-            0,
-            "third flow must be closed at the concurrent flow limit"
-        );
+        third.write_all(&[5, 1, 0]).unwrap();
+        third
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut reply = [0; 2];
+        let error = third.read(&mut reply).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
         drop(first);
+        third
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        third.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [5, 0]);
         drop(second);
         handle.stop();
-        let rejected = entries
-            .lock()
-            .expect("routing log lock")
-            .iter()
-            .any(|message| message.contains("concurrent flow limit 2 reached"));
-        assert!(rejected, "flow limit rejection must be logged");
     }
 
     #[test]
@@ -1525,6 +1754,7 @@ mod tests {
         };
         let runtime = Arc::new(Runtime::new(router, Pipeline::new(dns).expect("pipeline")));
         let config = OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: "127.0.0.1".to_string(),
             port: 9,
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),
@@ -1591,6 +1821,7 @@ mod tests {
             .expect("west listener");
         let connector = |port| {
             OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+                udp_mode: Default::default(),
                 server: "127.0.0.1".to_string(),
                 port,
                 uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),
@@ -1884,6 +2115,7 @@ mod tests {
     #[tokio::test]
     async fn profile_dialer_returns_errors_without_logging_credentials() {
         let config = OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: "127.0.0.1".to_string(),
             port: 9,
             uuid: "synthetic-uuid-placeholder".to_string(),

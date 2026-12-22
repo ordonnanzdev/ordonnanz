@@ -91,8 +91,13 @@ pub fn apply_socket_mark(descriptor: RawFd, mark: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Apply a socket mark without blocking an async executor on helper IPC.
+///
+/// # Errors
+///
+/// Returns an error when the helper task or the mark operation fails.
 #[cfg(target_os = "linux")]
-async fn apply_socket_mark_async(descriptor: OwnedFd, mark: u32) -> io::Result<()> {
+pub async fn apply_socket_mark_async(descriptor: OwnedFd, mark: u32) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
     if let Some(marker) = active_socket_marker()? {

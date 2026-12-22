@@ -28,25 +28,25 @@ export const CONNECTION_QUICK_TESTS: ConnectionQuickTestDefinition[] = [
     kind: "tcp_download",
     label: "TCP download",
     description:
-      "Measures download speed through the active TCP tunnel using a small built-in test transfer.",
+      "Checks TCP download with one small transfer through the active connection and shows the sample rate.",
   },
   {
     kind: "tcp_upload",
     label: "TCP upload",
     description:
-      "Measures upload speed through the active TCP tunnel using a small built-in test transfer.",
+      "Checks TCP upload with one small transfer through the active connection and shows the sample rate.",
   },
   {
     kind: "udp_download",
     label: "UDP download",
     description:
-      "Measures UDP round-trip download through the active tunnel using the built-in STUN endpoint; enter udp://host:port above to use a custom echo server.",
+      "Sends three UDP probes and measures the download sample from the first matching reply. Use udp://host:port for a custom echo server.",
   },
   {
     kind: "udp_upload",
     label: "UDP upload",
     description:
-      "Measures UDP upload through the active tunnel using the built-in STUN endpoint; enter udp://host:port above to use a custom echo server.",
+      "Sends three UDP probes and measures the upload sample confirmed by the first matching reply. Use udp://host:port for a custom echo server.",
   },
   {
     kind: "dns",
@@ -96,12 +96,15 @@ interface ProfileCheck extends ProfileTarget {
 
 interface ConnectionTestsContextValue {
   profileCheck?: ProfileCheck;
+  lastAdvancedUrl?: string;
   results: Record<string, TestJobView>;
   activeKind: string | null;
   runningAll: boolean;
   error: string | null;
   startTest: (kind: string, testUrl: string, target?: ProfileTarget) => void;
   runAll: (testUrl: string) => Promise<void>;
+  clearProfileCheck: () => void;
+  clearResults: (kind?: string) => void;
 }
 
 const fallbackContext: ConnectionTestsContextValue = {
@@ -111,6 +114,8 @@ const fallbackContext: ConnectionTestsContextValue = {
   error: null,
   startTest: () => undefined,
   runAll: async () => undefined,
+  clearProfileCheck: () => undefined,
+  clearResults: () => undefined,
 };
 
 const ConnectionTestsContext = createContext<ConnectionTestsContextValue>(fallbackContext);
@@ -122,6 +127,7 @@ const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, 
 
 export const ConnectionTestsProvider = ({ children }: { children: ReactNode }) => {
   const [profileCheck, setProfileCheck] = useState<ProfileCheck>();
+  const [lastAdvancedUrl, setLastAdvancedUrl] = useState<string>();
   const [results, setResults] = useState<Record<string, TestJobView>>({});
   const [activeKind, setActiveKind] = useState<string | null>(null);
   const [runningAll, setRunningAll] = useState(false);
@@ -184,6 +190,7 @@ export const ConnectionTestsProvider = ({ children }: { children: ReactNode }) =
   const startTest = (kind: string, testUrl: string, target?: ProfileTarget) => {
     if (busyRef.current) return;
     busyRef.current = true;
+    if (!target) setLastAdvancedUrl(testUrl);
     void (async () => {
       try {
         await runOne(kind, testUrl, target);
@@ -202,6 +209,7 @@ export const ConnectionTestsProvider = ({ children }: { children: ReactNode }) =
   const runAll = async (testUrl: string) => {
     if (busyRef.current) return;
     busyRef.current = true;
+    setLastAdvancedUrl(testUrl);
     setRunningAll(true);
     setError(null);
     try {
@@ -220,9 +228,29 @@ export const ConnectionTestsProvider = ({ children }: { children: ReactNode }) =
     }
   };
 
+  const clearProfileCheck = () => {
+    if (!busyRef.current) setProfileCheck(undefined);
+  };
+
+  const clearResults = (kind?: string) => {
+    if (busyRef.current) return;
+    if (kind === undefined) {
+      setResults({});
+      setError(null);
+      return;
+    }
+    setResults((previous) => {
+      const next = { ...previous };
+      delete next[kind];
+      return next;
+    });
+  };
+
   return (
     <ConnectionTestsContext.Provider
-      value={{ profileCheck, results, activeKind, runningAll, error, startTest, runAll }}
+      value={{
+        profileCheck, lastAdvancedUrl, results, activeKind, runningAll, error, startTest, runAll, clearProfileCheck, clearResults,
+      }}
     >
       {children}
     </ConnectionTestsContext.Provider>

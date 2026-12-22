@@ -17,6 +17,18 @@ use std::path::Path;
 use ipnet::IpNet;
 use serde::Deserialize;
 
+/// Bounded domain expressions compiled when the binary catalog entry loads.
+#[derive(Debug, Clone)]
+pub struct DomainPatterns(pub(crate) regex::RegexSet);
+
+impl PartialEq for DomainPatterns {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.patterns() == other.0.patterns()
+    }
+}
+
+impl Eq for DomainPatterns {}
+
 /// A compiled rule-set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleSet {
@@ -26,17 +38,24 @@ pub struct RuleSet {
     pub suffixes: Vec<String>,
     /// Substrings.
     pub keywords: Vec<String>,
+    /// Domain expressions from binary SRS rules.
+    pub patterns: Option<DomainPatterns>,
     /// CIDRs.
     pub cidrs: Vec<IpNet>,
 }
 
 impl RuleSet {
+    /// Whether this set can match a hostname.
+    pub fn has_domains(&self) -> bool {
+        !self.domains.is_empty()
+            || !self.suffixes.is_empty()
+            || !self.keywords.is_empty()
+            || self.patterns.is_some()
+    }
+
     /// Whether the set carries no entries.
     pub fn is_empty(&self) -> bool {
-        self.domains.is_empty()
-            && self.suffixes.is_empty()
-            && self.keywords.is_empty()
-            && self.cidrs.is_empty()
+        !self.has_domains() && self.cidrs.is_empty()
     }
 }
 

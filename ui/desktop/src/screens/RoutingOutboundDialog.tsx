@@ -1,3 +1,4 @@
+import { clearOutboundTest, outboundTestKey, runOutboundTest, useOutboundTests } from "../outboundTests";
 import { outboundLacksHybrid, profilePolicy, SECURITY_TIPS, SecurityTip } from "../postQuantum";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { SecretInput } from "../components/SecretInput";
@@ -13,12 +14,7 @@ import {
   StatusBadge,
 } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
-import {
-  routingApi,
-  statusApi,
-  type DiagnosticView,
-  type OutboundTestResponse,
-} from "../daemonApi";
+import { statusApi, type DiagnosticView } from "../daemonApi";
 import {
   OUTBOUND_KIND_OPTIONS,
   cloneProfileConfig,
@@ -193,9 +189,13 @@ export const RoutingOutboundDialog = ({
   const [ruleNetwork, setRuleNetwork] = useState<"tcp" | "udp" | "">("");
   const [ruleValues, setRuleValues] = useState<Record<RuleTextField, string>>(EMPTY_RULE_VALUES);
   const [errors, setErrors] = useState<OutboundDraftErrors>({});
-  const [testBusy, setTestBusy] = useState(false);
-  const [testResult, setTestResult] = useState<OutboundTestResponse | null>(null);
-  const [testError, setTestError] = useState<string | null>(null);
+  const tests = useOutboundTests();
+  const server = readString(draft.server).trim();
+  const port = Number(readOutboundFieldValue(draft, "server_port").trim());
+  const serverTest = tests.get(outboundTestKey(server, port));
+  const testResult = serverTest?.result;
+  const [testInputError, setTestInputError] = useState<string | null>(null);
+  const testError = testInputError ?? serverTest?.error;
   const [checkBusy, setCheckBusy] = useState(false);
   const [checkResult, setCheckResult] = useState<{ valid: boolean; diagnostics: DiagnosticView[] } | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
@@ -209,9 +209,7 @@ export const RoutingOutboundDialog = ({
     setRuleNetwork("");
     setRuleValues(EMPTY_RULE_VALUES);
     setErrors({});
-    setTestBusy(false);
-    setTestResult(null);
-    setTestError(null);
+    setTestInputError(null);
     setCheckBusy(false);
     setCheckResult(null);
     setCheckError(null);
@@ -222,7 +220,7 @@ export const RoutingOutboundDialog = ({
   const existingTag = index === null ? "" : readString(routingOutbounds(config)[index]?.tag);
   const existingUsage = index === null ? null : routingOutboundUsage(config, existingTag);
   const currentFinal = routingFinalTarget(config) || "direct";
-  const busy = testBusy || checkBusy;
+  const busy = checkBusy;
   const hasErrors = Boolean(
     errors.tag ||
       errors.server ||
@@ -232,8 +230,7 @@ export const RoutingOutboundDialog = ({
   );
 
   const clearLiveResults = () => {
-    setTestResult(null);
-    setTestError(null);
+    setTestInputError(null);
     setCheckResult(null);
     setCheckError(null);
   };
@@ -297,30 +294,17 @@ export const RoutingOutboundDialog = ({
     onClose();
   };
 
-  const testServer = async () => {
-    const server = readString(draft.server).trim();
-    const port = Number(readOutboundFieldValue(draft, "server_port").trim());
+  const testServer = () => {
     if (!server) {
-      setTestError("Enter a server address before testing.");
-      setTestResult(null);
+      setTestInputError("Enter a server address before testing.");
       return;
     }
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      setTestError("Enter a port between 1 and 65535 before testing.");
-      setTestResult(null);
+      setTestInputError("Enter a port between 1 and 65535 before testing.");
       return;
     }
-    setTestBusy(true);
-    setTestError(null);
-    setTestResult(null);
-    try {
-      const response = await routingApi.testOutbound({ server, port, timeout_secs: 5 });
-      setTestResult(response);
-    } catch (failure) {
-      setTestError(describeFailure(failure));
-    } finally {
-      setTestBusy(false);
-    }
+    setTestInputError(null);
+    void runOutboundTest(server, port);
   };
 
   const validateDraft = async () => {
@@ -661,27 +645,36 @@ export const RoutingOutboundDialog = ({
           <div>
             <h3 id={baseId + "-live-title"}>4. Live test</h3>
             <p className="ui-field__hint">
-              Test the real server connection and run the daemon checker on the draft before saving.
-              Nothing is applied or sent through the tunnel.
+              Test the server’s TCP endpoint in the background or run the daemon checker on the draft.
+              Find the server result in the Outbounds table when that endpoint is configured.
             </p>
           </div>
           <div className="routing-outbound-dialog__actions">
-            <Button size="sm" loading={testBusy} disabled={busy} onClick={() => void testServer()}>
+            <Button size="sm" loading={serverTest?.running} disabled={busy} onClick={testServer}>
               Test server
             </Button>
+            {!serverTest?.running && (testResult || testError) && <Button size="sm" onClick={() => {
+              clearOutboundTest(server, port);
+              setTestInputError(null);
+            }}>Clear server result</Button>}
             <Button size="sm" loading={checkBusy} disabled={busy} onClick={() => void validateDraft()}>
               Validate draft
             </Button>
+            {!checkBusy && (checkResult || checkError) && <Button size="sm" onClick={() => {
+              setCheckResult(null);
+              setCheckError(null);
+            }}>Clear draft validation</Button>}
           </div>
         </header>
         <p className="ui-field__hint" dir="ltr">
           Target: <strong>{readString(draft.server).trim() || "server not set"}:{readOutboundFieldValue(draft, "server_port").trim() || "port not set"}</strong>
         </p>
+        {serverTest?.running && <p className="ui-field__hint" role="status">Testing the server in the background…</p>}
         {testError && <ErrorBanner message={testError} />}
         {checkError && <ErrorBanner message={checkError} />}
         {(testResult || checkResult) && (
           <div className="routing-live-test" role="status" aria-live="polite">
-            <div className="log-table-wrap">
+            <div className="log-table-wrap" role="region" aria-label="Outbound test results" tabIndex={0}>
               <table className="routing-live-table">
                 <caption className="ui-visually-hidden">Live outbound test results</caption>
                 <thead>

@@ -19,6 +19,7 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 use crate::ne_xpc::{XpcConnection, XpcReceive};
 use anyhow::{Context as _, Result, bail};
+use ordonnanz_client_core::domain_cache::DomainCache;
 use ordonnanz_client_core::handoff::FlowHandoff;
 use ordonnanz_client_core::netstack::{
     NetstackConfig, NetstackError, ProfileDialer, run_flow_loop_with_observer,
@@ -33,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::control::{ControlBackend, NeSessionSpec};
+use crate::control::{ControlBackend, NeDnsReply, NeSessionSpec};
 
 const MAX_DNS_IN_FLIGHT: usize = 32;
 
@@ -265,7 +266,9 @@ async fn run_session(
     let (output, output_rx) = mpsc::channel::<Vec<u8>>(64);
     let writer = tokio::spawn(write_packets(writer, output_rx));
     let mtu = spec.netstack.mtu.clamp(576, MAX_PAYLOAD);
+    let domains = Arc::new(DomainCache::default());
     let device = NeTunDevice {
+        domains: Arc::clone(&domains),
         incoming,
         output,
         mtu,
@@ -276,9 +279,9 @@ async fn run_session(
     let observer = backend.flow_observer();
     let result = run_flow_loop_with_observer(
         device,
-        Arc::new(FlowHandoff::new(Arc::new(ProfileDialer::new(
-            spec.outbound,
-        )))),
+        Arc::new(FlowHandoff::new(Arc::new(
+            ProfileDialer::new(spec.outbound).with_domains(domains),
+        ))),
         NetstackConfig {
             mtu,
             ..spec.netstack
@@ -438,7 +441,29 @@ fn build_ipv4_udp_response(query: &UdpQueryPacket, payload: &[u8]) -> Vec<u8> {
     packet
 }
 
+// Do not learn from failed, oversized or undeliverable replies. Register before
+// publishing the packet so the first connection can use the hint.
+async fn deliver_dns(
+    reply: NeDnsReply,
+    query: &UdpQueryPacket,
+    output: &mpsc::Sender<Vec<u8>>,
+    domains: &DomainCache,
+) {
+    if reply.response.len().saturating_add(28) > MAX_PAYLOAD {
+        return;
+    }
+    let Ok(slot) = output.reserve().await else {
+        return;
+    };
+    let packet = build_ipv4_udp_response(query, &reply.response);
+    if let Some((name, answer)) = reply.observation {
+        domains.record_resolution(&name, &answer);
+    }
+    slot.send(packet);
+}
+
 struct NeTunDevice {
+    domains: Arc<DomainCache>,
     incoming: mpsc::Receiver<Frame>,
     output: mpsc::Sender<Vec<u8>>,
     mtu: usize,
@@ -488,6 +513,7 @@ impl TunDevice for NeTunDevice {
                                         Arc::clone(&self.dns_slots).try_acquire_owned()
                                     {
                                         let backend = Arc::clone(dns_backend);
+                                        let domains = Arc::clone(&self.domains);
                                         let output = self.output.clone();
                                         let dns_query = dns_query.to_vec();
                                         tokio::spawn(async move {
@@ -497,14 +523,13 @@ impl TunDevice for NeTunDevice {
                                             })
                                             .await;
                                             if let Ok(Some(response)) = resolved {
-                                                if response.len().saturating_add(28) <= MAX_PAYLOAD
-                                                {
-                                                    let packet = build_ipv4_udp_response(
-                                                        &query_packet,
-                                                        &response,
-                                                    );
-                                                    let _ = output.send(packet).await;
-                                                }
+                                                deliver_dns(
+                                                    response,
+                                                    &query_packet,
+                                                    &output,
+                                                    &domains,
+                                                )
+                                                .await;
                                             }
                                         });
                                     }
@@ -707,7 +732,9 @@ mod tests {
         let pending = ledger.connections(1);
         assert_eq!(pending.summary.active.pending, 1);
 
+        let domains = Arc::new(DomainCache::default());
         let dialer = ProfileDialer::new(ordonnanz_client_core::VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: "127.0.0.1".to_string(),
             port: 9,
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),
@@ -718,6 +745,12 @@ mod tests {
             post_quantum: Default::default(),
             mark: None,
         });
+        let dialer = FlowHandoff::new(Arc::new(dialer.with_domains(domains.clone())));
+        domains.record("video.example", &[key.destination.ip()]);
+        assert_eq!(
+            dialer.cached_domain(key.destination.ip()).as_deref(),
+            Some("video.example")
+        );
         let _dial = dialer.dial_observed(
             Target::new(Host::Ipv4(Ipv4Addr::new(203, 0, 113, 10)), 443),
             1,
@@ -761,6 +794,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    #[tokio::test]
+    async fn native_dns_hints_follow_delivered_answers_and_stay_in_one_session() {
+        let domains = DomainCache::default();
+        let query = UdpQueryPacket {
+            source: [10, 0, 0, 2],
+            destination: [10, 0, 0, 1],
+            source_port: 53000,
+        };
+        let (output, mut packets) = mpsc::channel(1);
+        let ips = ["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+        let answer = |ip| ordonnanz_dns::Resolution {
+            answers: vec![ip],
+            source: ordonnanz_dns::AnswerSource::Upstream,
+            server: None,
+        };
+        for (i, ip) in ips.into_iter().enumerate() {
+            let mut wire =
+                b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05video\x07example\x00"
+                    .to_vec();
+            wire.extend_from_slice(&[0, if i == 0 { 1 } else { 28 }, 0, 1]);
+            let response =
+                ordonnanz_client_core::dns_server::encode_response(&wire, wire.len(), &[ip], 60, 0);
+            let reply = NeDnsReply {
+                response: response.clone(),
+                observation: Some(("video.example".into(), answer(ip))),
+            };
+            deliver_dns(reply, &query, &output, &domains).await;
+            assert_eq!(&packets.recv().await.unwrap()[28..], &response);
+            assert_eq!(
+                domains.scheduling_hint(ip).as_deref(),
+                Some("video.example")
+            );
+            assert_eq!(DomainCache::default().scheduling_hint(ip), None);
+        }
+        let other = "192.0.2.2".parse().unwrap();
+        let make_reply = |size| NeDnsReply {
+            response: vec![0; size],
+            observation: Some(("download.example".into(), answer(other))),
+        };
+        deliver_dns(make_reply(MAX_PAYLOAD), &query, &output, &domains).await;
+        assert!(packets.try_recv().is_err());
+        drop(packets);
+        deliver_dns(make_reply(12), &query, &output, &domains).await;
+        assert_eq!(domains.scheduling_hint(other), None);
+    }
+
     #[test]
     fn dns_udp_packets_are_classified_and_answered_with_swapped_endpoints() {
         let mut packet = vec![0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0];
@@ -798,6 +877,7 @@ mod tests {
             let (output, _output_rx) = mpsc::channel(4);
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let mut device = NeTunDevice {
+                domains: Arc::new(DomainCache::default()),
                 incoming: frame_rx,
                 output,
                 mtu: 1420,
@@ -833,6 +913,7 @@ mod tests {
             let writer = tokio::spawn(write_packets(FrameWriter::Unix(write_half), output_rx));
             let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let mut device = NeTunDevice {
+                domains: Arc::new(DomainCache::default()),
                 incoming: frame_rx,
                 output,
                 mtu: 1420,

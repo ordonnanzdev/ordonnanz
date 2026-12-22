@@ -589,7 +589,8 @@ fn recover_network_manager_connectivity(restore_file: &Path, effective_uid: u32)
 
 /// Run until the listening socket fails.
 ///
-/// A session [`Request::Shutdown`] tears down every host change for that session, then the
+/// A session [`Request::Shutdown`] tears down TUN-owned routes and DNS settings. The
+/// separately armed kill switch stays until explicit release. The
 /// helper keeps listening for the next daemon session. The packaged systemd/OpenRC service
 /// therefore stays available across disconnect and reconnect and across desktop restarts.
 ///
@@ -642,14 +643,16 @@ fn run_with_authorizer(socket_path: &str, authorizer: Authorizer) -> Result<()> 
         // Each connection is a fresh daemon session: snapshot numbering restarts at zero
         // and no host state from an earlier peer can leak into the next session.
         recover_network_manager_connectivity(Path::new(NETWORKMANAGER_RESTORE_FILE), effective_uid);
-        let mut state = State::default();
+        let mut state = State {
+            peer_uid: peer.uid,
+            ..State::default()
+        };
         if let Err(error) = state.serve(&mut stream) {
             state.teardown_session();
             let _ = std::fs::remove_file(socket_path);
             return Err(error);
         }
-        // A shutdown request, client disconnect or malformed session must not leave
-        // routes/firewall/TUN state behind for the next peer; keep the service listening.
+        // Session teardown leaves only the explicit kill switch, if armed.
         state.teardown_session();
     }
 
@@ -672,6 +675,8 @@ fn send_denial(stream: &mut UnixStream, detail: &str) -> Result<()> {
 }
 
 struct State {
+    peer_uid: u32,
+    kill_switch_bootstrap: bool,
     snapshot: u64,
     tun: Option<LinuxTun>,
     routes: Vec<Route>,
@@ -692,6 +697,8 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            peer_uid: 0,
+            kill_switch_bootstrap: false,
             snapshot: 0,
             tun: None,
             routes: Vec::new(),
@@ -784,6 +791,59 @@ impl State {
                 rules,
                 allowed_marks,
             } => (self.apply_firewall(&rules, &allowed_marks), None),
+            Request::ArmKillSwitch { endpoints } => {
+                let Some(tun) = self.tun.as_ref() else {
+                    return (invalid("kill switch requires an open TUN".to_owned()), None);
+                };
+                let response = match LinuxNetwork::new().arm_kill_switch(
+                    tun.name(),
+                    self.peer_uid,
+                    &endpoints,
+                ) {
+                    Ok(()) => Response::Ok,
+                    Err(error) => invalid(format!("cannot install the kill switch: {error}")),
+                };
+                (response, None)
+            }
+            Request::HoldKillSwitch { bootstrap_dns } => {
+                let response =
+                    match LinuxNetwork::new().hold_kill_switch(self.peer_uid, &bootstrap_dns) {
+                        Ok(()) => {
+                            self.kill_switch_bootstrap = !bootstrap_dns.is_empty();
+                            Response::Ok
+                        }
+                        Err(error) => invalid(format!("cannot install the kill switch: {error}")),
+                    };
+                (response, None)
+            }
+            Request::ReleaseKillSwitch => {
+                let response = match LinuxNetwork::new().release_kill_switch() {
+                    Ok(()) => {
+                        self.kill_switch_bootstrap = false;
+                        Response::Ok
+                    }
+                    Err(error) => invalid(format!("cannot release the kill switch: {error}")),
+                };
+                (response, None)
+            }
+            Request::SetProfileSwitchGuard { enabled } => {
+                let network = LinuxNetwork::new();
+                let result = if enabled {
+                    network.hold_kill_switch(self.peer_uid, &[])
+                } else {
+                    network.release_kill_switch()
+                };
+                (
+                    match result {
+                        Ok(()) => {
+                            self.kill_switch_bootstrap = false;
+                            Response::Ok
+                        }
+                        Err(error) => invalid(format!("profile switch firewall: {error}")),
+                    },
+                    None,
+                )
+            }
             Request::SetDnsCapture {
                 enabled,
                 redirect_port,
@@ -798,6 +858,10 @@ impl State {
             }
             Request::MarkSocket { mark } => (self.mark_socket(mark, descriptor), None),
             Request::AllowDirect { destination } => (self.allow_direct(destination), None),
+            Request::SetTestSocketPermit { .. } => (
+                invalid("test socket permits are only needed by the macOS helper".to_owned()),
+                None,
+            ),
             Request::RevokeDirect { .. } => (
                 invalid(
                     "direct permit revocation is only supported by the Windows helper".to_string(),
@@ -868,6 +932,15 @@ impl State {
     /// crashed daemon or vanished socket cannot leave routes, firewall rules, TUN address or
     /// capture state installed.
     fn teardown_session(&mut self) {
+        if self.kill_switch_bootstrap {
+            match LinuxNetwork::new().hold_kill_switch(self.peer_uid, &[]) {
+                Ok(()) => self.kill_switch_bootstrap = false,
+                Err(error) => {
+                    eprintln!("ordonnanz-helper: cannot clear VPN DNS bootstrap: {error}")
+                }
+            }
+        }
+
         let network = LinuxNetwork::new();
         for ip in std::mem::take(&mut self.direct_permits) {
             let _ = network.remove_direct_policy_rule(ip);
@@ -1233,6 +1306,159 @@ mod tests {
         let error =
             guard_ruleset(&[], &[], Some("tun\" accept; }"), false, None).expect_err("must refuse");
         assert!(error.contains("characters nft cannot quote"));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Linux network namespace with /dev/net/tun and nftables"]
+    fn kill_switch_blocks_direct_traffic_until_explicit_release() {
+        use std::net::UdpSocket;
+
+        for args in [
+            &["link", "add", "ord-test-phy", "type", "dummy"][..],
+            &["addr", "add", "192.0.2.1/24", "dev", "ord-test-phy"],
+            &[
+                "-6",
+                "addr",
+                "add",
+                "2001:db8::1/64",
+                "dev",
+                "ord-test-phy",
+                "nodad",
+            ],
+            &["link", "set", "ord-test-phy", "up"],
+        ] {
+            assert!(Command::new("ip").args(args).status().unwrap().success());
+        }
+
+        let ipv4 = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let ipv6 = UdpSocket::bind("[::]:0").unwrap();
+        let server = "192.0.2.2:443".parse().unwrap();
+        let dns: SocketAddr = "192.0.2.2:53".parse().unwrap();
+        let server_v6 = "[2001:db8::2]:443".parse().unwrap();
+        let mut state = State::default();
+        assert!(ipv4.send_to(b"before", server).is_ok());
+        assert!(ipv6.send_to(b"before", server_v6).is_ok());
+        assert_eq!(
+            state
+                .apply(
+                    Request::HoldKillSwitch {
+                        bootstrap_dns: vec![]
+                    },
+                    None
+                )
+                .0,
+            Response::Ok
+        );
+        assert!(ipv4.send_to(b"enabled without a tunnel", server).is_err());
+        assert!(
+            ipv6.send_to(b"enabled without a tunnel", server_v6)
+                .is_err()
+        );
+        assert_eq!(
+            state
+                .apply(
+                    Request::HoldKillSwitch {
+                        bootstrap_dns: vec![dns.ip()]
+                    },
+                    None
+                )
+                .0,
+            Response::Ok
+        );
+        assert!(ipv4.send_to(b"unmarked DNS", dns).is_err());
+        let bootstrap = UdpSocket::bind("0.0.0.0:0").unwrap();
+        assert_eq!(
+            state.mark_socket(TRANSPORT_MARK, Some(bootstrap.as_raw_fd())),
+            Response::Ok
+        );
+        assert!(bootstrap.send_to(b"marked DNS", dns).is_ok());
+        assert!(bootstrap.send_to(b"no outside internet", server).is_err());
+        state.teardown_session();
+        assert!(bootstrap.send_to(b"bootstrap session closed", dns).is_err());
+        assert!(matches!(
+            state
+                .apply(
+                    Request::OpenTun {
+                        name: "ord-test-tun".into(),
+                        mtu: 1420
+                    },
+                    None
+                )
+                .0,
+            Response::Tun(_)
+        ));
+        assert_eq!(
+            state
+                .apply(
+                    Request::ArmKillSwitch {
+                        endpoints: vec![server, server_v6]
+                    },
+                    None
+                )
+                .0,
+            Response::Ok
+        );
+        assert_eq!(
+            state
+                .apply(
+                    Request::ApplyFirewall {
+                        rules: Vec::new(),
+                        allowed_marks: vec![TRANSPORT_MARK]
+                    },
+                    None
+                )
+                .0,
+            Response::Ok
+        );
+        assert!(ipv4.send_to(b"unmarked", server).is_err());
+        assert!(ipv6.send_to(b"unmarked", server_v6).is_err());
+        for socket in [&ipv4, &ipv6] {
+            assert_eq!(
+                state.mark_socket(TRANSPORT_MARK, Some(socket.as_raw_fd())),
+                Response::Ok
+            );
+        }
+        assert!(ipv4.send_to(b"vpn", server).is_ok());
+        assert!(ipv6.send_to(b"vpn", server_v6).is_ok());
+        assert!(ipv4.send_to(b"direct DNS", dns).is_err());
+
+        assert_eq!(state.apply(Request::Shutdown, None).0, Response::Ok);
+        let mut next = State::default();
+        let fresh = UdpSocket::bind("0.0.0.0:0").unwrap();
+        assert!(fresh.send_to(b"while disconnected", server).is_err());
+        assert!(ipv4.send_to(b"no extra marked permits", dns).is_err());
+        assert_eq!(next.apply(Request::ReleaseKillSwitch, None).0, Response::Ok);
+        assert!(fresh.send_to(b"released", server).is_ok());
+        // A temporary switch blocks the physical network between helper sessions.
+        assert_eq!(
+            next.apply(Request::SetProfileSwitchGuard { enabled: true }, None)
+                .0,
+            Response::Ok
+        );
+        assert!(fresh.send_to(b"between tunnels", server).is_err());
+        assert!(ipv4.send_to(b"old marked transport", server).is_err());
+        assert!(
+            ipv6.send_to(b"old marked IPv6 transport", server_v6)
+                .is_err()
+        );
+        assert_eq!(next.apply(Request::Shutdown, None).0, Response::Ok);
+        let mut replacement = State::default();
+        assert!(fresh.send_to(b"replacement did not start", server).is_err());
+        assert_eq!(
+            replacement
+                .apply(Request::SetProfileSwitchGuard { enabled: false }, None)
+                .0,
+            Response::Ok
+        );
+        assert!(fresh.send_to(b"switch cancelled", server).is_ok());
+        assert_eq!(next.apply(Request::ReleaseKillSwitch, None).0, Response::Ok);
+        assert!(
+            Command::new("ip")
+                .args(["link", "del", "ord-test-phy"])
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     #[test]

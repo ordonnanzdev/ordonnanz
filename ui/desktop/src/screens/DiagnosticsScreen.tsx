@@ -3,7 +3,10 @@ import logo from "../assets/ordonnanz-logo-icon.png";
 import { networkApi, statusApi } from "../daemonApi";
 import type { EventEntry, LogEntry, StatusResponse } from "../bridge/types";
 import { TruncatedText } from "../components/TruncatedText";
-import { ErrorBanner, Panel, StatusBadge } from "../components/ui";
+import { Badge, Button, ErrorBanner, Panel, StatusBadge } from "../components/ui";
+
+import { DiagnosticsExportDialog } from "./DiagnosticsExportDialog";
+import { desktopBuild, desktopVersion } from "../buildInfo";
 
 export interface ConnectionFinding {
   severity: "ok" | "info" | "warn" | "error";
@@ -17,24 +20,26 @@ const connectionHaystack = (
   events: EventEntry[],
 ): string => {
   const parts: string[] = [];
-  if (status?.last_exit_reason) parts.push(status.last_exit_reason);
+  const activeSince = status?.state === "active" ? status.since : null;
+  const isCurrent = (at: number) => activeSince == null || at > activeSince;
+  if (status?.state !== "active" && status?.last_exit_reason) parts.push(status.last_exit_reason);
   for (const entry of logs.slice(-30)) {
-    if (entry.level === "warn" || entry.level === "error") parts.push(entry.message);
+    if (isCurrent(entry.at) && (entry.level === "warn" || entry.level === "error")) parts.push(entry.message);
   }
   for (const event of events.slice(-30)) {
-    if (
-      event.kind === "reconnect" ||
+    if (isCurrent(event.at) && (
+      event.kind === "reconnect" || event.kind === "reconnect_waiting" ||
       event.kind === "reconnect_failed" ||
       event.kind === "reconnected" ||
       event.kind === "network_change" ||
       event.kind === "network_offline" ||
       event.kind === "network_restored" ||
       event.kind === "up_failed"
-    ) {
-      parts.push(event.kind, event.detail);
+    )) {
+      parts.push(`${event.kind} ${event.detail}`);
     }
   }
-  return parts.join(" ").toLowerCase();
+  return parts.map((part) => part.split(" — ", 1)[0]).join(" ").toLowerCase();
 };
 
 export const diagnoseConnection = (
@@ -57,6 +62,12 @@ export const diagnoseConnection = (
       title: "Connecting or reconnecting",
       detail:
         "The daemon is building the tunnel, routes, firewall and DNS state.",
+    });
+  } else if (status.state === "error" && status.reconnect_pending) {
+    findings.push({
+      severity: "info",
+      title: "Automatic reconnect is waiting",
+      detail: status.last_exit_reason ?? "The daemon will retry when the network is available.",
     });
   } else if (status.state === "error") {
     findings.push({
@@ -114,9 +125,23 @@ export const diagnoseConnection = (
         "Check internet/DNS connectivity and the profile server address. A stale DNS cache can be cleared from Diagnostics or Settings.",
     });
   }
+  if (haystack.includes("reconnect_waiting") || haystack.includes("waiting for the vpn server on the restored network")) {
+    findings.push({
+      severity: "info",
+      title: "Waiting for the VPN server",
+      detail: "The default route is back. Automatic reconnect will continue when the VPN server answers on this network.",
+    });
+  }
+  if (haystack.includes("tunnel dns check failed")) {
+    findings.push({
+      severity: "warn",
+      title: "Tunnel DNS check did not get an answer",
+      detail: "The resolver did not return a usable reply during the connection attempt. Review Routing Core → DNS.",
+    });
+  }
   if (
-    haystack.includes("timed out") ||
-    haystack.includes("timeout") ||
+    haystack.includes("vpn server connection timed out") ||
+    /\bconnecting to \S+ timed out\b/.test(haystack) ||
     haystack.includes("connection refused")
   ) {
     findings.push({
@@ -128,8 +153,11 @@ export const diagnoseConnection = (
   }
   if (
     haystack.includes("pfctl") ||
-    haystack.includes("firewall") ||
-    haystack.includes("route")
+    haystack.includes("pf drop rule") ||
+    haystack.includes("firewall setup failed") ||
+    haystack.includes("firewall rules could not") ||
+    haystack.includes("routes:") ||
+    haystack.includes("route setup failed")
   ) {
     findings.push({
       severity: "warn",
@@ -166,6 +194,7 @@ export const DiagnosticsScreen = () => {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [events, setEvents] = useState<EventEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -194,11 +223,13 @@ export const DiagnosticsScreen = () => {
     };
   }, []);
 
+  const build = desktopBuild();
   const findings = diagnoseConnection(status, logs, events);
   const recentConnectionEvents = events
     .filter((event) =>
       [
         "reconnect",
+        "reconnect_waiting",
         "reconnect_failed",
         "reconnected",
         "network_change",
@@ -225,7 +256,13 @@ export const DiagnosticsScreen = () => {
               key={`${finding.title}-${index}`}
               className={`diagnostics-finding diagnostics-finding--${finding.severity}`}
             >
-              <strong>{finding.title}</strong>
+              <div className="diagnostics-finding__heading">
+                <strong>{finding.title}</strong>
+                <Badge tone={finding.severity === "ok" ? "success"
+                  : finding.severity === "warn" ? "warning" : finding.severity === "error" ? "danger" : "info"}>
+                  {{ ok: "OK", info: "Info", warn: "Warning", error: "Error" }[finding.severity]}
+                </Badge>
+              </div>
               <p className="ui-field__hint">
                 <TruncatedText text={finding.detail} maxChars={240} />
               </p>
@@ -258,10 +295,7 @@ export const DiagnosticsScreen = () => {
           <div>
             <p className="about-brand__name">ordonnanz</p>
             <p className="ui-field__hint">
-              <TruncatedText
-                text="Desktop client 0.1.0 · Tauri 2 host with local daemon bridge"
-                maxChars={120}
-              />
+              Desktop {desktopVersion}{build && <> · Build <bdi>{build}</bdi></>}
             </p>
           </div>
         </div>
@@ -272,20 +306,12 @@ export const DiagnosticsScreen = () => {
           />
         </p>
       </Panel>
-      <Panel title="Diagnostics and support" shortcut="diagnostics.support" description="Safe evidence before opening an issue.">
-        <p>
-          <TruncatedText
-            text="Logs and events are credential-redacted; export a settings backup from Settings to share configuration without subscription HWID, custom parameters or other secrets."
-            maxChars={140}
-          />
-        </p>
-        <p className="ui-field__hint">
-          <TruncatedText
-            text="Platform capability flags and onboarding readiness are on the Permissions page; live connection state, traffic and proxy mode are on Connection."
-            maxChars={140}
-          />
-        </p>
+      <Panel title="Diagnostics and support" shortcut="diagnostics.support"
+        description="Review connection details and recent activity for troubleshooting."
+        actions={<Button onClick={() => setExportOpen(true)}>Export diagnostics report</Button>}>
+        <p>Combine Core &amp; app, Routing and Events with connection and network details in one report.</p>
       </Panel>
+      {exportOpen && <DiagnosticsExportDialog onClose={() => setExportOpen(false)} />}
     </div>
   );
 };

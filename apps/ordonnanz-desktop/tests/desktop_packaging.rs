@@ -552,8 +552,12 @@ fn windows_installer_hooks_use_hidden_lifecycle_commands_and_owned_path_entries(
     let hooks =
         std::fs::read_to_string(root.join("apps/ordonnanz-desktop/windows/installer-hooks.nsh"))
             .expect("installer hooks");
+    assert!(
+        !hooks.contains("taskkill.exe"),
+        "Never kill active tunnels during setup"
+    );
     for needle in [
-        "install --binary \"$INSTDIR\\ordonnanz-helper.exe\" --wintun-dll \"$INSTDIR\\wintun.dll\"",
+        "install --binary \"$INSTDIR\\ordonnanz-helper.exe\" --wintun-dll \"$INSTDIR\\wintun.dll\" --owner-sid \"$OrdonnanzHelperOwner\"",
         "nsExec::ExecToStack",
         "\"$INSTDIR\\ordonnanz-helper.exe\" repair",
         "\"$INSTDIR\\ordonnanz-helper.exe\" uninstall",
@@ -561,7 +565,7 @@ fn windows_installer_hooks_use_hidden_lifecycle_commands_and_owned_path_entries(
         "\"$INSTDIR\\ordonnanz-desktop.exe\" \"%1\"",
         "configure-path.ps1",
         "-WindowStyle Hidden",
-        "taskkill.exe",
+        "Get-Process -Name ordonnanzd,ordonnanz-desktop",
         "NSIS_HOOK_PREINSTALL",
         "NSIS_HOOK_POSTINSTALL",
         "NSIS_HOOK_PREUNINSTALL",
@@ -601,6 +605,32 @@ fn windows_installer_hooks_use_hidden_lifecycle_commands_and_owned_path_entries(
             && !path_script.to_ascii_lowercase().contains("secret"),
         "PATH script must not carry credentials"
     );
+}
+
+#[test]
+fn windows_installers_resolve_the_helper_owner_before_stopping_the_previous_install() {
+    let root = workspace_root();
+    for (path, start) in [
+        (
+            "packaging/windows/installer.nsi",
+            "Section \"ordonnanz\" SecMain",
+        ),
+        (
+            "apps/ordonnanz-desktop/windows/installer-hooks.nsh",
+            "!macro NSIS_HOOK_PREINSTALL",
+        ),
+    ] {
+        let script = std::fs::read_to_string(root.join(path)).expect("installer source");
+        let (_, entry) = script.split_once(start).expect("install entry point");
+        let before_stop = entry
+            .split_once("!insertmacro ORDONNANZ_STOP_BEFORE_INSTALL")
+            .expect("stop step")
+            .0;
+        assert!(
+            before_stop.contains("!insertmacro ORDONNANZ_RESOLVE_HELPER_OWNER"),
+            "{path} must resolve the helper owner before stopping an existing installation"
+        );
+    }
 }
 
 #[test]

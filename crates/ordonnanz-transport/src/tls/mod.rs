@@ -77,6 +77,9 @@ pub enum TlsError {
     /// The server certificate or CertificateVerify signature was rejected.
     #[error("TLS certificate verification failed: {0}")]
     Certificate(String),
+    /// The peer certificate uses a public key algorithm the verifier does not handle.
+    #[error("TLS certificate verification failed: unsupported server certificate key algorithm")]
+    UnsupportedCertificateKey,
     /// The server Finished message did not verify.
     #[error("TLS Finished verification failed")]
     FinishedMismatch,

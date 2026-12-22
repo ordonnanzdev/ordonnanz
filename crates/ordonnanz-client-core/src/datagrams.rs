@@ -3,25 +3,28 @@
 //! Each five-tuple maps to one bounded outbound datagram association. Ingress IPv4/IPv6 UDP
 //! packets are parsed without fragmentation support, their payload is sent through the
 //! association, and replies are rebuilt as checksummed IP/UDP packets for the client. Flow
-//! creation, queued replies and channels are bounded; idle or failed flows are removed and
+//! creation, queued replies and channels are bounded; ordinary idle or failed flows are removed and
 //! aborted. Payload bytes and credentials are never logged.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ordonnanz_core::{Host, Target};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::flows::{FlowKey, Transport};
-use crate::netstack::{FlowDialer, FlowObserver};
+use crate::flows::{AppFocus, DownloadPace, FlowKey, FocusSignal, ReplyClass, Transport};
+use crate::netstack::{Admission, AdmissionQueue, FlowDialer, FlowObserver, reserve_size};
 use crate::outbound::OutboundError;
 use crate::tun::BoxFuture;
 
 const CHANNEL_CAPACITY: usize = 32;
+// Small, per-association headroom for brief game bursts. Never wait on a full
+// upload queue in the shared TUN reader or reorder older datagrams.
+const GAME_HEADROOM: usize = 8;
 const MAX_QUEUED_PACKETS: usize = 256;
 
 /// One direction of a UDP association.
@@ -42,13 +45,77 @@ pub trait DatagramReceiver: Send {
 /// Concurrent sending and receiving halves of one UDP association.
 pub type DatagramHalves = (Box<dyn DatagramSender>, Box<dyn DatagramReceiver>);
 
+// Timestamp replies at receipt. A delayed poll must not extend an idle
+// association's lifetime just because it has not sampled the counters yet.
+struct UdpReceived {
+    opened: Instant,
+    last_ns: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl UdpReceived {
+    fn record(&self, now: Instant, bytes: u64) {
+        let ns = now.saturating_duration_since(self.opened).as_nanos();
+        self.last_ns
+            .store(u64::try_from(ns).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn last_seen(&self) -> Instant {
+        self.opened + Duration::from_nanos(self.last_ns.load(Ordering::Relaxed))
+    }
+}
+
+#[derive(Default)]
+struct IdleOwner {
+    check: Option<tokio::sync::oneshot::Receiver<Option<bool>>>,
+    retry_at: Option<Instant>,
+    missing: bool,
+}
+
+impl IdleOwner {
+    // Silence alone cannot distinguish a lobby from an abandoned UDP socket.
+    fn gone(&mut self, now: Instant, observer: &dyn FlowObserver, id: u64) -> bool {
+        if let Some(check) = self.check.as_mut() {
+            use tokio::sync::oneshot::error::TryRecvError;
+            let result = match check.try_recv() {
+                Ok(value) => value,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Closed) => None,
+            };
+            self.check = None;
+            if result == Some(false) && self.missing {
+                return true;
+            }
+            self.missing = result == Some(false);
+            // Separate misses beyond the platform resolver's two-second cache.
+            self.retry_at = Some(now + Duration::from_secs(if self.missing { 3 } else { 30 }));
+        }
+        if self.retry_at.is_none_or(|at| now >= at) {
+            self.check = observer.udp_owner_present(id);
+            self.retry_at = Some(now + Duration::from_secs(5));
+        }
+        false
+    }
+}
+
 struct UdpFlowEntry {
+    idle_owner: Option<Box<IdleOwner>>,
     span_id: u64,
     sender: mpsc::Sender<Vec<u8>>,
     alive: Arc<AtomicBool>,
     last_seen: Instant,
     bytes_up: Arc<AtomicU64>,
-    bytes_down: Arc<AtomicU64>,
+    bytes_down: Arc<UdpReceived>,
+    gaming: Option<tokio::sync::watch::Receiver<Option<bool>>>,
+    game_batch: bool,
+    focus: Option<Arc<FocusSignal>>,
+    focus_batch: AppFocus,
+    protected: Option<Arc<AtomicBool>>,
+    interactive: Option<Arc<AtomicBool>>,
+    chat_batch: bool,
+    pace: DownloadPace,
+    sampled_bytes: u64,
     task: JoinHandle<()>,
 }
 
@@ -57,11 +124,16 @@ pub struct DatagramTerminator {
     dialer: Arc<dyn FlowDialer>,
     mtu: usize,
     max_flows: usize,
+    pending: AdmissionQueue,
     idle: Duration,
     flows: HashMap<FlowKey, UdpFlowEntry>,
-    output: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    output: mpsc::Sender<Vec<u8>>,
+    replies: mpsc::Receiver<Vec<u8>>,
+    reply_ready: Option<Arc<Notify>>,
     observer: Option<Arc<dyn FlowObserver>>,
     next_id: u64,
+    adaptive_jitter: bool,
+    upload_first: bool,
 }
 
 impl DatagramTerminator {
@@ -86,21 +158,45 @@ impl DatagramTerminator {
         if idle.is_zero() {
             return Err("UDP idle timeout must be greater than zero".to_string());
         }
+        let (output, replies) = mpsc::channel(MAX_QUEUED_PACKETS);
         Ok(Self {
             dialer,
             mtu,
             max_flows,
+            pending: AdmissionQueue::default(),
             idle,
             flows: HashMap::new(),
-            output: Arc::new(Mutex::new(VecDeque::new())),
+            output,
+            replies,
+            reply_ready: None,
             observer: None,
             next_id: 0,
+            adaptive_jitter: true,
+            upload_first: true,
         })
     }
 
     /// Attach a lifecycle observer for tracing; UDP span ids set the high bit.
     pub fn with_observer(mut self, observer: Arc<dyn FlowObserver>) -> Self {
         self.observer = Some(observer);
+        self
+    }
+
+    /// Match the tunnel's segment detection mode for UDP replies.
+    pub(crate) fn with_adaptive_jitter(mut self, enabled: bool) -> Self {
+        self.adaptive_jitter = enabled;
+        self
+    }
+
+    /// Match the configured transfer order when both halves are ready.
+    pub(crate) fn with_upload_first(mut self, enabled: bool) -> Self {
+        self.upload_first = enabled;
+        self
+    }
+
+    /// Wake the shared TUN packet loop as replies arrive. Notify coalesces pending wakes.
+    pub(crate) fn with_reply_notification(mut self, reply_ready: Arc<Notify>) -> Self {
+        self.reply_ready = Some(reply_ready);
         self
     }
 
@@ -111,6 +207,10 @@ impl DatagramTerminator {
 
     /// Feed one raw IP packet; non-UDP or malformed packets are ignored.
     pub fn ingress_packet(&mut self, packet: &[u8]) {
+        self.ingress_checked(packet, None);
+    }
+
+    fn ingress_checked(&mut self, packet: &[u8], checked: Option<Admission>) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -121,11 +221,18 @@ impl DatagramTerminator {
         let now = Instant::now();
         if let Some(entry) = self.flows.get_mut(&key) {
             if entry.alive.load(Ordering::SeqCst) {
-                entry.last_seen = now;
-                if let Err(mpsc::error::TrySendError::Closed(_)) =
-                    entry.sender.try_send(parsed.payload.to_vec())
-                {
-                    entry.alive.store(false, Ordering::SeqCst);
+                if entry.sender.capacity() <= GAME_HEADROOM && !entry.game_batch {
+                    return;
+                }
+                match entry.sender.try_send(parsed.payload.to_vec()) {
+                    Ok(()) => {
+                        entry.last_seen = now;
+                        entry.pace.request(now, parsed.payload.len());
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        entry.alive.store(false, Ordering::SeqCst);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
                 }
                 return;
             }
@@ -136,12 +243,22 @@ impl DatagramTerminator {
             old.task.abort();
         }
         self.sweep(now);
-        while self.flows.len() >= self.max_flows {
-            if !self.evict_oldest() {
-                break;
-            }
+        if checked.is_none()
+            && (self.pending.contains(&key)
+                || (self.flows.len() >= self.max_flows
+                    && self.flows.len()
+                        < self.max_flows.saturating_add(reserve_size(self.max_flows))))
+            && packet.len() <= self.mtu
+            && self.pending.defer(self.observer.as_deref(), &key, packet)
+        {
+            return;
         }
-        let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
+        let class = checked.unwrap_or(Admission::Ordinary);
+        let limit = self.max_flows.saturating_add(class.extra(self.max_flows));
+        if self.flows.len() >= limit && !self.evict_oldest() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY + GAME_HEADROOM);
         let alive = Arc::new(AtomicBool::new(true));
         let target = Target::new(
             host_from_ip(parsed.destination.ip()),
@@ -150,15 +267,32 @@ impl DatagramTerminator {
         let span_id = (1_u64 << 63) | self.next_id;
         self.next_id = self.next_id.wrapping_add(1) & ((1_u64 << 63) - 1);
         let bytes_up = Arc::new(AtomicU64::new(0));
-        let bytes_down = Arc::new(AtomicU64::new(0));
+        let bytes_down = Arc::new(UdpReceived {
+            opened: now,
+            last_ns: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+        });
+        let mut pace = DownloadPace::new(self.adaptive_jitter)
+            .with_domain(self.dialer.cached_domain(parsed.destination.ip()));
+        pace.account_upload(now, parsed.payload.len());
+        let gaming = self.observer.as_ref().and_then(|observer| {
+            observer.opened(span_id, &key);
+            observer.gaming(span_id)
+        });
+        let interactive = self
+            .observer
+            .as_ref()
+            .and_then(|o| o.interactive_udp(span_id));
         let task = handle.spawn(run_udp_flow(
             Arc::clone(&self.dialer),
             target,
             parsed.source,
             parsed.destination,
             parsed.payload.to_vec(),
+            self.upload_first,
             receiver,
-            Arc::clone(&self.output),
+            self.output.clone(),
+            self.reply_ready.clone(),
             self.mtu,
             Arc::clone(&alive),
             Arc::clone(&bytes_up),
@@ -170,43 +304,78 @@ impl DatagramTerminator {
         self.flows.insert(
             key.clone(),
             UdpFlowEntry {
+                idle_owner: None,
                 span_id,
                 sender,
                 alive,
                 last_seen: now,
                 bytes_up,
                 bytes_down,
+                interactive,
+                protected: self
+                    .observer
+                    .as_ref()
+                    .and_then(|o| o.udp_protection(span_id, class)),
+                chat_batch: false,
+                focus: self.observer.as_ref().and_then(|o| o.app_focus(span_id)),
+                focus_batch: AppFocus::Standard,
+                game_batch: gaming.as_ref().is_some_and(|rx| *rx.borrow() == Some(true)),
+                gaming,
+                pace,
+                sampled_bytes: 0,
                 task,
             },
         );
-        if let Some(observer) = &self.observer {
-            observer.opened(span_id, &key);
-        }
     }
 
     /// Drain queued reply packets and expire idle or failed flows.
     pub fn poll(&mut self) -> Vec<Vec<u8>> {
         self.sweep(Instant::now());
-        let mut packets = Vec::new();
-        if let Ok(mut queue) = self.output.lock() {
-            while let Some(packet) = queue.pop_front() {
-                packets.push(packet);
+        for (_, class, packets) in self.pending.ready() {
+            for packet in packets {
+                self.ingress_checked(&packet, Some(class));
             }
+        }
+        // Snapshot the batch so a busy producer cannot monopolize the packet loop.
+        let ready = self.replies.len();
+        let mut packets = Vec::with_capacity(ready);
+        for _ in 0..ready {
+            let Ok(packet) = self.replies.try_recv() else {
+                break;
+            };
+            packets.push(packet);
         }
         packets
     }
 
+    /// Classify a return packet against the last poll's snapshot for its association.
+    pub(crate) fn reply_class(&self, packet: &[u8], now: std::time::Instant) -> ReplyClass {
+        let Some(reply) = parse_udp_packet(packet) else {
+            return ReplyClass::Normal;
+        };
+        let key = FlowKey::new(Transport::Udp, reply.destination, reply.source);
+        self.flows.get(&key).map_or(ReplyClass::Normal, |entry| {
+            if entry.game_batch {
+                ReplyClass::Gaming
+            } else if entry.chat_batch {
+                ReplyClass::Interactive
+            } else {
+                entry.pace.focused_reply(now, entry.focus_batch)
+            }
+        })
+    }
+
     /// Abort every flow task and discard queued replies.
     pub fn shutdown(&mut self) {
+        self.pending = AdmissionQueue::default();
         let flows: Vec<(FlowKey, UdpFlowEntry)> = self.flows.drain().collect();
         for (key, entry) in flows {
             self.report_closed(&key, &entry, "shutdown");
             entry.alive.store(false, Ordering::SeqCst);
             entry.task.abort();
         }
-        if let Ok(mut queue) = self.output.lock() {
-            queue.clear();
-        }
+        // Isolate any senders still winding down from a subsequent session.
+        (self.output, self.replies) = mpsc::channel(MAX_QUEUED_PACKETS);
     }
 
     fn report_closed(&self, key: &FlowKey, entry: &UdpFlowEntry, reason: &str) {
@@ -215,7 +384,7 @@ impl DatagramTerminator {
                 entry.span_id,
                 key,
                 entry.bytes_up.load(Ordering::Relaxed),
-                entry.bytes_down.load(Ordering::Relaxed),
+                entry.bytes_down.bytes.load(Ordering::Relaxed),
                 reason,
             );
         }
@@ -225,8 +394,48 @@ impl DatagramTerminator {
         let idle = self.idle;
         let mut closed = Vec::new();
         self.flows.retain(|key, entry| {
+            entry.chat_batch = entry
+                .interactive
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed));
+            entry.focus_batch = entry
+                .focus
+                .as_ref()
+                .map_or(AppFocus::Standard, |hint| hint.get());
+            // Keep every packet of this flow in the same FIFO throughout a poll.
+            if let Some(rx) = &mut entry.gaming {
+                if rx.has_changed().unwrap_or(true) {
+                    entry.game_batch = *rx.borrow_and_update() == Some(true);
+                }
+            }
+            let received = entry.bytes_down.bytes.load(Ordering::Relaxed);
+            let delta = received.saturating_sub(entry.sampled_bytes);
+            // Receive-only traffic still owns a live association. Do not refresh
+            // this timer for an upload discarded by queue pressure.
+            entry.last_seen = entry.last_seen.max(entry.bytes_down.last_seen());
+            entry.pace.record(now, delta);
+            entry.sampled_bytes = received;
             let alive = entry.alive.load(Ordering::SeqCst);
             let fresh = now.saturating_duration_since(entry.last_seen) <= idle;
+            let protected = entry
+                .protected
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed));
+            if fresh {
+                // Activity invalidates a delayed negative result from an earlier quiet period.
+                entry.idle_owner = None;
+            } else if alive && protected {
+                let Some(observer) = self.observer.as_deref() else {
+                    return true;
+                };
+                if !entry.idle_owner.get_or_insert_with(Default::default).gone(
+                    now,
+                    observer,
+                    entry.span_id,
+                ) {
+                    return true;
+                }
+            }
             if !alive || !fresh {
                 entry.alive.store(false, Ordering::SeqCst);
                 entry.task.abort();
@@ -234,8 +443,14 @@ impl DatagramTerminator {
                     key.clone(),
                     entry.span_id,
                     entry.bytes_up.load(Ordering::Relaxed),
-                    entry.bytes_down.load(Ordering::Relaxed),
-                    if alive { "idle" } else { "error" },
+                    entry.bytes_down.bytes.load(Ordering::Relaxed),
+                    if !alive {
+                        "error"
+                    } else if protected {
+                        "owner-closed"
+                    } else {
+                        "idle"
+                    },
                 ));
                 false
             } else {
@@ -253,7 +468,19 @@ impl DatagramTerminator {
         let Some(key) = self
             .flows
             .iter()
-            .min_by_key(|(_, entry)| entry.last_seen)
+            .filter(|(_, entry)| {
+                !entry.game_batch
+                    && !entry
+                        .protected
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            })
+            .min_by_key(|(_, entry)| {
+                (
+                    entry.chat_batch && entry.last_seen.elapsed() <= Duration::from_secs(2),
+                    entry.last_seen,
+                )
+            })
             .map(|(key, _)| key.clone())
         else {
             return false;
@@ -287,12 +514,14 @@ async fn run_udp_flow(
     source: SocketAddr,
     destination: SocketAddr,
     first: Vec<u8>,
+    upload_first: bool,
     mut queue: mpsc::Receiver<Vec<u8>>,
-    output: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    output: mpsc::Sender<Vec<u8>>,
+    reply_ready: Option<Arc<Notify>>,
     mtu: usize,
     alive: Arc<AtomicBool>,
     bytes_up: Arc<AtomicU64>,
-    bytes_down: Arc<AtomicU64>,
+    bytes_down: Arc<UdpReceived>,
     observer: Option<Arc<dyn FlowObserver>>,
     span_id: u64,
     key: FlowKey,
@@ -321,11 +550,13 @@ async fn run_udp_flow(
         return;
     }
     let first_delta = first.len() as u64;
+    drop(first);
     bytes_up.fetch_add(first_delta, Ordering::Relaxed);
     if let Some(observer) = &observer {
         observer.metered(span_id, &key, first_delta, 0);
     }
     let upload = async {
+        let mut sent = 0;
         while let Some(payload) = queue.recv().await {
             if sender.send_datagram(&payload).await.is_err() {
                 break;
@@ -335,30 +566,56 @@ async fn run_udp_flow(
             if let Some(observer) = &observer {
                 observer.metered(span_id, &key, delta, 0);
             }
+            sent += 1;
+            if sent == 16 {
+                sent = 0;
+                tokio::task::yield_now().await;
+            }
         }
     };
     let download = async {
+        let mut received = 0;
         loop {
             let Ok(payload) = receiver.recv_datagram().await else {
                 break;
             };
             let delta = payload.len() as u64;
-            bytes_down.fetch_add(delta, Ordering::Relaxed);
+            bytes_down.record(Instant::now(), delta);
             if let Some(observer) = &observer {
                 observer.metered(span_id, &key, 0, delta);
             }
-            if let Some(packet) = build_udp_response(source, destination, &payload, mtu) {
-                if let Ok(mut queue) = output.lock() {
-                    if queue.len() < MAX_QUEUED_PACKETS {
-                        queue.push_back(packet);
-                    }
+            let packet = build_udp_response(source, destination, &payload, mtu);
+            drop(payload);
+            if let Some(packet) = packet {
+                // Pause only this receive half. Its upload half can still relay acknowledgments.
+                if output.send(packet).await.is_err() {
+                    break;
+                }
+                if let Some(reply_ready) = &reply_ready {
+                    reply_ready.notify_one();
+                }
+            }
+            if !upload_first {
+                received += 1;
+                if received == 16 {
+                    received = 0;
+                    tokio::task::yield_now().await;
                 }
             }
         }
     };
-    tokio::select! {
-        _ = upload => {}
-        _ = download => {}
+    if upload_first {
+        tokio::select! {
+            biased;
+            _ = upload => {}
+            _ = download => {}
+        }
+    } else {
+        tokio::select! {
+            biased;
+            _ = download => {}
+            _ = upload => {}
+        }
     }
     alive.store(false, Ordering::SeqCst);
 }
@@ -563,6 +820,7 @@ mod tests {
     use crate::outbound::OutboundIo;
     use crate::tun::MockTun;
     use std::io;
+    use std::sync::Mutex;
 
     struct TestSender {
         tx: mpsc::Sender<Vec<u8>>,
@@ -874,6 +1132,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn udp_burst_resumes_in_order_after_the_tunnel_writer_stalls() {
+        for upload_first in [true, false] {
+            check_stalled_download(upload_first).await;
+        }
+    }
+
+    async fn check_stalled_download(upload_first: bool) {
+        let mut relay = DatagramTerminator::new(
+            Arc::new(EchoUdpDialer {
+                targets: Arc::default(),
+            }),
+            1420,
+            4,
+            Duration::from_secs(30),
+        )
+        .unwrap()
+        .with_upload_first(upload_first);
+        let offered = MAX_QUEUED_PACKETS + 16;
+        for index in 0..offered {
+            relay.ingress_packet(&ipv4_udp_packet(
+                Ipv4Addr::new(10, 0, 0, 2),
+                53000,
+                Ipv4Addr::new(203, 0, 113, 1),
+                443,
+                &(index as u32).to_be_bytes(),
+            ));
+            tokio::task::yield_now().await;
+        }
+        let mut replies = relay.poll();
+        assert_eq!(replies.len(), MAX_QUEUED_PACKETS);
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+            replies.extend(relay.poll());
+            if replies.len() == offered {
+                break;
+            }
+        }
+        assert_eq!(replies.len(), offered);
+        for (index, packet) in replies.iter().enumerate() {
+            assert_eq!(
+                parse_udp_packet(packet).unwrap().payload,
+                (index as u32).to_be_bytes()
+            );
+        }
+        relay.shutdown();
+        assert!(relay.poll().is_empty());
+    }
+
+    #[tokio::test]
+    async fn compact_request_reprioritizes_only_its_own_udp_replies() {
+        let mut relay = DatagramTerminator::new(
+            Arc::new(EchoUdpDialer {
+                targets: Arc::default(),
+            }),
+            1420,
+            4,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let packet = |port| {
+            ipv4_udp_packet(
+                Ipv4Addr::new(10, 0, 0, 2),
+                port,
+                Ipv4Addr::new(203, 0, 113, 1),
+                443,
+                &[7; 256],
+            )
+        };
+        relay.ingress_packet(&packet(53000));
+        let first = wait_for_packet(&mut relay).await;
+        relay.ingress_packet(&packet(53001));
+        let second = wait_for_packet(&mut relay).await;
+        for flow in relay.flows.values_mut() {
+            flow.pace.record(Instant::now(), 3 * 1024 * 1024);
+        }
+        assert_eq!(
+            relay.reply_class(&first, Instant::now()),
+            ReplyClass::Download
+        );
+        relay.ingress_packet(&packet(53000));
+        let reply = wait_for_packet(&mut relay).await;
+        assert_eq!(
+            relay.reply_class(&reply, Instant::now()),
+            ReplyClass::Playback
+        );
+        assert_eq!(
+            relay.reply_class(&second, Instant::now()),
+            ReplyClass::Download
+        );
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (_, flow) = relay
+            .flows
+            .iter_mut()
+            .find(|(k, _)| k.source.port() == 53000)
+            .unwrap();
+        flow.gaming = Some(rx);
+        let hint = Arc::new(AtomicBool::new(true));
+        flow.interactive = Some(hint.clone());
+        relay.poll();
+        assert_eq!(
+            relay.reply_class(&first, Instant::now()),
+            ReplyClass::Interactive
+        );
+        hint.store(false, Ordering::Relaxed);
+        assert_eq!(
+            relay.reply_class(&first, Instant::now()),
+            ReplyClass::Interactive
+        );
+        tx.send_replace(Some(true));
+        relay.poll();
+        assert_eq!(
+            relay.reply_class(&first, Instant::now()),
+            ReplyClass::Gaming
+        );
+        tx.send_replace(Some(false));
+        assert_eq!(
+            relay.reply_class(&first, Instant::now()),
+            ReplyClass::Gaming
+        );
+        assert_ne!(
+            relay.reply_class(&second, Instant::now()),
+            ReplyClass::Gaming
+        );
+        relay.poll();
+        assert_ne!(
+            relay.reply_class(&first, Instant::now()),
+            ReplyClass::Gaming
+        );
+    }
+
+    #[tokio::test]
     async fn relays_ipv4_and_ipv6_udp_and_reuses_live_flows() {
         let targets = Arc::new(Mutex::new(Vec::new()));
         let mut terminator = DatagramTerminator::new(
@@ -921,6 +1310,246 @@ mod tests {
         assert_eq!(terminator.active_flows(), 2);
         terminator.shutdown();
         assert_eq!(terminator.active_flows(), 0);
+    }
+
+    #[tokio::test]
+    async fn gaming_udp_reserve_and_full_table_do_not_evict_protected_owners() {
+        struct Owners;
+        impl FlowObserver for Owners {
+            fn opened(&self, _: u64, _: &FlowKey) {}
+            fn closed(&self, _: u64, _: &FlowKey, _: u64, _: u64, _: &str) {}
+            fn admission(
+                &self,
+                key: &FlowKey,
+            ) -> Option<tokio::sync::oneshot::Receiver<Admission>> {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tx.send(match key.source.port() {
+                    53001 | 53002 => Admission::Application,
+                    53003 => Admission::Game,
+                    _ => Admission::Ordinary,
+                })
+                .unwrap();
+                Some(rx)
+            }
+            fn udp_protection(&self, _: u64, _: Admission) -> Option<Arc<AtomicBool>> {
+                Some(Arc::new(AtomicBool::new(true)))
+            }
+        }
+        let mut relay = DatagramTerminator::new(
+            Arc::new(EchoUdpDialer {
+                targets: Arc::default(),
+            }),
+            1420,
+            1,
+            Duration::from_secs(30),
+        )
+        .unwrap()
+        .with_observer(Arc::new(Owners));
+        let packet = |port| {
+            ipv4_udp_packet(
+                Ipv4Addr::new(10, 0, 0, 2),
+                port,
+                Ipv4Addr::new(203, 0, 113, 53),
+                5353,
+                b"x",
+            )
+        };
+        for port in 53000..=53004 {
+            relay.ingress_packet(&packet(port));
+            if port == 53003 {
+                relay.ingress_packet(&packet(port));
+            }
+            relay.poll();
+        }
+        let mut ports: Vec<_> = relay.flows.keys().map(|k| k.source.port()).collect();
+        ports.sort_unstable();
+        assert_eq!(ports, [53000, 53001, 53003]);
+        let game = relay
+            .flows
+            .iter()
+            .find(|(k, _)| k.source.port() == 53003)
+            .unwrap()
+            .1;
+        assert_eq!(game.sender.capacity(), CHANNEL_CAPACITY + GAME_HEADROOM - 1);
+        relay.shutdown();
+    }
+
+    #[tokio::test]
+    async fn gaming_bursts_have_bounded_room_and_survive_ordinary_flow_churn() {
+        let mut relay = DatagramTerminator::new(
+            Arc::new(EchoUdpDialer {
+                targets: Arc::default(),
+            }),
+            1420,
+            2,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let packet = |port| {
+            ipv4_udp_packet(
+                Ipv4Addr::new(10, 0, 0, 2),
+                port,
+                Ipv4Addr::new(203, 0, 113, 53),
+                5353,
+                b"x",
+            )
+        };
+        relay.ingress_packet(&packet(53000));
+        relay.flows.values_mut().next().unwrap().game_batch = true;
+        relay.ingress_packet(&packet(53001));
+        // No await on this single-thread runtime, so the sender cannot drain yet.
+        for _ in 0..50 {
+            relay.ingress_packet(&packet(53000));
+            relay.ingress_packet(&packet(53001));
+        }
+        for (k, v) in &relay.flows {
+            assert_eq!(
+                v.sender.capacity(),
+                if k.source.port() == 53000 {
+                    0
+                } else {
+                    GAME_HEADROOM
+                }
+            );
+        }
+        relay.ingress_packet(&packet(53002));
+        assert_eq!(relay.active_flows(), 2);
+        assert!(relay.flows.keys().any(|k| k.source.port() == 53000));
+        assert!(relay.flows.keys().any(|k| k.source.port() == 53002));
+        relay.shutdown();
+    }
+
+    #[tokio::test]
+    async fn gaming_idle_owner_requires_two_misses_and_discards_stale_results() {
+        struct Owner(Mutex<Vec<Option<bool>>>);
+        impl FlowObserver for Owner {
+            fn opened(&self, _: u64, _: &FlowKey) {}
+            fn closed(&self, _: u64, _: &FlowKey, _: u64, _: u64, _: &str) {}
+            fn udp_protection(&self, _: u64, _: Admission) -> Option<Arc<AtomicBool>> {
+                Some(Arc::new(AtomicBool::new(true)))
+            }
+            fn udp_owner_present(
+                &self,
+                _: u64,
+            ) -> Option<tokio::sync::oneshot::Receiver<Option<bool>>> {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tx.send(self.0.lock().unwrap().remove(0)).unwrap();
+                Some(rx)
+            }
+        }
+        let owner = Arc::new(Owner(Mutex::new(vec![
+            Some(true),
+            Some(false),
+            None,
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+        ])));
+        let mut relay = DatagramTerminator::new(
+            Arc::new(EchoUdpDialer {
+                targets: Arc::default(),
+            }),
+            1420,
+            1,
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .with_observer(owner.clone());
+        relay.ingress_packet(&ipv4_udp_packet(
+            Ipv4Addr::new(10, 0, 0, 2),
+            53000,
+            Ipv4Addr::new(203, 0, 113, 53),
+            5353,
+            b"x",
+        ));
+        let start = relay.flows.values().next().unwrap().last_seen;
+        let at = |s| start + Duration::from_secs(s);
+        for s in [11, 41, 44, 74] {
+            relay.sweep(at(s));
+            relay.sweep(at(s));
+            assert_eq!(relay.active_flows(), 1);
+        }
+        relay.sweep(at(77));
+        // A fresh reply invalidates the second negative lookup.
+        relay
+            .flows
+            .values()
+            .next()
+            .unwrap()
+            .bytes_down
+            .record(at(77), 32);
+        relay.sweep(at(77));
+        relay.sweep(at(88));
+        relay.sweep(at(88));
+        relay.sweep(at(90));
+        assert_eq!(relay.active_flows(), 1);
+        relay.sweep(at(91));
+        relay.sweep(at(91));
+        assert_eq!(relay.active_flows(), 0);
+        assert!(owner.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gaming_quiet_socket_survives_idle_and_eviction_but_transport_failure_releases_it() {
+        let mut relay = DatagramTerminator::new(
+            Arc::new(EchoUdpDialer {
+                targets: Arc::default(),
+            }),
+            1420,
+            1,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let packet = |port| {
+            ipv4_udp_packet(
+                Ipv4Addr::new(10, 0, 0, 2),
+                port,
+                Ipv4Addr::new(203, 0, 113, 53),
+                5353,
+                b"x",
+            )
+        };
+        relay.ingress_packet(&packet(53000));
+        let flow = relay.flows.values_mut().next().unwrap();
+        flow.protected = Some(Arc::new(AtomicBool::new(true)));
+        let alive = flow.alive.clone();
+        let now = flow.last_seen + Duration::from_secs(3600);
+        relay.sweep(now);
+        assert_eq!(relay.active_flows(), 1);
+        relay.ingress_packet(&packet(53001));
+        assert!(relay.flows.keys().any(|k| k.source.port() == 53000));
+        alive.store(false, Ordering::SeqCst);
+        relay.sweep(now);
+        assert_eq!(relay.active_flows(), 0);
+    }
+
+    #[tokio::test]
+    async fn gaming_receive_only_udp_stays_live_until_both_directions_idle() {
+        let idle = Duration::from_secs(10);
+        let mut relay = DatagramTerminator::new(
+            Arc::new(EchoUdpDialer {
+                targets: Arc::default(),
+            }),
+            1420,
+            2,
+            idle,
+        )
+        .unwrap();
+        relay.ingress_packet(&ipv4_udp_packet(
+            Ipv4Addr::new(10, 0, 0, 2),
+            53000,
+            Ipv4Addr::new(203, 0, 113, 53),
+            5353,
+            b"x",
+        ));
+        let flow = relay.flows.values().next().unwrap();
+        let now = flow.last_seen + idle + Duration::from_secs(1);
+        flow.bytes_down.record(now, 256);
+        relay.sweep(now);
+        assert_eq!(relay.active_flows(), 1);
+        relay.sweep(now + idle + Duration::from_secs(1));
+        assert_eq!(relay.active_flows(), 0);
     }
 
     #[tokio::test]
@@ -1032,8 +1661,8 @@ mod tests {
         assert_eq!(terminator.active_flows(), 0);
     }
 
-    #[tokio::test]
-    async fn run_flow_loop_relays_udp_over_mock_tun() {
+    #[tokio::test(start_paused = true)]
+    async fn run_flow_loop_relays_udp_before_the_next_tick() {
         let targets = Arc::new(Mutex::new(Vec::new()));
         let (tun, mut handle) = MockTun::pair("tun0", 1420);
         let loop_task = tokio::spawn(run_flow_loop(
@@ -1048,6 +1677,7 @@ mod tests {
             5353,
             b"ping",
         );
+        let started = tokio::time::Instant::now();
         handle.inbound.send(packet).await.expect("inject UDP");
         let reply = tokio::time::timeout(Duration::from_secs(2), handle.outbound.recv())
             .await
@@ -1055,6 +1685,11 @@ mod tests {
             .expect("reply");
         let parsed = parse_udp_packet(&reply).expect("reply packet");
         assert_eq!(parsed.payload, b"ping");
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "reply waited for a timer"
+        );
         drop(handle.inbound);
         let result = tokio::time::timeout(Duration::from_secs(2), loop_task)
             .await

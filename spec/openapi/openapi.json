@@ -1554,6 +1554,46 @@
           }
         }
       },
+      "FlowByteTotals": {
+        "type": "object",
+        "description": "Upload and download byte totals for one outcome.",
+        "properties": {
+          "down": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Downloaded bytes.",
+            "minimum": 0
+          },
+          "up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Uploaded bytes.",
+            "minimum": 0
+          }
+        }
+      },
+      "FlowSessionBytes": {
+        "type": "object",
+        "description": "Session byte totals split by route decision.",
+        "properties": {
+          "blocked": {
+            "$ref": "#/components/schemas/FlowByteTotals",
+            "description": "Blocked flows always carry zero bytes."
+          },
+          "direct": {
+            "$ref": "#/components/schemas/FlowByteTotals",
+            "description": "Bytes carried by direct flows."
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/FlowByteTotals",
+            "description": "Bytes carried by proxy/tunnel flows."
+          },
+          "unknown": {
+            "$ref": "#/components/schemas/FlowByteTotals",
+            "description": "Bytes whose route decision could not be attributed."
+          }
+        }
+      },
       "GenerationView": {
         "type": "object",
         "description": "A configuration generation.",
@@ -2727,6 +2767,15 @@
           "stale"
         ]
       },
+      "StartupDnsWarning": {
+        "type": "string",
+        "description": "A non-blocking DNS finding from the last connection attempt.",
+        "enum": [
+          "no_usable_answer",
+          "some_names_unresolved",
+          "unexpected_address"
+        ]
+      },
       "StatusResponse": {
         "type": "object",
         "description": "Current daemon state.",
@@ -2805,12 +2854,37 @@
             ],
             "description": "Active profile name, when any."
           },
+          "profile_switch_guard": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The firewall is held for an in-progress or failed profile switch."
+          },
+          "reconnect_pending": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The daemon intends to resume the interrupted tunnel automatically."
+          },
           "resolver": {
             "type": [
               "string",
               "null"
             ],
             "description": "Local resolver identity, when bound."
+          },
+          "session_bytes_by_decision": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FlowSessionBytes",
+                "description": "Route breakdown for the current or most recently ended connection session."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "since": {
             "type": [
@@ -2819,6 +2893,17 @@
             ],
             "format": "int64",
             "description": "Unix seconds when the current state began."
+          },
+          "startup_dns_warning": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StartupDnsWarning",
+                "description": "DNS issue observed at startup for the active tunnel, if any."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "startup_stage": {
             "type": [

@@ -110,6 +110,12 @@ impl PauseRunner for SystemPauseRunner {
             other => other,
         };
         let mut command = std::process::Command::new(executable);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         command.args(args);
         if stdin.is_some() {
             command.stdin(std::process::Stdio::piped());

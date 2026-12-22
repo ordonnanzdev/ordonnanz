@@ -1,5 +1,6 @@
 export const ALLOWED_SCREENS = [
   "connection", "profiles", "logs", "connections",
+  "gaming",
   "testing", "routing", "route-tester", "network-testing", "dns", "core", "settings", "onboarding", "diagnostics",
 ] as const;
 export type DeepLinkScreen = (typeof ALLOWED_SCREENS)[number];

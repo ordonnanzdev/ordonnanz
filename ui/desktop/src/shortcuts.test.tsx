@@ -26,6 +26,7 @@ import {
   describeElementHintTarget,
   elementHintKeys,
   executeShortcutEffect,
+  openElementHints,
 } from "./shortcutEffects";
 
 const LINUX_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36";
@@ -47,6 +48,14 @@ describe("desktop shortcut catalog and chord grammar", () => {
     }
   });
 
+  it("focuses the Test panel from Connection with 2", () => {
+    const bindings = resolveShortcutBindings(undefined, "linux");
+    expect(findShortcutAction(bindings, "2", "page", "connection", "linux")).toMatchObject({
+      target: "connection.profile-test",
+      effect: "section",
+    });
+  });
+
   it("uses the active Network Testing tab to find shortcuts with a shared key", () => {
     const bindings = resolveShortcutBindings(undefined, "linux");
     expect(findShortcutAction(bindings, "t", "page", "route-tester", "linux", "connection")?.id).toBe("page.testing.run");
@@ -64,6 +73,7 @@ describe("desktop shortcut catalog and chord grammar", () => {
       "profiles",
       "logs",
       "connections",
+      "gaming",
       "routing",
       "routing-system",
       "route-tester",
@@ -274,6 +284,55 @@ describe("desktop shortcut catalog and chord grammar", () => {
     expect(calls).toContain("inside:set:tabindex");
     expect(calls).toContain("inside:class:shortcut-target-flash");
     expect(executeShortcutEffect({ target: "missing", effect: "click" }, doc)).toBe(false);
+  });
+
+  it("focuses the visible shortcut target before activating it in the topmost dialog", () => {
+    const calls: string[] = [];
+    const background = { click: vi.fn() };
+    const hidden = { click: vi.fn(), getClientRects: () => ({ length: 0 }) };
+    const visible = {
+      focus: () => calls.push("focus"),
+      click: () => calls.push("click"),
+    };
+    const editor = { contains: () => false };
+    const confirmation = { contains: (element: unknown) => element === visible || element === hidden };
+    const doc = {
+      querySelector: () => null,
+      querySelectorAll: (selector: string) => selector.includes("aria-modal")
+        ? [editor, confirmation]
+        : selector.includes('"confirm"') ? [background, hidden, visible] : [background, hidden],
+    };
+
+    expect(executeShortcutEffect({ target: "confirm" }, doc)).toBe(true);
+    expect(calls).toEqual(["focus", "click"]);
+    expect(executeShortcutEffect({ target: "background" }, doc)).toBe(false);
+    expect(background.click).not.toHaveBeenCalled();
+    expect(hidden.click).not.toHaveBeenCalled();
+  });
+
+  it("restores existing ARIA shortcuts and clears temporary hints when hint mode ends", () => {
+    const attributes = Array.from({ length: 80 }, () => new Map<string, string>());
+    attributes[0].set("aria-keyshortcuts", "Control+1");
+    const targets = attributes.map((attrs) => ({
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, value: string) => attrs.set(name, value),
+      removeAttribute: (name: string) => attrs.delete(name),
+    }));
+    const close = openElementHints({
+      querySelector: () => null,
+      querySelectorAll: () => targets,
+      body: { appendChild: vi.fn() },
+      createElement: () => ({}),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    const assigned = attributes.flatMap((attrs) => attrs.get("data-element-hint") ?? []);
+    expect(assigned).toEqual(elementHintKeys(targets.length));
+    close();
+    expect(attributes[0].get("aria-keyshortcuts")).toBe("Control+1");
+    expect(attributes.slice(1).every((attrs) => attrs.size === 0)).toBe(true);
+    expect(attributes[0].has("data-element-hint")).toBe(false);
   });
 
   it("builds the complete searchable shortcut directory", () => {

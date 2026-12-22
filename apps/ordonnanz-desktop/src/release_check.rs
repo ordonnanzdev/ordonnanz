@@ -434,19 +434,24 @@ pub async fn install_update(
         .await?;
     let bridge = bridge.inner().clone();
     let supervisor = supervisor.inner().clone();
-    #[cfg(not(windows))]
     let version = update.receipt.version.clone();
     #[cfg(windows)]
     let digest = update.signed_digest();
-    tokio::task::spawn_blocking(move || -> Result<(), &'static str> {
+    let restart = tokio::task::spawn_blocking(move || -> Result<bool, &'static str> {
         const BUSY: &str = "An active connection cannot be replaced safely.";
         let status = bridge.status().map_err(|_| BUSY)?;
         if bridge.update_proxy().map_err(|_| BUSY)?.is_some() {
             return Err(BUSY);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if status.state == "active" {
-            return supervisor.install_connected(&directory.path().join(filename), &version);
+            supervisor.install_connected(
+                &directory.path().join(filename),
+                &version,
+                #[cfg(windows)]
+                &digest,
+            )?;
+            return Ok(true);
         }
         if status.state != "idle" {
             return Err(BUSY);
@@ -456,7 +461,7 @@ pub async fn install_update(
             crate::update_install::schedule_windows(&directory.path().join(&filename), &digest)?;
             let _ = directory.keep();
             supervisor.finish(false);
-            Ok(())
+            Ok(false)
         }
         #[cfg(not(windows))]
         {
@@ -467,15 +472,16 @@ pub async fn install_update(
                 return Err(BUSY);
             }
             supervisor.finish(false);
-            Ok(())
+            Ok(true)
         }
     })
     .await
     .map_err(|_| INVALID_RELEASE)??;
-    #[cfg(windows)]
-    app.exit(0);
-    #[cfg(not(windows))]
-    app.request_restart();
+    if restart {
+        app.request_restart();
+    } else {
+        app.exit(0);
+    }
     Ok(())
 }
 

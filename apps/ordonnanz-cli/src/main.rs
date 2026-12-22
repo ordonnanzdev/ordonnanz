@@ -56,6 +56,14 @@ enum Command {
     /// Query or control the running client daemon.
     #[cfg(not(target_os = "android"))]
     Status(daemon_cli::StatusArgs),
+    /// Coordinate a native installer with the active tunnel (prepare, version, abort).
+    #[cfg(not(target_os = "android"))]
+    LiveUpdate {
+        /// Installer transaction ID (32 hexadecimal digits).
+        transaction: String,
+        /// prepare, abort, or the expected installed version.
+        action: String,
+    },
     /// Ask the daemon to activate a profile.
     #[cfg(not(target_os = "android"))]
     Up(daemon_cli::UpArgs),
@@ -270,6 +278,21 @@ fn run() -> anyhow::Result<ExitCode> {
         Command::Route(args) => dns_cli::run_route(&args),
         #[cfg(not(target_os = "android"))]
         Command::Status(args) => Ok(daemon_cli::run_status(&args)),
+        #[cfg(not(target_os = "android"))]
+        Command::LiveUpdate {
+            transaction,
+            action,
+        } => {
+            let request = ordonnanz_control::daemon::LiveUpdateRequest {
+                transaction,
+                action,
+            };
+            anyhow::ensure!(
+                daemon_cli::client(None)?.live_update(&request)?,
+                "handoff refused"
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         #[cfg(not(target_os = "android"))]
         Command::Up(args) => Ok(daemon_cli::run_up(&args)),
         #[cfg(not(target_os = "android"))]

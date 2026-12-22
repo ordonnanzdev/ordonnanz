@@ -281,6 +281,26 @@ impl OutboundConfig {
     }
 }
 
+/// Open a regular TCP flow using the session's verified XHTTP transports.
+/// Other protocols keep their own connection and policy handling.
+///
+/// # Errors
+/// Returns the selected outbound's configuration, handshake or connection error.
+pub async fn connect_pooled(
+    config: &OutboundConfig,
+    target: Target,
+    pool: &crate::outbound::XhttpPool,
+    generation: u64,
+    tag: &str,
+) -> Result<Box<dyn OutboundIo>, OutboundError> {
+    match config {
+        OutboundConfig::Vless(vless) if vless.tls.is_some() && vless.xhttp.is_some() => {
+            pool.connect(vless, target, generation, tag).await
+        }
+        _ => connect_outbound(config, target).await,
+    }
+}
+
 /// Open a target stream through one validated outbound.
 ///
 /// # Errors

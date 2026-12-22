@@ -61,6 +61,22 @@ pub fn dns_query_a(
 ///
 /// Returns an error on timeout, a malformed reply or an answer without IPv4 records.
 pub async fn check_local_dns(port: u16, name: &str, timeout: Duration) -> std::io::Result<()> {
+    if local_dns_answers(port, name, timeout).await?.is_empty() {
+        return Err(invalid("local DNS returned no IPv4 answers"));
+    }
+    Ok(())
+}
+
+/// Ask the tunnel's IPv4 loopback resolver and return its A records.
+///
+/// # Errors
+///
+/// Returns an error on timeout, an invalid name or a malformed DNS reply.
+pub async fn local_dns_answers(
+    port: u16,
+    name: &str,
+    timeout: Duration,
+) -> std::io::Result<Vec<Ipv4Addr>> {
     let transaction = transaction_id();
     let query = build_query(transaction, name)?;
     let exchange = async {
@@ -69,10 +85,7 @@ pub async fn check_local_dns(port: u16, name: &str, timeout: Duration) -> std::i
         socket.send(&query).await?;
         let mut buffer = [0; 4096];
         let length = socket.recv(&mut buffer).await?;
-        if parse_answer(transaction, &buffer[..length])?.is_empty() {
-            return Err(invalid("local DNS returned no IPv4 answers"));
-        }
-        Ok(())
+        parse_answer(transaction, &buffer[..length])
     };
     tokio::time::timeout(timeout, exchange).await.map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::TimedOut, "tunnel DNS check timed out")
@@ -156,7 +169,7 @@ fn stun_request() -> (Vec<u8>, [u8; 12]) {
 ///
 /// # Errors
 ///
-/// Returns an I/O error on timeout, connection failure, or a short echo.
+/// Returns an I/O error on timeout, connection failure, or an incomplete or mismatched echo.
 pub fn canary_transfer(
     server: SocketAddr,
     payload: usize,
@@ -166,22 +179,48 @@ pub fn canary_transfer(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
-    let mut body = vec![0x5A_u8; payload];
-    // A trailing newline keeps the 1400-byte payload intact while working with
-    // line-delimited public echo canaries that flush only on a complete line.
-    if let Some(last) = body.last_mut() {
-        *last = b'\n';
-    }
+    let body = canary_payload(payload);
     stream.write_all(&body)?;
     stream.shutdown(std::net::Shutdown::Write)?;
 
-    let mut echoed = Vec::with_capacity(payload);
-    stream.read_to_end(&mut echoed)?;
-    if echoed.len() != payload {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("canary echoed {} of {payload} bytes", echoed.len()),
-        ));
+    // An echo server can keep the connection open after delivering the reply.
+    // The full matching payload is the evidence. The peer's FIN is independent.
+    let mut echoed = vec![0; payload];
+    stream.read_exact(&mut echoed)?;
+    verify_canary_echo(&body, &echoed)
+}
+
+/// Send a TCP canary and verify the full echo using a cancellable socket.
+///
+/// The caller supplies the deadline so multiple attempts can share one budget.
+///
+/// # Errors
+///
+/// Returns an I/O error when the exchange fails or the reply differs from the payload.
+pub async fn canary_transfer_async(server: SocketAddr, payload: usize) -> std::io::Result<usize> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(server).await?;
+    let body = canary_payload(payload);
+    stream.write_all(&body).await?;
+    stream.shutdown().await?;
+    let mut echoed = vec![0; payload];
+    stream.read_exact(&mut echoed).await?;
+    verify_canary_echo(&body, &echoed)
+}
+
+fn canary_payload(size: usize) -> Vec<u8> {
+    let mut body = vec![0x5A_u8; size];
+    // Line-delimited echo servers flush on a newline.
+    if let Some(last) = body.last_mut() {
+        *last = b'\n';
+    }
+    body
+}
+
+fn verify_canary_echo(body: &[u8], echoed: &[u8]) -> std::io::Result<usize> {
+    if echoed != body {
+        return Err(invalid("canary reply did not match the probe payload"));
     }
     Ok(echoed.len())
 }
@@ -413,6 +452,43 @@ mod tests {
         assert_eq!(echoed, 1400);
     }
 
+    #[test]
+    fn canary_accepts_the_exact_echo_while_the_peer_stays_open() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (finished, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut payload = [0; 1400];
+            stream.read_exact(&mut payload).expect("request");
+            stream.write_all(&payload).expect("echo");
+            wait.recv_timeout(TIMEOUT).expect("client finished");
+        });
+        let result = canary_transfer(address, 1400, Duration::from_secs(1));
+        finished.send(()).expect("tell server to close");
+        server.join().expect("server");
+        assert_eq!(result.expect("full echo"), 1400);
+    }
+
+    #[test]
+    fn canary_rejects_a_reply_with_the_same_length_and_different_bytes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut payload = [0; 1400];
+            stream.read_exact(&mut payload).expect("request");
+            payload[0] ^= 0xff;
+            stream.write_all(&payload).expect("echo");
+        });
+        let result = canary_transfer(address, 1400, TIMEOUT);
+        server.join().expect("server");
+        assert_eq!(
+            result.expect_err("bad echo").kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
     #[tokio::test]
     async fn tunnel_stun_probe_yields_to_other_tasks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -430,6 +506,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(1)).await;
         });
         let config = crate::outbound::VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: "127.0.0.1".to_string(),
             port: address.port(),
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),

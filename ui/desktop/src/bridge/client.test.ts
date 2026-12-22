@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BRIDGE_CONTRACT, checkForUpdate, daemonRequest, nativeProfileInstall, normalizeBridgeError, installUpdate, saveUpdateInstaller, stageUpdate } from "./client";
-import { networkApi, statusApi } from "../daemonApi";
+import { networkApi, statusApi, systemApi } from "../daemonApi";
 
 describe("desktop bridge client", () => {
   it("uses the same host-owned update feed for automatic and manual checks", async () => {
@@ -95,6 +95,52 @@ describe("desktop bridge client", () => {
 });
 
 describe("generic daemon bridge request", () => {
+  it("shares only overlapping monitoring snapshots and allows a retry after failure", async () => {
+    const host = globalThis as { window?: unknown };
+    const original = host.window;
+    const requests: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
+    host.window = { __TAURI_INTERNALS__: {
+      invoke: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
+    } };
+    try {
+      const polls = Array.from({ length: 10 }, () => systemApi.monitoring());
+      expect(requests).toHaveLength(1);
+      requests[0].reject(new Error("snapshot timed out"));
+      const results = await Promise.allSettled(polls);
+      expect(results.every((result) => result.status === "rejected")).toBe(true);
+
+      const retry = systemApi.monitoring();
+      expect(requests).toHaveLength(2);
+      requests[1].resolve({ kind: "daemon", data: { generated_at: 20 } });
+      await expect(retry).resolves.toEqual({ generated_at: 20 });
+    } finally {
+      host.window = original;
+    }
+  });
+
+  it("waits for the current network map before collecting the map after cleanup", async () => {
+    const host = globalThis as { window?: unknown };
+    const original = host.window;
+    const requests: Array<(value: unknown) => void> = [];
+    host.window = { __TAURI_INTERNALS__: {
+      invoke: () => new Promise((resolve) => requests.push(resolve)),
+    } };
+    try {
+      const first = networkApi.systemMap();
+      const second = networkApi.systemMap();
+      const afterCleanup = networkApi.refreshSystemMap();
+      expect(requests).toHaveLength(1);
+      requests[0]({ kind: "daemon", data: { generated_at: 10 } });
+      await expect(first).resolves.toEqual({ generated_at: 10 });
+      await expect(second).resolves.toEqual({ generated_at: 10 });
+      expect(requests).toHaveLength(2);
+      requests[1]({ kind: "daemon", data: { generated_at: 20 } });
+      await expect(afterCleanup).resolves.toEqual({ generated_at: 20 });
+    } finally {
+      host.window = original;
+    }
+  });
+
   it("returns structured unavailable error outside the desktop host and rejects unexpected kinds", async () => {
     await expect(daemonRequest("GET", "/v1/status")).rejects.toMatchObject({ detail: { code: "EUNAVAILABLE" } });
     const original = (globalThis as { window?: unknown }).window;

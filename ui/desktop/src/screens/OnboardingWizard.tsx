@@ -9,6 +9,7 @@ import {
 import {
   connectionModeCapabilityIssue,
   connectionModeLabel,
+  connectionModeOption,
   connectionModeOptionsForPlatform,
 } from "../connectionModes";
 import { currentPlatform, type DesktopPlatform } from "../platform";
@@ -130,20 +131,43 @@ const capabilityExplanation = (
 const statusForCapability = (capability: CapabilityView | undefined): string =>
   capability?.supported ? "supported" : "unavailable";
 
-const recommendedMode = (
-  settings: SettingsResponse,
-  platform: DesktopPlatform,
-): string => {
-  const options = connectionModeOptionsForPlatform(platform);
-  const saved = settings.settings.connection.mode;
-  const current = options.some((option) => option.id === saved) ? saved : (options[0]?.id ?? "");
-  if (current && !connectionModeCapabilityIssue(current, settings.capabilities)) {
-    return current;
+const modeIssue = (id: string, capabilities: CapabilityView[]) => {
+  const issue = connectionModeCapabilityIssue(id, capabilities);
+  if (issue) return issue;
+  const option = connectionModeOption(id);
+  const supported = (key: string) => capabilities.some((c) => c.key === key && c.supported);
+  if (option.usesTun && id !== "native" && !supported("connection.tun")) {
+    return "The service has not confirmed full-device tunnel support.";
   }
-  return (
-    options.find((option) => !connectionModeCapabilityIssue(option.id, settings.capabilities))
-      ?.id ?? current
+  if (option.usesOsProxy && !supported("connection.system_proxy")) {
+    return "The service has not confirmed system proxy support.";
+  }
+  return null;
+};
+
+const recommendedMode = (settings: SettingsResponse, platform: DesktopPlatform) => {
+  const available = connectionModeOptionsForPlatform(platform).filter(
+    (option) => !modeIssue(option.id, settings.capabilities),
   );
+  const saved = settings.settings.connection.mode;
+  return available.find((option) => option.id === saved)?.id ??
+    available.find((option) => option.id !== "native")?.id ?? "";
+};
+
+export const applySetupMode = async (
+  previous: SettingsResponse, mode: string, platform: DesktopPlatform,
+) => {
+  const latest = await settingsApi.get();
+  if (latest.settings.connection.mode !== previous.settings.connection.mode ||
+      !connectionModeOptionsForPlatform(platform).some((item) => item.id === mode) ||
+      modeIssue(mode, latest.capabilities)) {
+    throw new Error("Connection options changed. Refresh setup before saving.");
+  }
+  if (latest.settings.connection.mode === mode) return latest;
+  return settingsApi.update({
+    ...latest.settings,
+    connection: { ...latest.settings.connection, mode },
+  });
 };
 
 export const OnboardingWizard = ({
@@ -167,10 +191,12 @@ export const OnboardingWizard = ({
   const [selectedMode, setSelectedMode] = useState(() =>
     initialSettings ? recommendedMode(initialSettings, platform) : "",
   );
+  const [quickSetup, setQuickSetup] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
 
   useEffect(() => {
     if (!open) return;
+    setQuickSetup(false);
     setStepIndex(clampStep(initialStep));
     setModeError(null);
     if (initialSettings) {
@@ -187,7 +213,7 @@ export const OnboardingWizard = ({
     setError(null);
     Promise.all([
       settingsApi.get(),
-      profilesApi.list().catch(() => [] as ProfileView[]),
+      profilesApi.list(),
     ])
       .then(([nextSettings, profileList]) => {
         if (!alive) return;
@@ -210,25 +236,21 @@ export const OnboardingWizard = ({
     };
   }, [open, initialSettings, initialProfiles, initialStep, platform, reloadToken]);
 
-  const nextStep = async () => {
-    if (stepIndex === 2 && settings && selectedMode && selectedMode !== settings.settings.connection.mode) {
-      setSavingMode(true);
-      setModeError(null);
-      try {
-        const updated = await settingsApi.update({
-          ...settings.settings,
-          connection: { ...settings.settings.connection, mode: selectedMode },
-        });
-        setSettings(updated);
-        setSelectedMode(recommendedMode(updated, platform));
-      } catch (failure) {
-        setModeError(describeFailure(failure));
-        return;
-      } finally {
-        setSavingMode(false);
-      }
+  const saveMode = async (mode: string) => {
+    if (!settings || !mode || savingMode || loading) return;
+    setSavingMode(true);
+    setModeError(null);
+    try {
+      const updated = await applySetupMode(settings, mode, platform);
+      setSettings(updated);
+      setSelectedMode(mode);
+      setQuickSetup(stepIndex === 0);
+      setStepIndex(3);
+    } catch (failure) {
+      setModeError(describeFailure(failure));
+    } finally {
+      setSavingMode(false);
     }
-    setStepIndex((current) => Math.min(current + 1, ONBOARDING_STEPS.length - 1));
   };
 
   const skip = () => onClose("skipped");
@@ -245,6 +267,7 @@ export const OnboardingWizard = ({
   const modeOptions = connectionModeOptionsForPlatform(platform);
   const validProfiles = profiles.filter((profile) => profile.valid);
   const readinessKeys = READINESS_KEYS[platform];
+  const suggested = settings ? recommendedMode(settings, platform) : "";
   const selectedOption = connectionModeLabel(selectedMode);
   const canEditMode = Boolean(settings) && !loading && !savingMode;
 
@@ -263,32 +286,44 @@ export const OnboardingWizard = ({
         {stepIndex > 0 && (
           <Button
             disabled={savingMode}
-            onClick={() => setStepIndex((current) => Math.max(current - 1, 0))}
+            onClick={() => {
+              setModeError(null);
+              setStepIndex(quickSetup ? 0 : stepIndex - 1);
+              setQuickSetup(false);
+            }}
           >
             Back
           </Button>
         )}
         {stepIndex < ONBOARDING_STEPS.length - 1 ? (
           <Button
-            variant="primary"
-            loading={savingMode}
+            variant={stepIndex === 0 && suggested ? "secondary" : "primary"}
+            disabled={savingMode || (stepIndex === 2 && (!canEditMode || !selectedMode))}
+            loading={stepIndex === 2 && savingMode}
             onClick={() => {
-              void nextStep();
+              setModeError(null);
+              if (stepIndex === 2) void saveMode(selectedMode);
+              else setStepIndex(stepIndex + 1);
             }}
           >
-            {stepIndex === 2 ? "Save mode and continue" : "Continue"}
+            {stepIndex === 0 ? "Review options" : stepIndex === 2 ? "Save mode and continue" : "Continue"}
           </Button>
         ) : (
           <Button variant="primary" onClick={finish}>
             Finish
           </Button>
         )}
+        {stepIndex === 0 && suggested && !loading && (
+          <Button variant="primary" loading={savingMode} onClick={() => void saveMode(suggested)}>
+            Use {connectionModeLabel(suggested)}
+          </Button>
+        )}
       </>} />}
     >
       <p className="ui-field__hint" role="status">
-        Step {stepIndex + 1} of {ONBOARDING_STEPS.length}: {currentStep.label}
+        {quickSetup ? "Connection mode saved" : `Step ${stepIndex + 1} of ${ONBOARDING_STEPS.length}: ${currentStep.label}`}
       </p>
-      <ol className="onboarding-progress" aria-label="Onboarding progress">
+      {!quickSetup && <ol className="onboarding-progress" aria-label="Onboarding progress">
         {ONBOARDING_STEPS.map((step, index) => (
           <li
             key={step.id}
@@ -303,35 +338,36 @@ export const OnboardingWizard = ({
             <span>{step.label}</span>
           </li>
         ))}
-      </ol>
+      </ol>}
 
       <div className="onboarding-step">
         {stepIndex === 0 && (
           <>
-            <h3>Welcome to ordonnanz</h3>
-            <p>
-              ordonnanz keeps your traffic private by sending the selected apps or the whole
-              computer through a VPN profile stored on this device.
-            </p>
-            <p className="ui-field__hint">
-              This desktop window is the control panel. The local ordonnanz service does the
-              network work, and the privileged helper creates the VPN adapter only when a TUN
-              mode is used.
-            </p>
-            <div className="onboarding-tip" role="note">
-              <strong>What this short setup does</strong>
-              <ul>
-                <li>Checks that the local service and this computer&apos;s connection modes are ready.</li>
-                <li>Lets you choose a connection mode that actually works here.</li>
-                <li>Points you to Profiles and Connection so you can connect with real settings.</li>
-              </ul>
-              <p className="ui-field__hint">
-                You can skip at any time. To run it again later, open Settings → Onboarding.
-              </p>
+            <div className="setup-intro">
+              <small>ORDONNANZ &nbsp; / &nbsp; {({ macos: "macOS", linux: "Linux", windows: "Windows", other: "Desktop" })[platform]}</small>
+              <h3>Welcome to ordonnanz</h3>
+              <p>Choose how traffic will travel when you connect. Setup leaves your profiles and network settings in place.</p>
             </div>
+            {loading ? <p role="status">Checking this computer…</p> : error ? (
+              <ErrorBanner message={error} />
+            ) : suggested && (
+              <div className="onboarding-tip">
+                <small>{suggested === settings?.settings.connection.mode ? "Your current mode" : "Suggested for this computer"}</small>
+                <strong>{connectionModeLabel(suggested)}</strong>
+                <p>{connectionModeOption(suggested).description}</p>
+                {!connectionModeOption(suggested).usesTun && (
+                  <strong>Only apps using the proxy will be covered.</strong>
+                )}
+                <p className="ui-field__hint">{validProfiles.length ? "Choose a saved profile next." : "Next, add or import a profile."} You decide when to connect.</p>
+              </div>
+            )}
+            <p className="ui-field__hint">Run setup again from Settings → Onboarding.</p>
           </>
         )}
 
+        {modeError && <ErrorBanner message={modeError} action={
+          <Button size="sm" onClick={() => setReloadToken((value) => value + 1)}>Refresh setup</Button>
+        } />}
         {stepIndex === 1 && (
           <>
             <h3>Check this computer</h3>
@@ -420,7 +456,7 @@ export const OnboardingWizard = ({
               <fieldset className="onboarding-modes">
                 <legend>Connection mode</legend>
                 {modeOptions.map((option) => {
-                  const issue = connectionModeCapabilityIssue(option.id, capabilities);
+                  const issue = modeIssue(option.id, capabilities);
                   const disabled = Boolean(issue) || !canEditMode;
                   const checked = selectedMode === option.id;
                   return (
@@ -455,7 +491,7 @@ export const OnboardingWizard = ({
                 })}
               </fieldset>
             )}
-            {modeError && <ErrorBanner message={modeError} />}
+
             <p className="ui-field__hint">
               Not sure? TUN only is a good choice when it is available: it captures the whole
               computer without changing your system proxy. If TUN is unavailable, choose the

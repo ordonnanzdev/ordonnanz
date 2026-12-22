@@ -108,7 +108,6 @@ export const ClientImportPanel = ({
   return (
     <Panel
       title={embedded ? "Detected apps" : "Import from other VPN apps"}
-      shortcut="profiles.client-import"
       description="Copies profiles found in other VPN or proxy apps installed on this computer into ordonnanz. Other apps are not changed unless you choose to delete their profile files after import."
       actions={
         <Button size="sm" shortcut="profiles.client-scan" loading={busy} onClick={() => { void loadSources(); }}>

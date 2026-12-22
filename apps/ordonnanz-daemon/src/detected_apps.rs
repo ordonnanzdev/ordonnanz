@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ordonnanz_control::daemon::{
     DetectedAppView, NetworkConflictView, NetworkInterfaceView, NetworkProxyView, NetworkRouteView,
-    OrphanFindingView,
+    OrphanCleanupAction, OrphanFindingView,
 };
 
 /// One known third-party VPN or proxy signature.
@@ -210,14 +210,23 @@ pub(crate) struct PlatformObservations {
 const MAX_PROCESS_EVIDENCE: usize = 3;
 
 /// Collect the raw OS observations and controller notes for the current platform.
-pub(crate) fn collect_observations() -> (PlatformObservations, Vec<String>) {
+pub(crate) fn collect_observations(
+    #[cfg(target_os = "windows")] probes: &crate::network_map::WindowsNetworkProbes,
+) -> (PlatformObservations, Vec<String>) {
     let mut notes = Vec::new();
-    let observations = collect_platform(&mut notes);
+    let observations = collect_platform(
+        &mut notes,
+        #[cfg(target_os = "windows")]
+        probes,
+    );
     (observations, notes)
 }
 
 /// Collect the raw OS observations for the current platform.
-fn collect_platform(notes: &mut Vec<String>) -> PlatformObservations {
+fn collect_platform(
+    notes: &mut Vec<String>,
+    #[cfg(target_os = "windows")] probes: &crate::network_map::WindowsNetworkProbes,
+) -> PlatformObservations {
     #[cfg(target_os = "macos")]
     {
         macos::collect(notes)
@@ -228,7 +237,7 @@ fn collect_platform(notes: &mut Vec<String>) -> PlatformObservations {
     }
     #[cfg(target_os = "windows")]
     {
-        windows::collect(notes)
+        windows::collect(notes, probes)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -710,6 +719,10 @@ pub(crate) fn evaluate_conflicts(
     if !context.tunnel_active {
         let mut seen_interfaces: BTreeSet<String> = BTreeSet::new();
         for route in default_routes {
+            // Darwin netstat marks defaults tied to a single interface with RTF_IFSCOPE.
+            if route.flags.iter().any(|flag| flag == "I") {
+                continue;
+            }
             let Some(interface_name) = route.interface.as_deref() else {
                 continue;
             };
@@ -737,19 +750,6 @@ pub(crate) fn evaluate_conflicts(
     }
 
     conflicts
-}
-
-/// One cleanup action taken (or attempted) for an orphan finding.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OrphanCleanupAction {
-    /// Finding kind: `process` or `system-proxy`.
-    pub kind: String,
-    /// Target that was acted on.
-    pub target: String,
-    /// `terminated`, `killed`, `cleared`, `skipped` or `failed`.
-    pub result: String,
-    /// Plain-language detail.
-    pub detail: String,
 }
 
 fn process_signature<'a>(
@@ -890,7 +890,7 @@ pub(crate) fn detect_orphans(
                 target: app.name.clone(),
                 pid: Some(*pid),
                 detail: Some(process.command.clone()),
-                status: "removable".to_string(),
+                status: if cfg!(unix) { "removable" } else { "manual" }.to_owned(),
                 owner: None,
                 reason: format!(
                     "{} is still running after its parent exited and no running client owns it.",
@@ -921,7 +921,7 @@ pub(crate) fn detect_orphans(
             target: endpoint.clone(),
             pid: None,
             detail: Some(url.clone()),
-            status: "removable".to_string(),
+            status: if cfg!(any(target_os = "macos", target_os = "windows")) { "removable" } else { "manual" }.to_owned(),
             owner: None,
             reason: format!(
                 "The operating system proxy points to {endpoint}, where nothing is listening; a previous VPN or proxy session probably crashed and left it behind."
@@ -937,6 +937,10 @@ pub(crate) fn detect_orphans(
             .collect();
         let mut seen_interfaces: BTreeSet<String> = BTreeSet::new();
         for route in default_routes {
+            // Darwin netstat marks defaults tied to a single interface with RTF_IFSCOPE.
+            if route.flags.iter().any(|flag| flag == "I") {
+                continue;
+            }
             let Some(interface_name) = route.interface.as_deref() else {
                 continue;
             };
@@ -958,7 +962,7 @@ pub(crate) fn detect_orphans(
                     status: "manual".to_string(),
                     owner: None,
                     reason: format!(
-                        "The default route uses tunnel interface {interface_name} while ordonnanz is not connected and no VPN client is running; route cleanup needs OS privileges, so check it manually."
+                        "The system default route uses {interface_name}. Check the VPN that configured this route before removing it."
                     ),
                 });
             } else {
@@ -968,10 +972,9 @@ pub(crate) fn detect_orphans(
                     pid: None,
                     detail: Some(format!("default {} route", route.family)),
                     status: "protected".to_string(),
-                    owner: Some(running_clients.join(", ")),
+                    owner: None,
                     reason: format!(
-                        "The default route uses tunnel interface {interface_name} while {} is running; kept.",
-                        running_clients.join(", ")
+                        "The system default route uses {interface_name} while a VPN client is running. Disconnect it and refresh to check whether this route remains."
                     ),
                 });
             }
@@ -983,18 +986,22 @@ pub(crate) fn detect_orphans(
 
 /// Terminate orphan processes and clear dead loopback system-proxy settings with safety re-checks.
 pub(crate) fn cleanup_orphans(
+    targets: &[OrphanFindingView],
     findings: &[OrphanFindingView],
     processes: &[RunningProcess],
     listeners: &[Listener],
     context: &ConflictContext,
     daemon_pid: u32,
-    previously_terminated: &mut BTreeSet<u32>,
 ) -> Vec<OrphanCleanupAction> {
-    let live_pids: BTreeSet<u32> = processes.iter().map(|process| process.pid).collect();
-    previously_terminated.retain(|pid| live_pids.contains(pid));
     let mut actions = Vec::new();
-    for finding in findings {
-        if finding.status != "removable" {
+    for finding in targets {
+        if finding.status != "removable" || !findings.contains(finding) {
+            actions.push(OrphanCleanupAction {
+                kind: finding.kind.clone(),
+                target: finding.target.clone(),
+                result: "skipped".to_owned(),
+                detail: "The finding is no longer eligible for cleanup.".to_owned(),
+            });
             continue;
         }
         match finding.kind.as_str() {
@@ -1003,7 +1010,13 @@ pub(crate) fn cleanup_orphans(
                     continue;
                 };
                 // Re-check at removal time: never signal our own daemon or a pid that vanished.
-                if pid == daemon_pid || !live_pids.contains(&pid) {
+                if pid <= 1
+                    || pid == daemon_pid
+                    || !processes.iter().any(|process| {
+                        process.pid == pid
+                            && finding.detail.as_deref() == Some(process.command.as_str())
+                    })
+                {
                     actions.push(OrphanCleanupAction {
                         kind: "process".to_string(),
                         target: finding.target.clone(),
@@ -1012,30 +1025,13 @@ pub(crate) fn cleanup_orphans(
                     });
                     continue;
                 }
-                let signal = if previously_terminated.contains(&pid) {
-                    "-KILL"
-                } else {
-                    "-TERM"
-                };
-                match terminate_process(pid, signal) {
-                    Ok(()) => {
-                        if signal == "-TERM" {
-                            previously_terminated.insert(pid);
-                        }
-                        actions.push(OrphanCleanupAction {
-                            kind: "process".to_string(),
-                            target: finding.target.clone(),
-                            result: if signal == "-KILL" {
-                                "killed".to_string()
-                            } else {
-                                "terminated".to_string()
-                            },
-                            detail: format!(
-                                "sent {signal} to orphan pid {pid} ({})",
-                                finding.detail.as_deref().unwrap_or("orphan process")
-                            ),
-                        });
-                    }
+                match terminate_process(pid) {
+                    Ok(()) => actions.push(OrphanCleanupAction {
+                        kind: "process".to_owned(),
+                        target: finding.target.clone(),
+                        result: "stop_requested".to_owned(),
+                        detail: format!("Requested a graceful stop for orphan process {pid}."),
+                    }),
                     Err(error) => actions.push(OrphanCleanupAction {
                         kind: "process".to_string(),
                         target: finding.target.clone(),
@@ -1054,6 +1050,7 @@ pub(crate) fn cleanup_orphans(
                 // Re-check at removal time: our own proxy port and live listeners are never cleared.
                 if port == context.local_proxy_port
                     || listeners.iter().any(|listener| listener.port == port)
+                    || !loopback_port_refuses_connections(&host, port)
                 {
                     actions.push(OrphanCleanupAction {
                         kind: "system-proxy".to_string(),
@@ -1064,11 +1061,18 @@ pub(crate) fn cleanup_orphans(
                     continue;
                 }
                 match clear_stale_system_proxy(&host, port) {
-                    Ok(()) => actions.push(OrphanCleanupAction {
+                    Ok(true) => actions.push(OrphanCleanupAction {
                         kind: "system-proxy".to_string(),
                         target: finding.target.clone(),
                         result: "cleared".to_string(),
                         detail: format!("cleared stale system proxy pointing at {host}:{port}"),
+                    }),
+                    Ok(false) => actions.push(OrphanCleanupAction {
+                        kind: "system-proxy".to_owned(),
+                        target: finding.target.clone(),
+                        result: "skipped".to_owned(),
+                        detail: "No matching proxy setting remained eligible for cleanup."
+                            .to_owned(),
                     }),
                     Err(error) => actions.push(OrphanCleanupAction {
                         kind: "system-proxy".to_string(),
@@ -1086,10 +1090,26 @@ pub(crate) fn cleanup_orphans(
     actions
 }
 
+fn loopback_port_refuses_connections(host: &str, port: u16) -> bool {
+    use std::io::ErrorKind;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let refuses = |ip| {
+        TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(150))
+            .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return refuses(Ipv4Addr::LOCALHOST.into()) && refuses(Ipv6Addr::LOCALHOST.into());
+    }
+    host.parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() && refuses(ip))
+}
+
 #[cfg(unix)]
-fn terminate_process(pid: u32, signal: &str) -> Result<(), String> {
+fn terminate_process(pid: u32) -> Result<(), String> {
     let output = std::process::Command::new("kill")
-        .args([signal, &pid.to_string()])
+        .args(["-TERM", &pid.to_string()])
         .output()
         .map_err(|error| format!("kill: {error}"))?;
     if output.status.success() {
@@ -1104,30 +1124,136 @@ fn terminate_process(pid: u32, signal: &str) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn terminate_process(_pid: u32, _signal: &str) -> Result<(), String> {
-    Err("automatic process termination is implemented on Unix targets".to_string())
+fn terminate_process(_pid: u32) -> Result<(), String> {
+    Err("process cleanup is implemented on Unix targets".to_string())
 }
 
 #[cfg(target_os = "macos")]
-fn clear_stale_system_proxy(host: &str, port: u16) -> Result<(), String> {
+fn clear_stale_system_proxy(host: &str, port: u16) -> Result<bool, String> {
     ordonnanz_platform::macos::MacosSystemProxy::new()
         .clear_matching(host, port)
         .map_err(|error| format!("networksetup clear failed: {error}"))
 }
 
 #[cfg(target_os = "windows")]
-fn clear_stale_system_proxy(host: &str, port: u16) -> Result<(), String> {
+fn clear_stale_system_proxy(host: &str, port: u16) -> Result<bool, String> {
     ordonnanz_platform::windows_system_proxy::clear_matching_current(host, port)
-        .map(|_| ())
         .map_err(|error| format!("WinINET proxy clear failed: {error}"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn clear_stale_system_proxy(_host: &str, _port: u16) -> Result<(), String> {
-    Err("automatic stale system-proxy cleanup is implemented on macOS and Windows".to_string())
+fn clear_stale_system_proxy(_host: &str, _port: u16) -> Result<bool, String> {
+    Err("stale system-proxy cleanup is implemented on macOS and Windows".to_string())
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// Enumerate executable names only. Do not collect command lines, services or listeners.
+pub(crate) fn gaming_processes() -> Option<Vec<RunningProcess>> {
+    #[cfg(target_os = "macos")]
+    {
+        use ordonnanz_platform::attribution::{MacosProcessTable, ProcessIdentityTable};
+        let snapshot = command_output("/bin/ps", &["-wwaxo", "pid=,ppid=,comm="]).ok()?;
+        let mut rows = parse_ps_processes(&snapshot);
+        for row in &mut rows {
+            if crate::gaming::wrapper(&row.command) {
+                if let Ok(Some(identity)) = MacosProcessTable.identity(row.pid) {
+                    if identity
+                        .executable_path
+                        .as_deref()
+                        .is_some_and(crate::gaming::wrapper)
+                    {
+                        resolve_wrapper_name(row, &identity.name);
+                    }
+                }
+            }
+        }
+        Some(rows)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut rows = linux::read_linux_processes(false)?;
+        for row in &mut rows {
+            if crate::gaming::wrapper(&row.command) {
+                if let Ok(name) = std::fs::read_to_string(format!("/proc/{}/comm", row.pid)) {
+                    resolve_wrapper_name(row, name.trim());
+                }
+            }
+        }
+        Some(rows)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut rows = crate::monitoring::windows_process_names().ok()?;
+        for row in &mut rows {
+            resolve_game_image(row, game_image_path);
+        }
+        Some(rows)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_wrapper_name(row: &mut RunningProcess, name: &str) {
+    if crate::gaming::owner_title(Some(&row.command), Some(name)).is_some() {
+        row.command = name.to_owned();
+    }
+}
+
+// These executable names need a directory to distinguish the title.
+// Never request process access for the rest of the snapshot.
+#[cfg(any(test, windows))]
+fn resolve_game_image(row: &mut RunningProcess, lookup: impl FnOnce(u32) -> Option<String>) {
+    let name = row.command.to_ascii_lowercase();
+    if matches!(
+        name.strip_suffix(".exe").unwrap_or(&name),
+        "discovery"
+            | "launcher"
+            | "client-win64-shipping"
+            | "pathofexile"
+            | "pathofexilesteam"
+            | "pathofexile_x64"
+            | "pathofexile_x64steam"
+    ) {
+        if let Some(path) = lookup(row.pid) {
+            if path
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|file| file.eq_ignore_ascii_case(&name))
+            {
+                row.command = path;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn game_image_path(pid: u32) -> Option<String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    // SAFETY: the PID is a value from the snapshot. No pointers are passed.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: OpenProcess returned a new non-null handle exclusively owned here.
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut buffer = vec![0u16; 32768];
+    let mut len = buffer.len() as u32;
+    // SAFETY: process remains open and buffer holds len writable UTF-16 units.
+    if unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut len)
+    } == 0
+    {
+        return None;
+    }
+    String::from_utf16(&buffer[..len as usize]).ok()
+}
+
+#[cfg(target_os = "macos")]
 fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
     let mut command = std::process::Command::new(program);
     ordonnanz_platform::windows::hide_console_window(&mut command);
@@ -1252,7 +1378,7 @@ mod linux {
     use std::path::{Path, PathBuf};
 
     pub(super) fn collect(notes: &mut Vec<String>) -> PlatformObservations {
-        let processes = read_linux_processes();
+        let processes = read_linux_processes(true).unwrap_or_default();
         let listeners = read_linux_listeners(notes);
         let mut installed = Vec::new();
         for directory in [
@@ -1283,11 +1409,9 @@ mod linux {
             .map_or_else(|| PathBuf::from("/"), PathBuf::from)
     }
 
-    fn read_linux_processes() -> Vec<RunningProcess> {
+    pub(super) fn read_linux_processes(include_parents: bool) -> Option<Vec<RunningProcess>> {
         let mut processes = Vec::new();
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return processes;
-        };
+        let entries = fs::read_dir("/proc").ok()?;
         for entry in entries.flatten() {
             let Some(pid) = entry
                 .file_name()
@@ -1311,13 +1435,17 @@ mod linux {
             let Some(command) = command.filter(|value| !value.is_empty()) else {
                 continue;
             };
-            let ppid = fs::read_to_string(format!("/proc/{pid}/status"))
-                .ok()
-                .and_then(|status| parse_proc_status_parent(&status))
-                .unwrap_or(pid);
+            let ppid = if include_parents {
+                fs::read_to_string(format!("/proc/{pid}/status"))
+                    .ok()
+                    .and_then(|status| parse_proc_status_parent(&status))
+                    .unwrap_or(pid)
+            } else {
+                pid
+            };
             processes.push(RunningProcess { pid, ppid, command });
         }
-        processes
+        Some(processes)
     }
 
     fn read_linux_listeners(notes: &mut Vec<String>) -> Vec<Listener> {
@@ -1424,54 +1552,37 @@ mod linux {
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
+    use crate::network_map::WindowsNetworkProbes;
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    fn powershell(script: &str) -> Result<String, String> {
-        let prefixed = format!("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; {script}");
-        command_output(
-            "powershell.exe",
-            &["-NoProfile", "-NonInteractive", "-Command", &prefixed],
-        )
-    }
-
-    pub(super) fn collect(notes: &mut Vec<String>) -> PlatformObservations {
-        let processes = match powershell(
-            "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath | ConvertTo-Json -Compress",
-        ) {
-            Ok(text) => parse_windows_processes(&text),
-            Err(error) => {
-                notes.push(format!("process list unavailable: {error}"));
-                Vec::new()
-            }
-        };
-        let listeners = match powershell(
-            "Get-NetTCPConnection -State Listen | Select-Object LocalPort,OwningProcess | ConvertTo-Json -Compress",
-        ) {
-            Ok(text) => parse_windows_listeners(&text),
-            Err(error) => {
-                notes.push(format!("listening ports unavailable: {error}"));
-                Vec::new()
-            }
-        };
+    pub(super) fn collect(
+        notes: &mut Vec<String>,
+        probes: &WindowsNetworkProbes,
+    ) -> PlatformObservations {
+        let processes = probes
+            .output("processes", "process list unavailable", notes)
+            .map(parse_windows_processes)
+            .unwrap_or_default();
+        let listeners = probes
+            .output("listeners", "listening ports unavailable", notes)
+            .map(parse_windows_listeners)
+            .unwrap_or_default();
         let mut installed = Vec::new();
-        match powershell("Get-Service | Select-Object Name | ConvertTo-Json -Compress") {
-            Ok(text) => {
-                for service in json_items(&text) {
-                    let Some(name) = service.get("Name").and_then(serde_json::Value::as_str) else {
-                        continue;
-                    };
-                    let item = InstalledItem {
-                        source: "service",
-                        name: name.to_string(),
-                        path: None,
-                    };
-                    if is_known_item(&item) {
-                        installed.push(item);
-                    }
+        if let Some(text) = probes.output("services", "service list unavailable", notes) {
+            for service in json_items(text) {
+                let Some(name) = service.get("Name").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let item = InstalledItem {
+                    source: "service",
+                    name: name.to_string(),
+                    path: None,
+                };
+                if is_known_item(&item) {
+                    installed.push(item);
                 }
             }
-            Err(error) => notes.push(format!("service list unavailable: {error}")),
         }
         for directory in windows_install_dirs() {
             scan_windows_dir(&directory, &mut installed);
@@ -1515,6 +1626,60 @@ mod windows {
 mod tests {
     use super::*;
     use ordonnanz_control::daemon::{NetworkAddressView, NetworkInterfaceView, NetworkProxyView};
+
+    #[test]
+    fn gaming_snapshot_requests_paths_only_for_ambiguous_names() {
+        let mut launcher = process(10, "Steam.exe");
+        resolve_game_image(&mut launcher, |_| panic!("unexpected process query"));
+        assert_eq!(
+            ordonnanz_gaming::catalog::identify(&launcher.command)
+                .unwrap()
+                .id,
+            "steam"
+        );
+        let mut game = process(11, "Discovery.EXE");
+        resolve_game_image(&mut game, |_| None);
+        assert!(ordonnanz_gaming::catalog::identify(&game.command).is_none());
+        resolve_game_image(&mut game, |_| Some("D:/Games/Steam.exe".into()));
+        assert_eq!(game.command, "Discovery.EXE");
+        resolve_game_image(&mut game, |_| {
+            Some("D:/Games/THE FINALS/Discovery.exe".into())
+        });
+        assert_eq!(
+            ordonnanz_gaming::catalog::identify(&game.command)
+                .unwrap()
+                .id,
+            "finals"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn gaming_unix_snapshot_preserves_full_names_and_ignores_truncation() {
+        let mut wrapper = process(10, "/opt/wine64-preloader");
+        resolve_wrapper_name(&mut wrapper, "GenshinImpact.e");
+        assert_eq!(wrapper.command, "/opt/wine64-preloader");
+        resolve_wrapper_name(&mut wrapper, "GenshinImpact.exe");
+        assert_eq!(wrapper.command, "GenshinImpact.exe");
+        let pid = std::process::id();
+        let rows = gaming_processes().unwrap();
+        assert!(rows.iter().any(|row| row.pid == pid));
+        #[cfg(target_os = "linux")]
+        assert!(rows.iter().all(|row| row.pid == row.ppid));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gaming_snapshot_contains_current_executable() {
+        let pid = std::process::id();
+        let image = game_image_path(pid).unwrap();
+        let names = gaming_processes().unwrap();
+        assert!(
+            names
+                .iter()
+                .any(|row| row.pid == pid && image.ends_with(&row.command))
+        );
+    }
 
     fn process(pid: u32, command: &str) -> RunningProcess {
         child_process(pid, 1, command)
@@ -1859,7 +2024,10 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind, "process");
         assert_eq!(findings[0].pid, Some(700));
-        assert_eq!(findings[0].status, "removable");
+        assert_eq!(
+            findings[0].status,
+            if cfg!(unix) { "removable" } else { "manual" }
+        );
     }
 
     #[test]
@@ -1962,7 +2130,14 @@ mod tests {
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].kind, "system-proxy");
         assert_eq!(findings[0].target, "127.0.0.1:10809");
-        assert_eq!(findings[0].status, "removable");
+        assert_eq!(
+            findings[0].status,
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                "removable"
+            } else {
+                "manual"
+            }
+        );
 
         let live = vec![listener(500, 10809)];
         let findings = detect_orphans(
@@ -2027,6 +2202,52 @@ mod tests {
         );
         assert_eq!(protected.len(), 1);
         assert_eq!(protected[0].status, "protected");
+        assert!(protected[0].owner.is_none());
+    }
+
+    #[test]
+    fn interface_scoped_ipv6_defaults_are_not_conflicts_or_orphans() {
+        let proxy = NetworkProxyView::default();
+        let routes = vec![NetworkRouteView {
+            family: "ipv6".to_owned(),
+            destination: "default".to_owned(),
+            interface: Some("utun4".to_owned()),
+            flags: vec!["U".to_owned(), "G".to_owned(), "I".to_owned()],
+            ..NetworkRouteView::default()
+        }];
+        let interfaces = vec![NetworkInterfaceView {
+            name: "utun4".to_owned(),
+            kind: "tunnel".to_owned(),
+            up: true,
+            description: None,
+            mac_address: None,
+            mtu: None,
+            addresses: Vec::new(),
+        }];
+        let apps = [detected_process(
+            "throne",
+            "Throne",
+            "vpn-client",
+            100,
+            &["process"],
+        )];
+        assert!(
+            evaluate_conflicts(&proxy, &apps, &routes, &interfaces, &orphan_context()).is_empty()
+        );
+        assert!(
+            detect_orphans(
+                SIGNATURES,
+                &[],
+                &[],
+                &apps,
+                &proxy,
+                &routes,
+                &interfaces,
+                &orphan_context(),
+                9999
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2062,17 +2283,25 @@ mod tests {
             },
         ];
         let live = vec![listener(500, 10809)];
-        let mut terminated = BTreeSet::new();
         let actions = cleanup_orphans(
+            &findings,
             &findings,
             &processes,
             &live,
             &orphan_context(),
             9999,
-            &mut terminated,
         );
-        assert_eq!(actions.len(), 2, "{actions:?}");
+        let stale = cleanup_orphans(
+            &findings[..1],
+            &[],
+            &processes,
+            &live,
+            &orphan_context(),
+            9999,
+        );
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].result, "skipped");
+        assert_eq!(actions.len(), 3, "{actions:?}");
         assert!(actions.iter().all(|action| action.result == "skipped"));
-        assert!(terminated.is_empty());
     }
 }

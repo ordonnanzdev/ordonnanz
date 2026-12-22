@@ -132,7 +132,30 @@ impl CoreSupervisor {
 
     /// Attach to a running core or spawn the daemon when the socket is unavailable.
     pub fn ensure(&self) -> CoreStart {
-        if daemon_ready(&self.socket) {
+        let ready = daemon_ready(&self.socket);
+        #[cfg(target_os = "macos")]
+        let ready = if !ready && self.read_pid_record().is_some() {
+            // The desktop and the menu bar agent may arrive while the existing
+            // core is reopening its listener. Preserve its ownership record.
+            let deadline = Instant::now() + STARTUP_TIMEOUT;
+            loop {
+                if daemon_ready(&self.socket) {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    if self.read_pid_record().is_some() {
+                        return CoreStart::Unavailable(
+                            "Background core is still running but not answering. Retry or use Emergency recovery.".into(),
+                        );
+                    }
+                    break false;
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        } else {
+            ready
+        };
+        if ready {
             let record = self.read_pid_record();
             if let Some(record) = record {
                 let pid = record.pid;
@@ -269,24 +292,31 @@ impl CoreSupervisor {
         }
     }
 
-    /// Reopen only a confirmed exited child. Never replace an unresponsive or external core.
+    /// Ensure there is a control endpoint before attempting a forced stop.
     pub fn prepare_recovery(&self) -> Result<(), &'static str> {
         self.clear_reconnect_record();
         if daemon_ready(&self.socket) {
             return Ok(());
         }
+        self.restart_for_recovery()
+    }
+
+    /// Restart the child this host owns after a bounded recovery request fails to answer.
+    pub(crate) fn restart_for_recovery(&self) -> Result<(), &'static str> {
         {
             let mut state = self.state.lock().map_err(|_| "Core state unavailable")?;
             let child = state
                 .child
                 .as_mut()
-                .ok_or("Restart the external core and retry recovery.")?;
-            if child
-                .try_wait()
-                .map_err(|_| "Cannot verify core exit")?
-                .is_none()
-            {
-                return Err("Core is still running. Wait for it to respond and retry recovery.");
+                .ok_or("Restart the external core or reopen the app if it was left running in the background, then retry recovery.")?;
+            // EOF requests graceful shutdown. Retain the process handle so the
+            // fallback cannot signal a different process that reused its PID.
+            drop(child.stdin.take());
+            if !wait_for_core_exit(child)? {
+                child.kill().map_err(|_| "Cannot stop the app's core")?;
+                if !wait_for_core_exit(child)? {
+                    return Err("The app's core did not exit. Retry recovery.");
+                }
             }
         }
         match self.ensure() {
@@ -298,16 +328,22 @@ impl CoreSupervisor {
     }
 
     /// Keep a managed tunnel in charge across a verified package transaction.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn install_connected(
         &self,
         package: &Path,
         version: &str,
+        #[cfg(windows)] digest: &str,
     ) -> Result<(), &'static str> {
-        self.run_connected_update(version, || crate::update_install::install(package, version))
+        self.run_connected_update(version, || {
+            #[cfg(windows)]
+            return crate::update_install::install_windows_live(package, version, digest);
+            #[cfg(not(windows))]
+            crate::update_install::install(package, version)
+        })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn run_connected_update(
         &self,
         version: &str,
@@ -355,10 +391,13 @@ impl CoreSupervisor {
         let Some(settings) = self.window_settings() else {
             return;
         };
-        let pending = self.take_reconnect_record().map(|record| record.profile);
         let status = DesktopBridge::with_timeout(self.socket.clone(), CLOSE_TIMEOUT)
             .status()
             .ok();
+        if status.is_none() {
+            return;
+        }
+        let pending = self.take_reconnect_record().map(|record| record.profile);
         let Some(profile) = reconnect_profile_on_reopen(pending, &settings, status.as_ref()) else {
             return;
         };
@@ -487,7 +526,24 @@ impl CoreSupervisor {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_for_core_exit(child: &mut Child) -> Result<bool, &'static str> {
+    let deadline = Instant::now() + TERMINATE_TIMEOUT;
+    loop {
+        if child
+            .try_wait()
+            .map_err(|_| "Cannot verify core exit")?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn update_transition(child: &mut Child, action: &str) -> io::Result<()> {
     let stdin = child.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
     writeln!(stdin, "update {action}")?;
@@ -609,6 +665,9 @@ fn reconnect_profile_on_reopen(
     if settings.keep_core_running_in_background || !settings.auto_reconnect {
         return None;
     }
+    if status.is_some_and(|s| matches!(s.state.as_str(), "active" | "starting" | "stopping")) {
+        return None;
+    }
     if let Some(profile) = pending.filter(|profile| !profile.is_empty()) {
         return Some(profile);
     }
@@ -642,7 +701,30 @@ fn daemon_binary_from_sibling() -> Option<PathBuf> {
     } else {
         DAEMON_NAME.to_string()
     };
-    Some(directory.join(name))
+    let binary = directory.join(name);
+    #[cfg(windows)]
+    if let Some(host) = verified_session_host(&binary) {
+        return Some(host);
+    }
+    Some(binary)
+}
+
+// An immutable session image keeps the packet loop independent of transport upgrades.
+// Only use a sibling that matches the exact installed daemon, including its signature.
+#[cfg(any(windows, test))]
+fn verified_session_host(binary: &Path) -> Option<PathBuf> {
+    use sha2::{Digest as _, Sha256};
+
+    let bytes = fs::read(binary).ok()?;
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let host = binary.with_file_name(format!("ordonnanz-session-{hash}.exe"));
+    if !host.symlink_metadata().ok()?.is_file() || fs::read(&host).ok()? != bytes {
+        return None;
+    }
+    Some(host)
 }
 
 fn daemon_ready(socket: &Path) -> bool {
@@ -835,6 +917,50 @@ mod unix_tests {
             }
             other => panic!("expected unavailable, got {other:?}"),
         }
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reopen_waits_for_a_background_listener_and_reads_the_live_session() {
+        let (directory, socket) = temp_socket("late");
+        let supervisor = CoreSupervisor::new(socket.clone(), None);
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        supervisor
+            .write_pid_record(child.id(), Path::new("/bin/sleep"))
+            .unwrap();
+        let listener = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            MockDaemon::start(
+                &socket,
+                StatusResponse {
+                    state: "active".into(),
+                    profile: Some("current".into()),
+                    ..Default::default()
+                },
+                WindowSettings::default(),
+            )
+        });
+        let attached = supervisor.ensure();
+        let mock = listener.join().unwrap();
+        let pid = child.id();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(attached, CoreStart::Attached { pid: Some(pid) });
+        assert_eq!(
+            supervisor.daemon_status().unwrap().profile.as_deref(),
+            Some("current")
+        );
+        supervisor.write_reconnect_record("old").unwrap();
+        supervisor.auto_reconnect_after_reopen(Default::default());
+        assert!(!supervisor.reconnect_file.exists());
+        assert!(
+            !mock
+                .requests()
+                .iter()
+                .any(|(request, _)| request.starts_with("POST"))
+        );
+        drop(mock);
         let _ = fs::remove_dir_all(directory);
     }
 
@@ -1343,7 +1469,28 @@ mod unix_tests {
     }
 
     #[test]
-    fn recovery_refuses_to_duplicate_a_live_core_or_replace_an_external_one() {
+    fn emergency_recovery_reports_a_stalled_external_core_without_replacing_it() {
+        let (directory, socket) = temp_socket("stall");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            drop(listener.accept().unwrap());
+            let (_request, _) = listener.accept().unwrap();
+            stalled.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        let supervisor = CoreSupervisor::new(socket.clone(), None);
+        supervisor.write_reconnect_record("work").unwrap();
+        let bridge = DesktopBridge::with_timeout(socket, Duration::from_millis(250));
+        let result = bridge.recover(&supervisor);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert!(result.unwrap_err().message.contains("external core"));
+        assert!(supervisor.take_reconnect_record().is_none());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn recovery_restarts_only_an_owned_core_when_the_socket_is_unavailable() {
         let (directory, socket) = temp_socket("recover");
         let supervisor = CoreSupervisor::new(socket, None);
         assert!(
@@ -1352,26 +1499,20 @@ mod unix_tests {
                 .unwrap_err()
                 .contains("external")
         );
-        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "read -r line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
         supervisor.state.lock().unwrap().child = Some(child);
-        assert!(
-            supervisor
-                .prepare_recovery()
-                .unwrap_err()
-                .contains("still running")
-        );
-        {
-            let mut state = supervisor.state.lock().unwrap();
-            let child = state.child.as_mut().unwrap();
-            child.kill().unwrap();
-            child.wait().unwrap();
-        }
         assert!(
             supervisor
                 .prepare_recovery()
                 .unwrap_err()
                 .contains("restart failed")
         );
+        let mut state = supervisor.state.lock().unwrap();
+        assert!(state.child.as_mut().unwrap().try_wait().unwrap().is_some());
         let _ = fs::remove_dir_all(directory);
     }
 
@@ -1505,6 +1646,16 @@ mod tests {
     #[test]
     fn reconnect_decision_handles_recovered_interrupted_sessions() {
         let settings = WindowSettings::default();
+        for state in ["active", "starting", "stopping"] {
+            let live = StatusResponse {
+                state: state.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                reconnect_profile_on_reopen(Some("old".into()), &settings, Some(&live)),
+                None
+            );
+        }
         assert!(settings.auto_reconnect);
         assert!(!settings.keep_core_running_in_background);
         assert_eq!(
@@ -1545,5 +1696,25 @@ mod tests {
             reconnect_profile_on_reopen(None, &settings, Some(&unrelated)),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod session_host_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_session_image_can_host_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("ordonnanzd.exe");
+        let host = dir.path().join("ordonnanz-session-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.exe");
+        fs::write(&binary, b"abc").unwrap();
+        assert_eq!(verified_session_host(&binary), None);
+        fs::write(&host, b"bad").unwrap();
+        assert_eq!(verified_session_host(&binary), None);
+        fs::write(&host, b"abc").unwrap();
+        assert_eq!(verified_session_host(&binary), Some(host));
+        fs::write(&binary, b"new").unwrap();
+        assert_eq!(verified_session_host(&binary), None);
     }
 }

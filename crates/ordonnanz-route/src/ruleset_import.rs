@@ -463,7 +463,11 @@ fn read_srs_string_list(cursor: &mut Cursor<'_>) -> ParseResult<Vec<String>> {
     Ok(values)
 }
 
-fn parse_default_srs_rule(cursor: &mut Cursor<'_>, set: &mut RuleSet) -> ParseResult<()> {
+fn parse_default_srs_rule(
+    cursor: &mut Cursor<'_>,
+    set: &mut RuleSet,
+    patterns: &mut Vec<String>,
+) -> ParseResult<()> {
     loop {
         let item = cursor.read_u8()?;
         match item {
@@ -476,6 +480,19 @@ fn parse_default_srs_rule(cursor: &mut Cursor<'_>, set: &mut RuleSet) -> ParseRe
             3 => {
                 for keyword in read_srs_string_list(cursor)? {
                     set.keywords.push(keyword.to_ascii_lowercase());
+                }
+            }
+            4 => {
+                let count = cursor.read_length()?;
+                if count > 4096 - patterns.len() {
+                    return Err(invalid("too many SRS domain expressions"));
+                }
+                for _ in 0..count {
+                    let pattern = cursor.read_string()?;
+                    if pattern.is_empty() || pattern.len() > 4096 {
+                        return Err(invalid("invalid SRS domain expression length"));
+                    }
+                    patterns.push(pattern);
                 }
             }
             6 => {
@@ -522,15 +539,23 @@ fn parse_srs(bytes: &[u8]) -> ParseResult<RuleSet> {
         return Err(invalid("SRS rule count exceeds the limit"));
     }
     let mut set = RuleSet::default();
+    let mut patterns = Vec::new();
     for _ in 0..rule_count {
         let rule_type = cursor.read_u8()?;
         if rule_type != 0 {
             return Err(unsupported(format!("SRS rule type {rule_type}")));
         }
-        parse_default_srs_rule(&mut cursor, &mut set)?;
+        parse_default_srs_rule(&mut cursor, &mut set, &mut patterns)?;
     }
     if !cursor.is_empty() {
         return Err(invalid("trailing bytes after SRS rules"));
+    }
+    if !patterns.is_empty() {
+        let compiled = regex::RegexSetBuilder::new(patterns)
+            .size_limit(8 * 1024 * 1024)
+            .build()
+            .map_err(|_| invalid("invalid or oversized SRS domain expression set"))?;
+        set.patterns = Some(crate::ruleset::DomainPatterns(compiled));
     }
     Ok(set)
 }
@@ -970,7 +995,7 @@ impl RuleSetCatalog {
     ///
     /// Returns [`RuleSetError::InvalidBinary`] for malformed/truncated zlib or frames,
     /// [`RuleSetError::UnsupportedFeature`] for rule items the native matcher cannot carry
-    /// (logical rules, regex, ports, processes, source CIDRs, invert), and maps size limits.
+    /// (logical rules, ports, processes, source CIDRs, invert), and maps size limits.
     pub fn insert_srs(&mut self, tag: &str, bytes: &[u8]) -> Result<(), RuleSetError> {
         let origin = format!("{tag}.srs");
         let set = parse_srs(bytes).map_err(|error| map_origin(&origin, error))?;
@@ -1316,14 +1341,79 @@ mod tests {
             catalog.insert_srs("magic", &bad_magic),
             Err(RuleSetError::InvalidBinary { .. })
         ));
+        let mut set = RuleSet::default();
         assert!(matches!(
-            catalog.insert_srs("unsupported", &fixture("unsupported.srs")),
-            Err(RuleSetError::UnsupportedFeature { feature, .. }) if feature.contains("0x04")
+            parse_default_srs_rule(&mut Cursor::new(&[5]), &mut set, &mut Vec::new()),
+            Err(ParseError::Unsupported(_))
         ));
         let mut corrupted = fixture("sample.srs");
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0xff;
         assert!(catalog.insert_srs("corrupt", &corrupted).is_err());
+    }
+
+    #[test]
+    fn invalid_srs_pattern_keeps_the_prior_catalog_entry() {
+        use std::io::Write;
+        let mut catalog = RuleSetCatalog::new();
+        catalog
+            .insert_domain_list("test", "example.test", "fixture")
+            .expect("seed");
+        let mut encoded =
+            flate2::write::ZlibEncoder::new(b"SRS\x02".to_vec(), flate2::Compression::default());
+        encoded
+            .write_all(&[1, 0, 4, 1, 1, b'[', 255, 0])
+            .expect("write");
+        assert!(
+            catalog
+                .insert_srs("test", &encoded.finish().expect("finish"))
+                .is_err()
+        );
+        assert_eq!(
+            catalog.get("test").expect("prior entry").suffixes,
+            ["example.test"]
+        );
+    }
+
+    #[test]
+    fn srs_expression_obeys_rule_order_and_never_becomes_a_catch_all() {
+        use crate::{Network, Query, Router, Rule};
+        let mut catalog = RuleSetCatalog::new();
+        // The original unsupported fixture contains one anchored domain expression.
+        catalog
+            .insert_srs("ads", &fixture("unsupported.srs"))
+            .expect("SRS expression");
+        let rules = [
+            Rule::new("proxy").with_domains(&["ads.allowed.test"]),
+            Rule::new("reject")
+                .with_geosites(&["ads"])
+                .with_network(Network::Tcp),
+        ];
+        let router = Router::compile_with_catalog(&rules, "direct", &catalog).expect("compile");
+        for (domain, expected) in [
+            ("ADS.example.test.", "reject"),
+            ("ads.allowed.test", "proxy"),
+            ("other.ads.test", "direct"),
+        ] {
+            assert_eq!(
+                router
+                    .decide(&Query::domain(domain, 443, Network::Tcp))
+                    .outbound,
+                expected
+            );
+        }
+        assert_eq!(
+            router
+                .decide(&Query::domain("ads.test", 443, Network::Udp))
+                .outbound,
+            "direct"
+        );
+        assert_eq!(
+            router
+                .decide(&Query::ip([192, 0, 2, 1].into(), 443, Network::Tcp))
+                .outbound,
+            "direct"
+        );
     }
 
     #[test]

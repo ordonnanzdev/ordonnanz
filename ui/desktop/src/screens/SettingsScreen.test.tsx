@@ -88,6 +88,9 @@ describe("desktop settings screen", () => {
     for (const label of [
       "Appearance",
       "Window and tray",
+      "Show in Dock",
+      "Delete previous version",
+      "Only when the window is visible",
       "Language",
       "macOS widgets &amp; controls",
       "Backup &amp; restore",
@@ -112,6 +115,7 @@ describe("desktop settings screen", () => {
     expect(html).toContain("Restore passphrase (encrypted backups)");
     expect(html).toContain("ChaCha20-Poly1305 with PBKDF2-HMAC-SHA256");
     expect(html).toContain("Closing the window hides the app in the tray and keeps it running");
+    expect(html).toContain("Reconnect after a network interruption");
     expect(html).toContain("Interface mode");
     expect(html).toMatch(/<option value="basic"[^>]*>Basic<\/option>/);
     expect(html).toMatch(/<option value="advanced"[^>]*>Advanced<\/option>/);
@@ -126,6 +130,8 @@ describe("desktop settings screen", () => {
     expect(html).toContain("Widget and control profile");
     expect(html).toContain("Active or last used profile");
     expect(html).toContain("Widget refresh interval");
+    expect(html).toContain("samples traffic every second");
+    expect(html).toContain("circular arrow on the widget");
     expect(html).toContain("Allow Connect and Disconnect from widgets and controls");
     expect(html).toContain("Show profile name on widget");
     expect(html).toContain("Widget icon");
@@ -140,7 +146,7 @@ describe("desktop settings screen", () => {
     for (const removed of [
       "Keep core running in background",
       "Reconnect automatically",
-      "Maximum open connections",
+      "Proxy buffer budget (8 KiB units)",
       "Testing defaults",
       "Custom provider parameters",
       "API port metadata",
@@ -294,10 +300,15 @@ describe("desktop settings screen", () => {
       vi.stubGlobal("navigator", { userAgent });
       const html = render();
       expect(html).not.toContain("macOS widgets &amp; controls");
+      expect(html).not.toContain("Show in Dock");
+      expect(html).not.toContain("Delete previous version");
+      expect(html).not.toContain("Previous Mac version");
+      expect(html).not.toContain("Only when the window is visible");
       expect(html).not.toContain("settings-native-surfaces");
       expect(html).not.toContain("macOS widgets and controls");
       expect(html).not.toContain("Widget and control profile");
       expect(html).not.toContain("Widget refresh interval");
+      expect(html).not.toContain("samples traffic every second");
       expect(html).toContain("0 of 5 tips hidden on this page.");
       expect(html).not.toContain("macOS Shield");
     }
@@ -446,21 +457,23 @@ describe("desktop settings screen", () => {
       const other = render();
       expect(other).not.toContain("Linux desktop");
       expect(other).not.toContain("NetworkManager connectivity indicator workaround");
+      expect(other).toContain("Kill switch");
       expect(other).not.toContain('id="settings-linux"');
     }
   });
 
-  it("shows the selected Linux tab directly when opened with that section", () => {
-    vi.stubGlobal("navigator", { userAgent: LINUX_USER_AGENT });
+  it.each([MAC_USER_AGENT, WINDOWS_USER_AGENT, LINUX_USER_AGENT])("shows connection protection directly on %s", (userAgent) => {
+    vi.stubGlobal("navigator", { userAgent });
     const selected = renderToStaticMarkup(
       <ThemeProvider>
         <I18nProvider>
-          <SettingsScreen initial={response} initialSection="settings-linux" />
+          <SettingsScreen initial={response} initialSection="settings-connection-protection" />
         </I18nProvider>
       </ThemeProvider>,
     );
-    expect(selected).toMatch(/<button[^>]*role="tab"[^>]*aria-selected="true"[^>]*>Linux desktop<\/button>/);
-    expect(selected).toContain('id="settings-linux"');
+    expect(selected).toMatch(/<button[^>]*role="tab"[^>]*aria-selected="true"[^>]*>Connection protection<\/button>/);
+    expect(selected).toContain('id="settings-connection-protection"');
+    expect(selected).toContain("Kill switch");
   });
 
   it("lists only platform-appropriate page shortcuts in the Shortcuts directory", () => {

@@ -9,6 +9,7 @@ async fn resolves_ipv4_and_ipv6_literals() -> Result<(), Box<dyn std::error::Err
         ("2001:db8::1", "[2001:db8::1]:443"),
     ] {
         let config = VlessOutboundConfig {
+            udp_mode: Default::default(),
             server: server.to_string(),
             port: 443,
             uuid: "00112233-4455-6677-8899-aabbccddeeff".to_string(),

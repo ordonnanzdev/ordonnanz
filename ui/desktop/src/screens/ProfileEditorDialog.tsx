@@ -14,6 +14,7 @@ import {
   Dialog,
   DialogActions,
   ErrorBanner,
+  moveTabSelection,
   StatusBadge,
   TextField,
 } from "../components/ui";
@@ -207,6 +208,7 @@ export const ProfileEditorDialog = ({
       setMode("ui");
     } catch (failure) {
       setModeError(errorMessage(failure));
+      document.getElementById("profile-editor-mode-json")?.focus({ preventScroll: true });
     }
   };
 
@@ -407,15 +409,16 @@ export const ProfileEditorDialog = ({
           <>
             {error && <ErrorBanner message={error} />}
             <div className="profile-editor__toolbar">
-              <div className="ui-tabs__list profile-editor__modes" role="tablist" aria-label="Editor mode">
+              <div className="ui-tabs__list profile-editor__modes" role="tablist" aria-label="Editor mode"
+                onKeyDown={moveTabSelection}>
                 <button
                   type="button"
                   role="tab"
                   id="profile-editor-mode-ui"
                   data-shortcut="profiles.editor.tab-normal"
-                  title="Normal mode (Shift+1)"
                   aria-selected={mode === "ui"}
                   aria-controls="profile-editor-panel"
+                  tabIndex={mode === "ui" ? 0 : -1}
                   className={"ui-tabs__tab" + (mode === "ui" ? " ui-tabs__tab--active" : "")}
                   onClick={() => switchMode("ui")}
                 >
@@ -426,9 +429,9 @@ export const ProfileEditorDialog = ({
                   role="tab"
                   id="profile-editor-mode-json"
                   data-shortcut="profiles.editor.tab-json"
-                  title="Advanced JSON mode (Shift+2)"
                   aria-selected={mode === "json"}
                   aria-controls="profile-editor-panel"
+                  tabIndex={mode === "json" ? 0 : -1}
                   className={"ui-tabs__tab" + (mode === "json" ? " ui-tabs__tab--active" : "")}
                   onClick={() => switchMode("json")}
                 >

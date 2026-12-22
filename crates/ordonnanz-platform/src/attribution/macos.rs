@@ -414,7 +414,7 @@ fn map_libproc_error() -> AttributionTableError {
 }
 
 /// macOS libproc process identity table.
-pub(super) struct MacosProcessTable;
+pub struct MacosProcessTable;
 
 impl ProcessIdentityTable for MacosProcessTable {
     fn identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, AttributionTableError> {

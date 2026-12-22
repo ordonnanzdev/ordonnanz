@@ -577,6 +577,17 @@
             "null"
           ]
         },
+        "packet_encoding": {
+          "description": "How this VLESS profile carries UDP. If omitted, Vision uses XUDP and ordinary\nVLESS uses length-prefixed datagrams.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VlessPacketEncoding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "password": {
           "description": "Password credential for Trojan, Shadowsocks 2022 and Hysteria2.",
           "type": [
@@ -1062,6 +1073,26 @@
       },
       "required": [
         "type"
+      ]
+    },
+    "VlessPacketEncoding": {
+      "description": "UDP mode for a VLESS profile.",
+      "oneOf": [
+        {
+          "description": "Do not send UDP through this profile.",
+          "type": "string",
+          "const": "disabled"
+        },
+        {
+          "description": "Use the ordinary VLESS UDP association.",
+          "type": "string",
+          "const": "length-prefixed"
+        },
+        {
+          "description": "Carry datagrams in a single XUDP Mux session.",
+          "type": "string",
+          "const": "xudp"
+        }
       ]
     }
   }

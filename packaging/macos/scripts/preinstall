@@ -1,0 +1,12 @@
+#!/bin/sh
+# Keep the previous application out of Launch Services and Spotlight.
+set -eu
+[ "$3" = / ] || exit 0
+app=/Applications/ordonnanz.app
+[ -d "$app" ] && [ ! -L "$app" ] || exit 0
+[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = org.ordonnanz.desktop ] || exit 0
+uid=$(/usr/bin/stat -f %u /dev/console)
+[ "$uid" -ge 501 ] || exit 0
+# Never write to the user's Library as root. The archive is optional.
+/bin/launchctl asuser "$uid" /usr/bin/sudo -n -u "#$uid" -H /bin/sh -s "$app" \
+    < "$(/usr/bin/dirname "$0")/archive-previous" || echo 'Could not archive the previous app' >&2

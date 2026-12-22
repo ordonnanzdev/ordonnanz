@@ -5,6 +5,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
+const ROLLBACK_NAME: &str = "ordonnanz.app.rollback";
+
 fn run(command: &mut Command) -> Result<(), &'static str> {
     if command.output().map_err(|_| FAILED)?.status.success() {
         Ok(())
@@ -39,7 +41,7 @@ impl BundleSwap {
 impl Drop for BundleSwap {
     fn drop(&mut self) {
         if let Some(backup) = self.backup.take() {
-            if exchange(&self.bundle, &backup.path().join("ordonnanz.app")).is_err() {
+            if exchange(&self.bundle, &backup.path().join(ROLLBACK_NAME)).is_err() {
                 let _ = backup.keep();
                 eprintln!("ordonnanz: automatic bundle rollback failed");
             }
@@ -53,7 +55,13 @@ pub(super) fn replace_bundle(package: &Path) -> Result<BundleSwap, &'static str>
     if !bundle.ends_with("ordonnanz.app") || !exe.ends_with("Contents/MacOS/ordonnanz-desktop") {
         return Err(UNSUPPORTED);
     }
-    let stage = tempfile::tempdir_in(bundle.parent().ok_or(UNSUPPORTED)?).map_err(|_| FAILED)?;
+    // Keep a private verification copy outside Applications. A cross-volume
+    // exchange fails without modifying the installed bundle.
+    let stage = tempfile::Builder::new()
+        .prefix("ordonnanz-update-")
+        .suffix(".noindex")
+        .tempdir()
+        .map_err(|_| FAILED)?;
     let candidate = stage.path().join("ordonnanz.app");
     let mount = tempfile::tempdir().map_err(|_| FAILED)?;
     run(Command::new("/usr/bin/hdiutil")
@@ -92,7 +100,17 @@ pub(super) fn replace_bundle(package: &Path) -> Result<BundleSwap, &'static str>
     run(Command::new("/usr/sbin/spctl")
         .args(["--assess", "--type", "execute"])
         .arg(&candidate))?;
-    exchange(bundle, &candidate)?;
+    swap_verified_bundle(bundle, stage)
+}
+
+fn swap_verified_bundle(
+    bundle: &Path,
+    stage: tempfile::TempDir,
+) -> Result<BundleSwap, &'static str> {
+    // Never leave a second discoverable widget host, even if rollback fails.
+    let rollback = stage.path().join(ROLLBACK_NAME);
+    std::fs::rename(stage.path().join("ordonnanz.app"), &rollback).map_err(|_| FAILED)?;
+    exchange(bundle, &rollback)?;
     Ok(BundleSwap {
         bundle: bundle.to_owned(),
         backup: Some(stage),
@@ -108,17 +126,18 @@ mod tests {
             let base = tempfile::tempdir().unwrap();
             let backup = tempfile::tempdir_in(base.path()).unwrap();
             let bundle = base.path().join("ordonnanz.app");
-            std::fs::write(&bundle, b"new").unwrap();
-            std::fs::write(backup.path().join("ordonnanz.app"), b"old").unwrap();
-            let swap = BundleSwap {
-                bundle: bundle.clone(),
-                backup: Some(backup),
-            };
+            let stage = backup.path().to_owned();
+            std::fs::write(&bundle, b"old").unwrap();
+            std::fs::write(stage.join("ordonnanz.app"), b"new").unwrap();
+            let swap = swap_verified_bundle(&bundle, backup).unwrap();
+            assert!(!stage.join("ordonnanz.app").exists());
+            assert_eq!(std::fs::read(stage.join(ROLLBACK_NAME)).unwrap(), b"old");
             if commit {
                 swap.commit();
             } else {
                 drop(swap);
             }
+            assert!(!stage.exists());
             assert_eq!(
                 std::fs::read(bundle).unwrap(),
                 if commit { b"new" } else { b"old" }

@@ -631,6 +631,9 @@ fn stage_deb(
             .with_context(|| format!("cannot clean staging dir {}", stage.display()))?;
     }
     fs::create_dir_all(stage.join("DEBIAN"))?;
+    // Package directories must remain traversable even with a private build umask.
+    set_file_mode(stage, 0o755)?;
+    set_file_mode(&stage.join("DEBIAN"), 0o755)?;
     for binary in &metadata.binaries {
         let source = binary_dir.join(&binary.name);
         let destination = stage.join(safe_relative(&binary.path)?);
@@ -650,6 +653,16 @@ fn stage_deb(
         &documentation,
         0o644,
     )?;
+    let mut directories = vec![stage.join("usr")];
+    while let Some(directory) = directories.pop() {
+        set_file_mode(&directory, 0o755)?;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
     let control = fs::read_to_string(root.join("packaging/debian/control.in"))
         .context("cannot read packaging/debian/control.in")?
         .replace("@VERSION@", version)
@@ -1258,6 +1271,22 @@ mod tests {
         let binaries = fake_binary_dir(&directory, &metadata);
         let stage = directory.join("stage");
         stage_deb(&root, &metadata, &binaries, &stage, "9.8.7", "arm64").expect("stage");
+        #[cfg(unix)]
+        for relative in [
+            "",
+            "DEBIAN",
+            "usr",
+            "usr/bin",
+            "usr/lib/systemd/system",
+            "usr/share/doc/ordonnanz",
+        ] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(stage.join(relative))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755, "package directory {relative}");
+        }
         let control = fs::read_to_string(stage.join("DEBIAN/control")).expect("control");
         assert!(control.contains("Package: ordonnanz"));
         assert!(control.contains("Version: 9.8.7"));

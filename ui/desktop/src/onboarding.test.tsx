@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi, afterEach } from "vitest";
 import { I18nProvider } from "./i18n";
 import { ThemeProvider } from "./theme";
 import {
@@ -10,12 +10,12 @@ import {
   writeOnboardingState,
   type OnboardingStorage,
 } from "./onboarding";
-import { OnboardingWizard, ONBOARDING_STEPS } from "./screens/OnboardingWizard";
+import { applySetupMode, OnboardingWizard, ONBOARDING_STEPS } from "./screens/OnboardingWizard";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { PermissionsScreen } from "./screens/PermissionsScreen";
 import { baseSettingsResponse } from "./testFixtures";
 import type { ProfileView } from "./bridge/types";
-import type { SettingsResponse } from "./daemonApi";
+import { settingsApi, type SettingsResponse } from "./daemonApi";
 
 const memoryStorage = (initial?: string): OnboardingStorage & { data: Map<string, string> } => {
   const data = new Map<string, string>();
@@ -295,5 +295,34 @@ describe("onboarding entry points in settings and permissions", () => {
       />,
     );
     expect(without).not.toContain("Start guided onboarding");
+  });
+});
+
+describe("quick setup", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("only offers a confirmed mode and explains proxy coverage", () => {
+    const html = render(<OnboardingWizard open platform="linux"
+      initialSettings={{ ...windowsSettings, capabilities: [] }} onClose={() => undefined} />);
+    expect(html).toContain("Use Local proxy only");
+    expect(html).toContain("Only apps using the proxy");
+    expect(html).not.toContain("Use TUN");
+    expect(html).not.toContain("Windows");
+    expect(html).not.toContain("macOS");
+    expect(render(<OnboardingWizard open onClose={() => undefined} />)).not.toContain("Use TUN");
+  });
+
+  it("does not rewrite saved choices or apply a stale recommendation", async () => {
+    const read = vi.spyOn(settingsApi, "get").mockResolvedValueOnce(windowsSettings)
+      .mockResolvedValueOnce({ ...windowsSettings, capabilities: [] });
+    const write = vi.spyOn(settingsApi, "update").mockResolvedValue(windowsSettings);
+    await applySetupMode(windowsSettings, "tun", "windows");
+    await expect(applySetupMode(windowsSettings, "tun", "windows")).rejects.toThrow("Refresh");
+    expect(write).not.toHaveBeenCalled();
+    const latest = structuredClone(windowsSettings);
+    read.mockResolvedValue(latest);
+    await applySetupMode(windowsSettings, "local-proxy", "windows");
+    expect(write).toHaveBeenCalledWith({ ...latest.settings,
+      connection: { ...latest.settings.connection, mode: "local-proxy" } });
   });
 });

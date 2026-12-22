@@ -1,5 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../theme";
 import type {
@@ -504,11 +504,41 @@ describe("routing system network map", () => {
     expect(html).toContain("Possible conflicts with ordonnanz");
     expect(html).toContain("The operating system proxy points to 127.0.0.1:10809, which is in use by Xray-core.");
     expect(html).toContain("utun4");
-    expect(html).toContain("nothing was changed automatically");
-    expect(html).toContain("Beginner tip");
+    expect(html).toContain("disconnect it in that app or in system settings");
+    expect(html).toContain("Review cleanup");
   });
 
-  it("shows orphan leftovers with automatic-cleanup, kept and manual-check statuses", () => {
+  it("offers individual macOS scoped route removal without repeating legacy warnings", () => {
+    const scopedMap: NetworkMapResponse = {
+      ...map,
+      default_routes: [
+        ...map.default_routes,
+        { family: "ipv6", destination: "default", gateway: "fe80::1%utun4", interface: "utun4", flags: ["U", "G", "I"] },
+        { family: "ipv6", destination: "default", gateway: "fe80::1%utun5", interface: "utun5", flags: ["U", "G"] },
+      ],
+      conflicts: [{ code: "tunnel-interface", severity: "warning", detail: "utun4", summary: "Old scoped conflict" }],
+      orphans: [{ kind: "tunnel-route", target: "utun4", status: "protected", reason: "Old guessed owner" }],
+    };
+    try {
+      vi.stubGlobal("navigator", { userAgent: "Macintosh" });
+      const html = renderToStaticMarkup(
+        <ThemeProvider><I18nProvider><RoutingSystemScreen initialMap={scopedMap} /></I18nProvider></ThemeProvider>,
+      );
+      expect(html).toContain('aria-label="Remove route on utun4"');
+      expect(html).not.toContain('aria-label="Remove route on utun5"');
+      expect(html).not.toContain("Old scoped conflict");
+      expect(html).not.toContain("Old guessed owner");
+      vi.stubGlobal("navigator", { userAgent: "Windows NT 10.0" });
+      const other = renderToStaticMarkup(
+        <ThemeProvider><I18nProvider><RoutingSystemScreen initialMap={scopedMap} /></I18nProvider></ThemeProvider>,
+      );
+      expect(other).not.toContain('aria-label="Remove route on utun4"');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows orphan leftovers with user-initiated cleanup, kept and manual-check statuses", () => {
     const orphanMap: NetworkMapResponse = {
       ...map,
       orphans: [
@@ -551,13 +581,31 @@ describe("routing system network map", () => {
     );
     expect(html).toContain("Orphan leftovers");
     expect(html).toContain("4 orphan finding(s)");
-    expect(html).toContain("Cleaned automatically");
+    expect(html).toContain("Available for cleanup");
+    expect(html).toContain("Review cleanup");
     expect(html).toContain("Kept");
     expect(html).toContain("Check manually");
     expect(html).toContain("owner: Throne");
     expect(html).toContain("pid 700");
-    expect(html).toContain("after a safety re-check");
-    expect(html).toContain("belong to a running client app are always kept");
+    expect(html).toContain("Cleanup checks the selected leftovers again");
+  });
+
+  it("keeps all network interfaces in a bounded, keyboard-focusable list", () => {
+    const many = Array.from({ length: 28 }, (_, index) => ({
+      ...map.interfaces[0],
+      name: `test-tunnel-${index}`,
+    }));
+    const html = renderToStaticMarkup(
+      <ThemeProvider>
+        <I18nProvider>
+          <RoutingSystemScreen initialMap={{ ...map, interfaces: many }} />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    expect(html).toContain('<ul class="routing-interface-list routing-scroll-region" aria-label="Network interfaces" tabindex="0">');
+    expect(html).toContain("test-tunnel-27");
+    expect(html).toContain('aria-label="Default route entries" tabindex="0"');
+    expect(html).toContain('aria-label="Operating system routing table" tabindex="0"');
   });
 
   it("shows the empty detected-software state when nothing matched", () => {
@@ -570,6 +618,7 @@ describe("routing system network map", () => {
     );
     expect(html).toContain("Other VPN and proxy software");
     expect(html).toContain("No other VPN or proxy software found");
+    expect(html).toContain("Review cleanup");
     expect(html).toContain("0 detected");
     expect(html).toContain("read-only");
     expect(html).not.toContain("Possible conflicts with ordonnanz");

@@ -1,13 +1,10 @@
 import { notify } from "../notifications";
 import { useEffect, useRef, useState } from "react";
 import {
-  networkApi,
   profilesApi,
   settingsApi,
   statusApi,
   type CapabilityView,
-  type FlowSessionBytes,
-  type ImportResponse,
   type ProfileGroupView,
   type ProxyStatusResponse,
 } from "../daemonApi";
@@ -30,7 +27,7 @@ import {
   nativeOpenSystemSettings,
   type NativeExtensionStatus,
 } from "../bridge/client";
-import { shouldPoll } from "../polling";
+import { readOnReopen, shouldPoll } from "../polling";
 import { TruncatedText } from "../components/TruncatedText";
 import { PostQuantumConnection } from "../postQuantum";
 import { useI18n } from "../i18n";
@@ -46,11 +43,12 @@ import {
   Panel,
   SelectField,
   StatusBadge,
-  TextAreaField,
   TextField,
 } from "../components/ui";
 import { SharePanel } from "../share";
 import { TestUrlField } from "../components/TestUrlField";
+import { ProfileImportDialog } from "./ProfileImportDialog";
+import { ProfileTestsDialog } from "./ProfileTestsDialog";
 import { describeFailure } from "./SettingsScreen";
 import { useUiMode } from "../uiMode";
 import type { ScreenId } from "../navigation";
@@ -74,7 +72,6 @@ export interface ConnectionScreenProps {
   initialStatus?: StatusResponse;
   initialProfiles?: ProfileView[];
   initialGroups?: ProfileGroupView[];
-  initialTraffic?: FlowSessionBytes;
   initialAdvancedTestsOpen?: boolean;
   initialProxy?: ProxyStatusResponse;
   initialCapabilities?: CapabilityView[];
@@ -95,8 +92,20 @@ function isWebTestUrl(value: string): boolean {
 
 export type ConnectionPhase = "idle" | "starting" | "active" | "stopping" | "error";
 
-export const connectionPhase = (status: StatusResponse, busyAction: "up" | "down" | null): ConnectionPhase => {
-  if (busyAction === "down" || status.state === "stopping") return "stopping";
+type ConnectionAction = "up" | "down" | "recover";
+
+export const reconcileCleanupError = (error: string | null, status: StatusResponse): string | null => {
+  const pending = "Tunnel cleanup could not be confirmed";
+  if (!error?.startsWith("ETUNNELCLEANUP:") && !error?.startsWith(`EBUSY: ${pending}`)) return error;
+  const reason = status.last_exit_reason ?? "";
+  if (reason.includes(pending)) return error;
+  if (status.state === "active") return null;
+  const confirmed = ["down requested", "forced down", "Tunnel cleanup confirmed after automatic recovery"];
+  return status.state === "idle" && confirmed.includes(reason) ? null : error;
+};
+
+export const connectionPhase = (status: StatusResponse, busyAction: ConnectionAction | null): ConnectionPhase => {
+  if (busyAction === "down" || busyAction === "recover" || status.state === "stopping") return "stopping";
   if (busyAction === "up" || status.state === "starting") return "starting";
   if (status.state === "active") return "active";
   if (status.state === "error") return "error";
@@ -122,9 +131,10 @@ const startupMessage = (stage?: string | null): string => {
   switch (stage) {
     case "preparing": return "Preparing the selected profile";
     case "server": return "Resolving the VPN server address";
+    case "switch_guard": return "Blocking direct internet during the profile switch";
     case "resolver": return "Starting the local DNS resolver";
     case "routes": return "Installing tunnel routes, firewall rules and DNS capture";
-    case "readiness": return "Checking the VPN server and DNS in parallel";
+    case "readiness": return "Checking the VPN connection";
     case "dns_reply": return "Waiting for a DNS answer. The VPN server accepted TCP.";
     case "server_reply": return "Waiting for the VPN server to accept TCP. DNS answered.";
     case "probes": return "Running DNS, egress and packet transfer checks";
@@ -133,6 +143,12 @@ const startupMessage = (stage?: string | null): string => {
     case "system_proxy": return "Applying system proxy settings";
     default: return "Waiting for the core to finish starting";
   }
+};
+
+const startupDnsMessages: Record<NonNullable<StatusResponse["startup_dns_warning"]>, string> = {
+  no_usable_answer: "The startup DNS check did not get a usable answer. Websites may fail to open by name.",
+  some_names_unresolved: "DNS answered the main check, but could not resolve one or more test names. Your provider may filter those names.",
+  unexpected_address: "The startup DNS check found a local or reserved address for a public name. This may indicate filtering or a modified DNS response.",
 };
 
 const idleStatus: StatusResponse = {
@@ -162,8 +178,7 @@ export const ConnectionScreen = ({
   initialStatus,
   initialProfiles,
   initialGroups,
-  initialTraffic,
-  initialAdvancedTestsOpen = false,
+  initialAdvancedTestsOpen,
   initialProxy,
   initialCapabilities,
   initialMode,
@@ -181,17 +196,26 @@ export const ConnectionScreen = ({
   const [profiles, setProfiles] = useState<ProfileView[]>(initialProfiles ?? []);
   const [groups, setGroups] = useState<ProfileGroupView[]>(initialGroups ?? []);
   const [chosenGroup, setChosenGroup] = useState<string | null>(null);
-  const [routeTraffic, setRouteTraffic] = useState<{ generation: number; bytes: FlowSessionBytes } | null>(
-    initialTraffic ? { generation: initialIdle.generation, bytes: initialTraffic } : null,
-  );
   const [profileDialog, setProfileDialog] = useState<"import" | "export" | null>(null);
+  const [profileToTest, setProfileToTest] = useState<string | null>(null);
   const [profileBusy, setProfileBusy] = useState(false);
   const [profileError, setProfileError] = useState("");
-  const [importSource, setImportSource] = useState("");
-  const [importName, setImportName] = useState("");
-  const [importResult, setImportResult] = useState<ImportResponse | null>(null);
   const [shareLink, setShareLink] = useState("");
-  const [advancedTestsOpen, setAdvancedTestsOpen] = useState(initialAdvancedTestsOpen);
+  const {
+    profileCheck,
+    lastAdvancedUrl,
+    results: testResults,
+    activeKind: activeTestKind,
+    runningAll,
+    error: testError,
+    startTest,
+    runAll,
+    clearProfileCheck,
+    clearResults: clearConnectionTestResults,
+  } = useConnectionTests();
+  const [advancedTestsOpen, setAdvancedTestsOpen] = useState(
+    initialAdvancedTestsOpen ?? lastAdvancedUrl !== undefined,
+  );
   const [proxy, setProxy] = useState<ProxyStatusResponse | null>(initialProxy ?? null);
   const [capabilities, setCapabilities] = useState<CapabilityView[]>(initialCapabilities ?? []);
   const [connectionMode, setConnectionMode] = useState<string>(() =>
@@ -206,26 +230,17 @@ export const ConnectionScreen = ({
   );
   const [loading, setLoading] = useState(!initialStatus);
   const actionId = useRef(0);
-  const pending = useRef<"up" | "down" | null>(null);
+  const pending = useRef<ConnectionAction | null>(null);
   const [unreachable, setUnreachable] = useState(false);
-  const [busyAction, setBusyAction] = useState<"up" | "down" | null>(null);
+  const [busyAction, setBusyAction] = useState<ConnectionAction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [connectStarted, setConnectStarted] = useState<number | null>(null);
   const [clockSeconds, setClockSeconds] = useState(() => Math.floor(Date.now() / 1000));
-  const [testUrl, setTestUrl] = useState(DEFAULT_CONNECTION_TEST_URL);
-  const [advancedTestUrl, setAdvancedTestUrl] = useState(DEFAULT_CONNECTION_TEST_URL);
+  const [testUrl, setTestUrl] = useState(profileCheck?.url ?? DEFAULT_CONNECTION_TEST_URL);
+  const [advancedTestUrl, setAdvancedTestUrl] = useState(lastAdvancedUrl ?? DEFAULT_CONNECTION_TEST_URL);
   const [maxConnections, setMaxConnections] = useState(384);
   const [nativeStatus, setNativeStatus] = useState<NativeExtensionStatus | null>(null);
-  const {
-    profileCheck,
-    results: testResults,
-    activeKind: activeTestKind,
-    runningAll,
-    error: testError,
-    startTest,
-    runAll,
-  } = useConnectionTests();
 
   const refresh = async () => {
     const id = actionId.current;
@@ -233,10 +248,12 @@ export const ConnectionScreen = ({
     if (id !== actionId.current) return;
     setUnreachable(false);
     setStatus(nextStatus);
+    setError((previous) => reconcileCleanupError(previous, nextStatus));
     setProxy(nextProxy);
   };
 
   const retry = () => {
+    const id = actionId.current;
     setLoading(true);
     setError(null);
     Promise.all([
@@ -248,6 +265,7 @@ export const ConnectionScreen = ({
       settingsApi.get().catch(() => null),
     ])
       .then(([nextStatus, nextProfiles, nextGroups, nextProxy, capabilityResponse, settingsResponse]) => {
+        if (id !== actionId.current) return;
         setUnreachable(false);
         setStatus(nextStatus);
         setProfiles(nextProfiles);
@@ -259,14 +277,15 @@ export const ConnectionScreen = ({
           setConnectionMode(
             connectionModeForPlatform(settingsResponse.settings.connection.mode, platform),
           );
-          setTestUrl(settingsResponse.settings.testing.url);
-          setAdvancedTestUrl(settingsResponse.settings.testing.url);
+          setTestUrl(profileCheck?.url ?? settingsResponse.settings.testing.url);
+          setAdvancedTestUrl(lastAdvancedUrl ?? settingsResponse.settings.testing.url);
           setMaxConnections(settingsResponse.settings.connection.max_connections ?? 384);
         }
         setSelectedProfile(preferredConnectionProfile(nextStatus, nextProfiles));
         setLoading(false);
       })
       .catch((failure) => {
+        if (id !== actionId.current) return;
         setUnreachable(true);
         setError(describeFailure(failure));
         setLoading(false);
@@ -275,17 +294,19 @@ export const ConnectionScreen = ({
 
   useEffect(() => {
     if (initialStatus) return;
+    const id = actionId.current;
     let alive = true;
+    const current = () => alive && id === actionId.current;
     Promise.all([
-      statusApi.status(),
-      profilesApi.list(),
-      profilesApi.groups(),
+      readOnReopen(statusApi.status, current),
+      readOnReopen(profilesApi.list, current),
+      readOnReopen(profilesApi.groups, current),
       statusApi.proxy().catch(() => null),
-      settingsApi.capabilities().catch(() => ({ capabilities: [] as CapabilityView[] })),
-      settingsApi.get().catch(() => null),
+      readOnReopen(settingsApi.capabilities, current).catch(() => ({ capabilities: [] as CapabilityView[] })),
+      readOnReopen(settingsApi.get, current).catch(() => null),
     ])
       .then(([nextStatus, nextProfiles, nextGroups, nextProxy, capabilityResponse, settingsResponse]) => {
-        if (!alive) return;
+        if (!alive || id !== actionId.current) return;
         setUnreachable(false);
         setStatus(nextStatus);
         setProfiles(nextProfiles);
@@ -297,15 +318,15 @@ export const ConnectionScreen = ({
           setConnectionMode(
             connectionModeForPlatform(settingsResponse.settings.connection.mode, platform),
           );
-          setTestUrl(settingsResponse.settings.testing.url);
-          setAdvancedTestUrl(settingsResponse.settings.testing.url);
+          setTestUrl(profileCheck?.url ?? settingsResponse.settings.testing.url);
+          setAdvancedTestUrl(lastAdvancedUrl ?? settingsResponse.settings.testing.url);
           setMaxConnections(settingsResponse.settings.connection.max_connections ?? 384);
         }
         setSelectedProfile(preferredConnectionProfile(nextStatus, nextProfiles));
         setLoading(false);
       })
       .catch((failure) => {
-        if (!alive) return;
+        if (!alive || id !== actionId.current) return;
         setUnreachable(true);
         setError(describeFailure(failure));
         setLoading(false);
@@ -328,6 +349,7 @@ export const ConnectionScreen = ({
           if (!current()) return;
           setUnreachable(false);
           setStatus((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+          setError((previous) => reconcileCleanupError(previous, next));
         }).catch(() => { if (current()) setUnreachable(true); }),
         !starting && statusApi.proxy().then((next) => {
           if (current()) setProxy((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
@@ -339,27 +361,8 @@ export const ConnectionScreen = ({
 
   const phase = unreachable && !busyAction ? "error" : connectionPhase(status, busyAction);
   const active = phase === "active";
-
-  useEffect(() => {
-    if (initialStatus || !active) return;
-    let alive = true;
-    let polling = false;
-    const poll = async () => {
-      if (!shouldPoll() || polling) return;
-      polling = true;
-      try {
-        const { generation, summary } = await networkApi.connections();
-        if (alive) setRouteTraffic(summary ? { generation, bytes: summary.session_bytes } : null);
-      } catch {
-        if (alive) setRouteTraffic(null);
-      } finally {
-        polling = false;
-      }
-    };
-    void poll();
-    const timer = window.setInterval(poll, 2000);
-    return () => { alive = false; window.clearInterval(timer); };
-  }, [initialStatus, active, status.generation]);
+  const waitingToReconnect = !unreachable && phase === "error" && status.reconnect_pending === true;
+  const headline = waitingToReconnect ? "Reconnecting automatically" : connectionHeadline(phase);
 
   useEffect(() => {
     if (phase !== "starting") setConnectStarted(null);
@@ -393,13 +396,14 @@ export const ConnectionScreen = ({
     startTest(kind, advancedTestUrl);
   };
 
-  const act = async (kind: "up" | "down" | "recover", profile?: string, force = false) => {
-    const action = kind === "up" ? "up" : "down";
-    if (pending.current === "down" || (pending.current && action === "up")) return;
+  const act = async (kind: ConnectionAction, profile?: string, force = false) => {
+    if (pending.current === "recover" || (pending.current && kind === "up")
+      || (pending.current === "down" && kind === "down")) return;
     const id = ++actionId.current;
-    pending.current = action;
-    if (action === "up") setConnectStarted(Math.floor(Date.now() / 1000));
-    setBusyAction(action);
+    pending.current = kind;
+    if (kind === "up") setConnectStarted(Math.floor(Date.now() / 1000));
+    if (kind === "recover") setLoading(false);
+    setBusyAction(kind);
     setError(null);
     try {
       const response = await (kind === "recover" ? statusApi.recover()
@@ -407,10 +411,10 @@ export const ConnectionScreen = ({
       if (id !== actionId.current) return;
       setStatus(response);
       setUnreachable(false);
-      if (action === "down" && response.state === "idle") {
+      if (kind !== "up" && response.state === "idle") {
         notify(kind === "recover" ? "Core is idle. Check your network before reconnecting." : "Disconnected.");
         if (kind === "recover") retry();
-      } else if (action === "up" && response.state === "active") {
+      } else if (kind === "up" && response.state === "active") {
         notify(`Profile ${profile} is active.`);
       }
     } catch (failure) {
@@ -487,7 +491,9 @@ export const ConnectionScreen = ({
       groupOptions.set(profile.group, { name: profile.group, count: 0, active: false });
     }
   }
-  const lockedProfile = (active || starting || stopping) ? status.profile ?? selectedProfile : null;
+  const lockedProfile = (starting || stopping)
+    ? (busyAction === "up" ? selectedProfile : status.profile) ?? selectedProfile
+    : null;
   const preferredGroup = profiles.find((profile) => profile.name === (lockedProfile ?? selectedProfile))?.group;
   const selectedGroup = lockedProfile && preferredGroup ? preferredGroup
     : chosenGroup && groupOptions.has(chosenGroup) ? chosenGroup : preferredGroup ?? "local";
@@ -497,10 +503,13 @@ export const ConnectionScreen = ({
   const invalidProfiles = groupProfiles.filter((profile) => !profile.valid);
   const displayedSelection = validProfiles.find((profile) => profile.name === (lockedProfile ?? selectedProfile));
   const testProfile = active ? status.profile : displayedSelection?.name ?? null;
-  const groupLocked = active || starting || stopping || busyAction !== null;
-  const trafficBytes = active && routeTraffic?.generation === status.generation ? routeTraffic.bytes : null;
-  const check = profileCheck && profileCheck.profile === testProfile &&
-    profileCheck.active === active && profileCheck.url === testUrl.trim() ? profileCheck : null;
+  const groupLocked = starting || stopping || busyAction !== null;
+  const canSwitch = (active || waitingToReconnect) && Boolean(
+    displayedSelection && displayedSelection.name !== status.profile,
+  );
+  const previousProfileCheck = profileCheck && (
+    profileCheck.profile !== testProfile || profileCheck.active !== active || profileCheck.url !== testUrl.trim()
+  );
   const testingProfile = activeTestKind === "profile_url";
   const webUrl = isWebTestUrl(testUrl);
   const proxyMode = proxy?.mode === "system-proxy" || proxy?.mode === "tun+system-proxy";
@@ -527,8 +536,10 @@ export const ConnectionScreen = ({
     !dismissedTips.includes(currentModeTip.id) &&
     !showNativeSetupTip,
   );
-  const modeLocked = unreachable || active || busyAction !== null || starting || stopping || modeBusy;
+  const modeLocked = unreachable || active || waitingToReconnect || status.profile_switch_guard === true
+    || busyAction !== null || starting || stopping || modeBusy;
   const osProxyMode = proxyMode || selectedMode.usesOsProxy;
+  const switchGuardHeld = !unreachable && status.profile_switch_guard === true && !active && !starting && !stopping;
   const startupText = busyAction === "up"
     ? isMac && selectedMode.usesTun && connectionMode !== "native"
       ? "Preparing the profile and checking tunnel helper permissions"
@@ -541,38 +552,30 @@ export const ConnectionScreen = ({
     if (profileBusy) return;
     setProfileDialog(null);
     setProfileError("");
-    setImportSource("");
-    setImportName("");
-    setImportResult(null);
     setShareLink("");
   };
 
-  const importProfile = async () => {
-    if (profileBusy || subscriptionManaged || !importSource.trim()) return;
-    setProfileBusy(true);
-    setProfileError("");
-    setImportResult(null);
-    let saved = false;
-    try {
-      const result = await profilesApi.import(importSource.trim(), importName.trim() || undefined, selectedGroup);
-      setImportResult(result);
-      if (!result.valid) return;
-      saved = true;
-      setImportSource("");
-      setImportName("");
-      if (result.losses.length === 0) setProfileDialog(null);
-      notify("Profile imported.");
-      const [nextProfiles, nextGroups] = await Promise.all([profilesApi.list(), profilesApi.groups()]);
-      setProfiles(nextProfiles);
-      setGroups(nextGroups.groups);
-      if (!groupLocked && result.name && nextProfiles.some((profile) => profile.name === result.name && profile.valid)) {
-        setSelectedProfile(result.name);
+  const refreshProfiles = async () => {
+    const [nextProfiles, nextGroups] = await Promise.all([profilesApi.list(), profilesApi.groups()]);
+    setProfiles(nextProfiles);
+    setGroups(nextGroups.groups);
+    return nextProfiles;
+  };
+
+  const importedProfile = (name?: string) => {
+    notify("Profile imported.");
+    void refreshProfiles().then((nextProfiles) => {
+      if (!groupLocked && name && nextProfiles.some((profile) => profile.name === name && profile.valid)) {
+        setSelectedProfile(name);
       }
-    } catch (failure) {
-      if (saved) setError(describeFailure(failure));
-      else setProfileError(describeFailure(failure));
-    } finally {
-      setProfileBusy(false);
+    }).catch((failure) => setError(describeFailure(failure)));
+  };
+
+  const addedSubscription = async (group: string) => {
+    const nextProfiles = await refreshProfiles();
+    if (!groupLocked) {
+      setChosenGroup(group);
+      setSelectedProfile(nextProfiles.find((profile) => profile.group === group && profile.valid)?.name ?? "");
     }
   };
 
@@ -594,20 +597,19 @@ export const ConnectionScreen = ({
 
   return (
     <div className="connection-screen">
-      <LiveRegion message={starting ? startupText : connectionHeadline(phase)} />
+      <LiveRegion message={starting ? startupText : headline} />
       {unreachable && <p role="alert">Core unavailable. Connection and network settings are unconfirmed.</p>}
       {error && !busyAction && <ErrorBanner message={error} action={<Button size="sm" onClick={retry} shortcut="connection.retry">Retry</Button>} />}
 
       <Panel
         title={t("connection.title")}
-        description={connectionHeadline(phase)}
+        description={headline}
         actions={<>
-          <StatusBadge status={phase} />
+          <StatusBadge status={waitingToReconnect ? "reconnecting" : phase} />
           <Button size="sm" shortcut="connection.refresh" disabled={busyAction !== null || profileBusy} onClick={refreshStatus}>{t("common.refresh")}</Button>
         </>}
         shortcut="connection.status"
       >
-        {status.state === "active" && !unreachable && <PostQuantumConnection status={status.post_quantum} />}
         <div className="connection-groups">
           <SelectField
             label="Groups"
@@ -627,14 +629,16 @@ export const ConnectionScreen = ({
             ))}
           </SelectField>
           <SelectField
-            label={t("connection.profile")}
+            label={active || waitingToReconnect ? "Profile to use" : t("connection.profile")}
             shortcut="connection.profile"
             value={displayedSelection?.name ?? ""}
             disabled={groupLocked || validProfiles.length === 0 || profileBusy || unreachable}
             onChange={(event) => setSelectedProfile(event.target.value)}
-            hint={groupLocked ? "Disconnect before switching profiles." : status.last_profile === displayedSelection?.name
-              ? `Last connected profile remembered: ${status.last_profile}.`
-              : "Choose a validated profile from this group."}
+            hint={groupLocked ? "A connection change is in progress." : active || waitingToReconnect
+              ? "Choose another profile, then select Switch profile."
+              : status.last_profile && status.last_profile === displayedSelection?.name
+                ? `Last connected profile remembered: ${status.last_profile}.`
+                : "Choose a validated profile from this group."}
           >
             <option value="">Select a profile…</option>
             {validProfiles.map((profile) => (
@@ -657,7 +661,7 @@ export const ConnectionScreen = ({
         <div className="connection-hero">
           <div className="connection-hero__summary">
             <p className="connection-phase">
-              {starting ? startupText : connectionHeadline(phase)}
+              {starting ? startupText : headline}
             </p>
             {starting && (
               <p className="ui-field__hint">
@@ -681,11 +685,41 @@ export const ConnectionScreen = ({
             {status.last_exit_reason && phase === "idle" && (
               <p className="ui-field__hint">Last teardown: {status.last_exit_reason}</p>
             )}
+            {switchGuardHeld && (
+              <p className="ui-field__hint" role="status">
+                Profile switch protection is held. Retry the connection or disconnect to release it.
+              </p>
+            )}
+            {active && status.startup_dns_warning && (
+              <div className="connection-tip connection-tip--warning" role="status">
+                <div className="connection-tip__body">
+                  <strong>DNS warning</strong>
+                  <p>{startupDnsMessages[status.startup_dns_warning]}</p>
+                  <p>Review your resolver under Routing Core → DNS, or run the DNS test in Network Testing.</p>
+                </div>
+              </div>
+            )}
           </div>
           <div className="connection-hero__actions">
+            {switchGuardHeld && !waitingToReconnect && (
+              <Button variant="danger" onClick={() => disconnect(false)}>
+                {t("common.disconnect")}
+              </Button>
+            )}
+            {canSwitch && displayedSelection && (
+              <Button variant="primary" shortcut="connection.switch-profile"
+                disabled={unreachable || groupLocked || nativeModeBlocked}
+                onClick={() => void act("up", displayedSelection.name)}>
+                Switch profile
+              </Button>
+            )}
             {starting ? (
               <Button variant="danger" shortcut="connection.power" onClick={() => disconnect(true)}>
                 Cancel connection
+              </Button>
+            ) : waitingToReconnect ? (
+              <Button variant="danger" shortcut="connection.power" onClick={() => disconnect(false)}>
+                {t("common.disconnect")}
               </Button>
             ) : active ? (
               <Button
@@ -719,17 +753,16 @@ export const ConnectionScreen = ({
           </div>
         </div>
 
-        {(starting || stopping || phase === "error" || error) && (
-          <div className="connection-recovery">
-            <p className="ui-field__hint">
-              If the connection stalls, stop the session and restart the app’s core if it exited.
-              Wait for disconnection before switching profiles. Traffic may then use your normal network.
-            </p>
-            <Button variant="danger" size="sm" disabled={busyAction === "down"} onClick={() => void act("recover")}>
-              Emergency recovery
-            </Button>
-          </div>
-        )}
+        {active && !unreachable && <PostQuantumConnection status={status.post_quantum} />}
+
+        <div className="connection-recovery">
+          <p className="ui-field__hint">
+            If connecting or disconnecting gets stuck, stop the session and restart the core if needed.
+          </p>
+          <Button variant="danger" size="sm" loading={busyAction === "recover"} onClick={() => void act("recover")}>
+            {busyAction === "recover" ? "Recovering…" : "Emergency recovery"}
+          </Button>
+        </div>
 
         <div className="connection-mode">
           <SelectField
@@ -859,7 +892,11 @@ export const ConnectionScreen = ({
             loading={testingProfile}
             disabled={!testProfile || !webUrl || unreachable || starting || stopping ||
               modeBusy || runningAll || activeTestKind !== null}
-            onClick={() => testProfile && startTest("url", testUrl, { profile: testProfile, active })}
+            onClick={() => {
+              if (!testProfile) return;
+              if (active) setProfileToTest(testProfile);
+              else startTest("url", testUrl, { profile: testProfile, active });
+            }}
           >
             Test URL &amp; ping
           </Button>
@@ -867,27 +904,35 @@ export const ConnectionScreen = ({
         <p className="ui-field__hint">
           {!testProfile ? "Select a valid profile to test." : !webUrl
             ? "Enter an HTTP or HTTPS address without login details."
-            : <>Test through <bdi>{testProfile}</bdi> without switching your connection.
-              TCP ping measures how long the profile takes to open. URL time includes the website’s reply.
-              Profile tests always use the profile path and ignore Direct routing rules; use the site itself to verify a direct-routed address.</>}
+            : <>Test <bdi>{testProfile}</bdi> without switching your connection.
+              {active ? " Choose how to reach the profile server before sending test traffic."
+                : " TCP ping measures how long the profile takes to open. URL time includes the website’s reply."}</>}
         </p>
         <div role="status" className="connection-test-result__detail">
-          {check && (check.error || (check.job
-            ? <><StatusBadge status={check.job.status} /> {connectionTestSummary(check.job)}</>
-            : "Opening profile…"))}
+          {profileCheck && <>
+            {previousProfileCheck && <span>Last test for <bdi>{profileCheck.profile}</bdi> · </span>}
+            {profileCheck.error || (profileCheck.job
+              ? <><StatusBadge status={profileCheck.job.status} /> {connectionTestSummary(profileCheck.job)}</>
+              : "Opening profile…")}
+          </>}
         </div>
+
+        {profileCheck && activeTestKind === null && !runningAll &&
+          <div className="ui-actions-end"><Button size="sm" onClick={clearProfileCheck}>Clear profile test</Button></div>}
 
         <details
           className="connection-advanced-tests"
           open={advancedTestsOpen}
           onToggle={(event) => setAdvancedTestsOpen(event.currentTarget.open)}
         >
-          <summary data-shortcut="connection.tests">Advanced · Connection tests</summary>
+          <summary>Advanced · Connection tests</summary>
           {advancedTestsOpen && (
             <Panel
               title="Connection tests"
               description="Quick checks through the active connection. Each test explains what it measures and shows a plain-language result."
-              actions={
+              actions={<>
+                {(testError || Object.keys(testResults).length > 0) && activeTestKind === null && !runningAll &&
+                  <Button size="sm" onClick={() => clearConnectionTestResults()}>Clear results</Button>}
                 <Button
                   variant="primary"
                   shortcut="connection.test-all"
@@ -897,7 +942,7 @@ export const ConnectionScreen = ({
                 >
                   Test all
                 </Button>
-              }
+              </>}
             >
               {testError && <ErrorBanner message={testError} />}
               <TestUrlField
@@ -954,6 +999,10 @@ export const ConnectionScreen = ({
                           <span className="connection-test-result__detail" dir="auto">
                             <TruncatedText text={connectionTestSummary(job)} maxChars={120} />
                           </span>
+                          {activeTestKind === null && !runningAll && (
+                            <Button size="sm" aria-label={`Clear ${test.label} result`}
+                              onClick={() => clearConnectionTestResults(test.kind)}>Clear result</Button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -982,7 +1031,7 @@ export const ConnectionScreen = ({
         <Panel title="Traffic" tone="raised" shortcut="connection.traffic">
           <div className="connection-traffic-routes">
             {(["proxy", "direct"] as const).map((outcome) => {
-              const bytes = trafficBytes?.[outcome];
+              const bytes = status.session_bytes_by_decision?.[outcome];
               const title = outcome === "proxy" ? "Traffic Proxy" : "Traffic Direct";
               return (
                 <section key={outcome} className="connection-traffic-route" aria-label={title}>
@@ -1076,31 +1125,22 @@ export const ConnectionScreen = ({
         </Panel>
       )}
 
+      {profileToTest && (
+        <ProfileTestsDialog stayOpen profiles={[profileToTest]} defaultUrl={testUrl} onClose={() => setProfileToTest(null)} />
+      )}
+      {profileDialog === "import" && (
+        <ProfileImportDialog group={selectedGroup} onImported={importedProfile}
+          onSubscriptionAdded={addedSubscription} onClose={closeProfileDialog} />
+      )}
       <Dialog
-        open={profileDialog !== null}
-        title={profileDialog === "export" ? "Export profile" : "Import profile"}
+        open={profileDialog === "export"}
+        title="Export profile"
         onClose={closeProfileDialog}
         footer={<DialogActions dismiss={<Button disabled={profileBusy} onClick={closeProfileDialog}>Close</Button>}
-          actions={profileDialog === "import" && (
-            <Button variant="primary" loading={profileBusy} disabled={!importSource.trim()} onClick={() => void importProfile()}>
-              Import &amp; validate
-            </Button>
-          )} />}
+          actions={null} />}
       >
         {profileError && <ErrorBanner message={profileError} />}
-        {profileDialog === "import" ? (
-          <>
-            <p className="ui-field__hint">Paste a share link or configuration to add it to <bdi>{selectedGroup}</bdi>.</p>
-            <TextAreaField label="Share link or JSONC configuration" rows={6} ltr value={importSource} onChange={(event) => setImportSource(event.target.value)} />
-            <TextField label="Optional profile name" value={importName} onChange={(event) => setImportName(event.target.value)} />
-            {importResult && (
-              <ul>
-                {importResult.diagnostics.map((item, index) => <li key={index}>{item.message}</li>)}
-                {importResult.losses.map((item, index) => <li key={index}>{item.reason}</li>)}
-              </ul>
-            )}
-          </>
-        ) : shareLink ? <SharePanel link={shareLink} /> : profileBusy ? <p role="status">Preparing share link…</p> : null}
+        {shareLink ? <SharePanel link={shareLink} /> : profileBusy ? <p role="status">Preparing share link…</p> : null}
       </Dialog>
 
       <Dialog

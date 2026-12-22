@@ -226,6 +226,12 @@ impl FlowHandoff {
 }
 
 impl FlowDialer for FlowHandoff {
+    fn cached_domain(&self, ip: std::net::IpAddr) -> Option<String> {
+        // Release the coordinator lock before consulting the worker's DNS cache.
+        let dialer = Arc::clone(&self.state.lock().ok()?.current.dialer);
+        dialer.cached_domain(ip)
+    }
+
     fn dial(
         &self,
         target: Target,
@@ -334,7 +340,27 @@ mod tests {
 
     struct WorkerMarker(u8);
 
+    #[tokio::test]
+    async fn scheduling_hint_tracks_activation_and_rollback() {
+        let ip = "203.0.113.1".parse().unwrap();
+        let handoff = FlowHandoff::new(Arc::new(WorkerMarker(1)));
+        assert_eq!(handoff.cached_domain(ip).as_deref(), Some("media.example"));
+        let id = handoff
+            .activate(Arc::new(WorkerMarker(2)), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(handoff.cached_domain(ip), None);
+        handoff.rollback(id).unwrap();
+        assert_eq!(handoff.cached_domain(ip).as_deref(), Some("media.example"));
+        assert_eq!(handoff.retire_drained().unwrap(), Some(id));
+    }
+
     impl FlowDialer for WorkerMarker {
+        fn cached_domain(&self, ip: std::net::IpAddr) -> Option<String> {
+            (self.0 == 1 && ip == std::net::Ipv4Addr::new(203, 0, 113, 1))
+                .then(|| "media.example".into())
+        }
+
         fn dial(
             &self,
             _: Target,

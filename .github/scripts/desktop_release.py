@@ -105,6 +105,10 @@ def stage(system, arch):
                     "Missing Linux helper integration")
         if system == "windows":
             listing = subprocess.check_output(["7z", "l", "-slt", src], text=True)
+            require("Path = $PLUGINSDIR/live-swap.ps1" in listing.replace("\\", "/").splitlines(),
+                    "Missing Windows live installer")
+            require("Path = $PLUGINSDIR/setup-session.ps1" in listing.replace("\\", "/").splitlines(),
+                    "Missing Windows session management")
             for item in [*(b + ".exe" for b in BINARIES), "wintun.dll", "configure-path.ps1",
                          "wintun-LICENSE.txt"]:
                 require(f"Path = {item}" in listing.splitlines(), f"Missing {item}")

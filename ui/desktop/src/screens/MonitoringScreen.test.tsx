@@ -63,6 +63,7 @@ const sample: SystemMonitoringResponse = {
 
 describe("system monitoring screen", () => {
   it("formats roles and uptimes", () => {
+    expect(processRoleLabel("tunnel-session")).toBe("Tunnel session");
     expect(processRoleLabel("daemon")).toBe("Daemon core");
     expect(processRoleLabel("desktop")).toBe("Desktop host");
     expect(processRoleLabel("helper")).toBe("Helper process");

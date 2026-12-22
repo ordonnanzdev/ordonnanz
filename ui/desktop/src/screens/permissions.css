@@ -1,11 +1,8 @@
 .permissions-screen, .diagnostics-screen { display: flex; flex-direction: column; gap: var(--space-4); }
 .diagnostics-findings, .diagnostics-events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
-.diagnostics-finding { display: flex; flex-direction: column; gap: var(--space-1); border: 1px solid var(--border); border-inline-start-width: 3px; border-radius: var(--radius-md); padding: var(--space-3); background: var(--surface-raised); }
+.diagnostics-finding__heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.diagnostics-finding { display: flex; flex-direction: column; gap: var(--space-1); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); background: var(--surface-raised); }
 .diagnostics-finding p { margin: 0; overflow-wrap: anywhere; }
-.diagnostics-finding--ok { border-inline-start-color: var(--success); }
-.diagnostics-finding--info { border-inline-start-color: var(--primary); }
-.diagnostics-finding--warn { border-inline-start-color: var(--warning); }
-.diagnostics-finding--error { border-inline-start-color: var(--danger); }
 .diagnostics-events li { overflow-wrap: anywhere; font-size: 13px; }
 .diagnostics-event-kind { font-family: var(--font-mono, monospace); color: var(--text-muted); }
 .permissions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: var(--space-4); }
@@ -17,3 +14,7 @@
 .about-brand { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
 .about-brand__logo { inline-size: 88px; block-size: 88px; object-fit: contain; flex: none; }
 .about-brand__name { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -.01em; }
+
+.diagnostics-export__sections { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: var(--space-2); padding: var(--space-3); margin: var(--space-3) 0; border: 1px solid var(--border); border-radius: var(--radius-md); min-inline-size: 0; }
+.diagnostics-export__sections label { display: flex; gap: var(--space-2); align-items: flex-start; }
+.diagnostics-export__preview textarea { font-family: var(--font-mono, monospace); white-space: pre; }

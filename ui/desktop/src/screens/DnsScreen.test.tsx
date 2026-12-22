@@ -120,7 +120,7 @@ describe("DNS profiles and resolver catalog screen", () => {
       .toBe("direct · rule #1 · domain stage");
     expect(describeDnsResolver(queryResult))
       .toBe("remote-selected · https://cloudflare-dns.com/dns-query");
-    expect(describeDnsPath(queryResult)).toBe("Remote · VLESS tunnel");
+    expect(describeDnsPath(queryResult)).toBe("Remote · VPN tunnel");
     expect(describeDnsResolver({ ...queryResult, server: null, source: "cache" })).toBe("DNS cache");
     expect(describeDnsPath({ ...queryResult, resolver_path: "local" })).toBe("Local · physical network");
     expect(describeDnsPath({ ...queryResult, status: "blocked", server: null, resolver_path: "blocked" }))
@@ -151,15 +151,16 @@ describe("DNS profiles and resolver catalog screen", () => {
     expect(html).toContain("Remote DNS path");
     expect(html).toContain("https://cloudflare-dns.com/dns-query");
     expect(html).toContain("Physical interface · outside the tunnel");
-    expect(html).toContain("VLESS tunnel · remote egress");
+    expect(html).toContain("VPN tunnel · remote egress");
     expect(html).toContain("Explicit DNS rules");
     expect(html).toContain("suffix .local.example");
     expect(html).toContain("Active DNS pipeline");
+    expect(html).toContain("Refresh status");
     expect(html).toContain("Flush cache");
     expect(html).toContain("Test DNS for multiple sites");
     expect(html).toContain("93.184.216.34");
     expect(html).toContain("proxy · final fallback · final stage");
-    expect(html).toContain("Remote · VLESS tunnel");
+    expect(html).toContain("Remote · VPN tunnel");
     expect(html).toContain("42 ms");
     expect(html).toContain("cloudflare");
     expect(html).toContain("Quad9");
@@ -181,7 +182,7 @@ describe("DNS profiles and resolver catalog screen", () => {
     expect(html).not.toContain("Plain DNS cannot work with this profile");
   });
 
-  it("explains encrypted DNS guidance and shows public resolver probe results for Vision profiles", () => {
+  it("explains encrypted DNS guidance and shows public resolver probe results when UDP DNS is unavailable", () => {
     const visionStatus = {
       ...status,
       servers: [
@@ -229,7 +230,7 @@ describe("DNS profiles and resolver catalog screen", () => {
       </ThemeProvider>,
     );
     expect(html).toContain("Plain DNS cannot work with this profile");
-    expect(html).toContain("VLESS Vision");
+    expect(html).toContain("The active profile cannot carry UDP DNS.");
     expect(html).toContain("Cloudflare");
     expect(html).toContain("Quad9");
     expect(html).toContain("Google");
@@ -237,7 +238,7 @@ describe("DNS profiles and resolver catalog screen", () => {
     expect(html).toContain("DoH");
     expect(html).toContain("DoT");
     expect(html).toContain("Edit DNS choices");
-    expect(html).toContain("This profile carries TCP only");
+    expect(html).toContain("This profile cannot carry UDP DNS");
     expect(html).toContain("reachable · 84 ms");
     expect(html).toContain("encrypted DNS query timed out");
     expect(html).toContain("reachable · 121 ms");
