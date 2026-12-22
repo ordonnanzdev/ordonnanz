@@ -136,6 +136,9 @@ jobs:
 
       - name: ARM64 Linux build compiles
         run: cross check --locked --workspace --exclude ordonnanz-desktop --target aarch64-unknown-linux-musl
+        env:
+          # Host-built scripts from the earlier checks cannot run in the cross image.
+          CARGO_TARGET_DIR: target/ci-aarch64-musl
 
   netns:
     name: network namespace smoke
