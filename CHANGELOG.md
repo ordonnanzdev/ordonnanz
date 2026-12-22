@@ -2487,3 +2487,7 @@ installer. The Linux `.deb` bundles the core CLI/daemon/server/MCP/helper binari
   matching error text.
 - The rate limiter prunes expired windows once its map grows, so many client addresses cannot
   grow memory without bound.
+
+## [0.1.0] - 2026-12-22
+
+- First Ordonnanz release, distributed as manual downloads with SHA-256 checksums.
