@@ -375,22 +375,27 @@ pub fn check_packaging(root: &Path) -> Result<Vec<String>> {
         root.join("apps/ordonnanz-desktop/tauri.conf.json"),
     )?)?;
     let linux = &desktop["bundle"]["linux"];
-    for field in [
-        "files",
-        "postInstallScript",
-        "preRemoveScript",
-        "postRemoveScript",
-    ] {
+    for field in ["postInstallScript", "preRemoveScript", "postRemoveScript"] {
         if linux["deb"][field].is_null() || linux["deb"][field] != linux["rpm"][field] {
             bail!("desktop DEB and RPM must share {field}");
         }
     }
+    let deb_files = linux["deb"]["files"]
+        .as_object()
+        .context("desktop DEB files must be a map")?;
+    let rpm_files = linux["rpm"]["files"]
+        .as_object()
+        .context("desktop RPM files must be a map")?;
+    if deb_files.len() != rpm_files.len()
+        || deb_files
+            .iter()
+            .any(|(destination, source)| rpm_files.get(&format!("/{destination}")) != Some(source))
+    {
+        bail!("desktop DEB and RPM must install the same files");
+    }
     for binary in &metadata.binaries {
         let path = format!("../../target/release/{}", binary.name);
-        if !linux["deb"]["files"]
-            .as_object()
-            .is_some_and(|files| files.values().any(|value| value == &path))
-        {
+        if !deb_files.values().any(|value| value == &path) {
             bail!("missing desktop Linux binary {}", binary.name);
         }
     }

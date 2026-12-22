@@ -16,6 +16,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/desktop-release.yml'
+      - 'tools/xtask/src/packaging.rs'
       - 'packaging/windows/**'
       - 'packaging/macos/**'
       - 'apps/ordonnanz-desktop/tauri*.conf.json'

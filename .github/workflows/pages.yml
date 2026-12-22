@@ -6,6 +6,7 @@ on:
     paths-ignore:
       - '.github/workflows/desktop-release.yml'
       - '.github/workflows/pages.yml'
+      - 'tools/xtask/src/packaging.rs'
   release:
     types: [published, edited, unpublished, deleted]
   pull_request:
