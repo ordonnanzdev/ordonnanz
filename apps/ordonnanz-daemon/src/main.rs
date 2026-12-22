@@ -49,6 +49,7 @@ mod ne_xpc;
 mod network_map;
 #[cfg(not(target_os = "android"))]
 mod optimizer_geo;
+#[cfg(not(target_os = "android"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod post_quantum;
 #[cfg(not(target_os = "android"))]
