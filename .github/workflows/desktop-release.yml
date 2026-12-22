@@ -39,6 +39,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_PROFILE_RELEASE_STRIP: debuginfo
+  CARGO_DENY_VERSION: '0.22.3'
+  TAURI_CLI_VERSION: '2.11.4'
 
 jobs:
   source:
@@ -88,26 +90,36 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - run: python3 .github/scripts/desktop_release.py components
+      - run: rustc --version
+      - name: Restore Rust verification dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: deny-${{ env.CARGO_DENY_VERSION }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: |
+            ui/desktop/package-lock.json
+            ui/panel/package-lock.json
       - name: Test live installer transactions
         run: python3 -B -m unittest discover -s packaging -p test_live_update.py
       - name: Test desktop and panel
         run: |
           npm --prefix ui/desktop ci
           npm --prefix ui/desktop run test:all
-          npm --prefix ui/desktop run build
           npm --prefix ui/panel ci
           npm --prefix ui/panel test
       - name: Check workspace, contracts and package definitions
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf nftables iproute2
           cargo fetch --locked
-          cargo install cargo-deny --version '=0.22.3' --locked
-          sudo apt-get install -y nftables iproute2
+          if [[ "$(cargo deny --version 2>/dev/null || true)" != "cargo-deny $CARGO_DENY_VERSION" ]]; then
+            cargo install cargo-deny --version "=$CARGO_DENY_VERSION" --locked --force
+          fi
+          test "$(cargo deny --version)" = "cargo-deny $CARGO_DENY_VERSION"
           cargo build --locked -p ordonnanz-helper
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $GITHUB_WORKSPACE/.github/scripts/linux_test_runner.py"
           cargo xtask check --strict
@@ -133,10 +145,19 @@ jobs:
           ref: ${{ github.sha }}
           submodules: recursive
           persist-credentials: false
+      - run: rustc --version
+      - name: Restore native build tools and Cargo downloads
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: ${{ matrix.runner }}-tauri-${{ env.TAURI_CLI_VERSION }}
+          cache-targets: false
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: ui/desktop/package-lock.json
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -149,7 +170,12 @@ jobs:
         if: runner.os == 'Windows'
         uses: ./.github/actions/wintun
       - name: Install locked build tools
-        run: cargo install tauri-cli --version '=2.11.4' --locked
+        shell: bash
+        run: |
+          if [[ "$(cargo tauri --version 2>/dev/null || true)" != "tauri-cli $TAURI_CLI_VERSION" ]]; then
+            cargo install tauri-cli --version "=$TAURI_CLI_VERSION" --locked --force
+          fi
+          test "$(cargo tauri --version)" = "tauri-cli $TAURI_CLI_VERSION"
       - run: npm --prefix ui/desktop ci
       - name: Build frontend and core through the Tauri hook, then package the desktop
         if: runner.os != 'Windows'
