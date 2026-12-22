@@ -1,0 +1,111 @@
+name: Prepare build prerequisites
+run-name: Prepare build prerequisites · ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * 1'
+  push:
+    branches: [main]
+    paths:
+      - '.cargo/**'
+      - '.github/actions/wintun/**'
+      - '.github/workflows/prepare.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - '**/Cargo.toml'
+      - 'packaging/windows/wintun.json'
+      - 'rust-toolchain.toml'
+      - 'ui/desktop/package-lock.json'
+      - 'ui/panel/package-lock.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep the cache key aligned with the desktop candidate build jobs.
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_STRIP: debuginfo
+  CARGO_DENY_VERSION: '0.22.3'
+  TAURI_CLI_VERSION: '2.11.4'
+
+jobs:
+  prerequisites:
+    name: prerequisites (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15-intel
+          - macos-26
+          - windows-2025
+          - windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.0"
+
+      - name: Restore Cargo download cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: deps-${{ matrix.runner }}
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Restore cached Tauri CLI
+        id: tauri-cli
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: cargo-tauri-${{ runner.os }}-${{ runner.arch }}-${{ env.TAURI_CLI_VERSION }}
+
+      - name: Install pinned Tauri CLI
+        shell: bash
+        run: |
+          if [[ "$(cargo tauri --version 2>/dev/null || true)" != "tauri-cli $TAURI_CLI_VERSION" ]]; then
+            cargo install tauri-cli --version "=$TAURI_CLI_VERSION" --locked --force
+          fi
+          test "$(cargo tauri --version)" = "tauri-cli $TAURI_CLI_VERSION"
+
+      - name: Save cached Tauri CLI
+        if: steps.tauri-cli.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: cargo-tauri-${{ runner.os }}-${{ runner.arch }}-${{ env.TAURI_CLI_VERSION }}
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            ui/desktop/package-lock.json
+            ui/panel/package-lock.json
+
+      - name: Warm npm dependency cache
+        run: |
+          npm --prefix ui/desktop ci --no-audit --no-fund
+          npm --prefix ui/panel ci --no-audit --no-fund

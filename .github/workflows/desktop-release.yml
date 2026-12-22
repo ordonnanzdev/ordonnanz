@@ -13,13 +13,6 @@ on:
           - windows-macos
           - linux
   push:
-    branches: [main]
-    paths:
-      - '.github/workflows/desktop-release.yml'
-      - 'tools/xtask/src/packaging.rs'
-      - 'packaging/windows/**'
-      - 'packaging/macos/**'
-      - 'apps/ordonnanz-desktop/tauri*.conf.json'
     tags: ['v*', '!v0.1.0']
 
 permissions:
@@ -74,7 +67,7 @@ jobs:
       - name: Select installer platforms
         id: matrix
         env:
-          PACKAGE_GROUP: ${{ inputs.package_group || (github.event_name == 'push' && github.ref_type == 'branch' && 'windows-macos') || 'all' }}
+          PACKAGE_GROUP: ${{ inputs.package_group || 'all' }}
         run: |
           matrix=$(python3 .github/scripts/desktop_release.py matrix "$PACKAGE_GROUP")
           printf 'value=%s\npackage_group=%s\n' "$matrix" "$PACKAGE_GROUP" >> "$GITHUB_OUTPUT"
@@ -91,11 +84,22 @@ jobs:
           persist-credentials: false
       - run: python3 .github/scripts/desktop_release.py components
       - run: rustc --version
+      - name: Install pinned Cargo check tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-deny@0.22.3
+      - name: Verify pinned cargo-deny
+        run: test "$(cargo deny --version)" = "cargo-deny $CARGO_DENY_VERSION"
+      - name: Install Linux system prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf nftables iproute2
       - name: Restore Rust verification dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: deny-${{ env.CARGO_DENY_VERSION }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          shared-key: verify-ubuntu-24.04
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
@@ -113,13 +117,7 @@ jobs:
           npm --prefix ui/panel test
       - name: Check workspace, contracts and package definitions
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf nftables iproute2
           cargo fetch --locked
-          if [[ "$(cargo deny --version 2>/dev/null || true)" != "cargo-deny $CARGO_DENY_VERSION" ]]; then
-            cargo install cargo-deny --version "=$CARGO_DENY_VERSION" --locked --force
-          fi
-          test "$(cargo deny --version)" = "cargo-deny $CARGO_DENY_VERSION"
           cargo build --locked -p ordonnanz-helper
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $GITHUB_WORKSPACE/.github/scripts/linux_test_runner.py"
           cargo xtask check --strict
@@ -145,14 +143,25 @@ jobs:
           ref: ${{ github.sha }}
           submodules: recursive
           persist-credentials: false
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.0"
       - run: rustc --version
-      - name: Restore native build tools and Cargo downloads
+      - name: Restore Cargo download cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: ${{ matrix.runner }}-tauri-${{ env.TAURI_CLI_VERSION }}
+          shared-key: deps-${{ matrix.runner }}
           cache-targets: false
+          cache-bin: false
           cache-on-failure: true
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore cached Tauri CLI
+        id: tauri-cli
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: cargo-tauri-${{ runner.os }}-${{ runner.arch }}-${{ env.TAURI_CLI_VERSION }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
@@ -169,38 +178,66 @@ jobs:
       - name: Prepare Windows tunnel runtime
         if: runner.os == 'Windows'
         uses: ./.github/actions/wintun
-      - name: Install locked build tools
+      - name: Install locked Tauri CLI
         shell: bash
         run: |
           if [[ "$(cargo tauri --version 2>/dev/null || true)" != "tauri-cli $TAURI_CLI_VERSION" ]]; then
             cargo install tauri-cli --version "=$TAURI_CLI_VERSION" --locked --force
           fi
           test "$(cargo tauri --version)" = "tauri-cli $TAURI_CLI_VERSION"
+      - name: Save cached Tauri CLI
+        if: steps.tauri-cli.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: cargo-tauri-${{ runner.os }}-${{ runner.arch }}-${{ env.TAURI_CLI_VERSION }}
       - run: npm --prefix ui/desktop ci
-      - name: Build frontend and core through the Tauri hook, then package the desktop
+      - name: Build desktop frontend, core programs and bundles
         if: runner.os != 'Windows'
         working-directory: apps/ordonnanz-desktop
         run: cargo tauri build --ci --bundles ${{ matrix.bundles }} -- --locked
-      - name: Build Windows desktop and the live NSIS installer
+      - name: Test Windows installer transactions
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:GITHUB_WORKSPACE
+          & ./packaging/windows/test-live-swap.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./packaging/windows/test-setup-session.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build Windows executables and desktop app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:GITHUB_WORKSPACE
+          Push-Location apps/ordonnanz-desktop
+          try {
+            cargo tauri build --ci --no-bundle -- --locked
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+      - name: Install pinned NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (!(Test-Path -LiteralPath $compiler)) {
+            choco install nsis --version=3.11 -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          if (!(Test-Path -LiteralPath $compiler)) {
+            throw 'NSIS compiler is missing after installation'
+          }
+          "NSIS_COMPILER=$compiler" >> $env:GITHUB_ENV
+      - name: Package Windows Live Update installer
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           PACKAGE_VERSION: ${{ needs.source.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Set-Location -LiteralPath $env:GITHUB_WORKSPACE
-          & ./packaging/windows/test-live-swap.ps1
-          & ./packaging/windows/test-setup-session.ps1
-          Push-Location apps/ordonnanz-desktop
-          try {
-            cargo tauri build --ci --no-bundle -- --locked
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          } finally { Pop-Location }
-          $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
-          if (!(Test-Path -LiteralPath $compiler)) {
-            choco install nsis --version=3.11 -y --no-progress
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
           $arch = switch ($env:RUNNER_ARCH) {
             'ARM64' { 'arm64' }
             'X64' { 'x64' }
@@ -215,15 +252,17 @@ jobs:
           New-Item -ItemType Directory -Force $out | Out-Null
           $installer = Join-Path $out "ordonnanz-$env:PACKAGE_VERSION-$arch.exe"
           $installerScript = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/installer.nsi'
-          & $compiler /NOCD /V2 "/DVERSION=$env:PACKAGE_VERSION" "/DARCH=$arch" "/DSOURCE_DIR=$payload" "/DOUTFILE=$installer" $installerScript
+          & $env:NSIS_COMPILER /NOCD /V2 "/DVERSION=$env:PACKAGE_VERSION" "/DARCH=$arch" "/DSOURCE_DIR=$payload" "/DOUTFILE=$installer" $installerScript
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Verify the local Mac app and build the installer
+      - name: Sign and smoke-test the local macOS app
         if: runner.os == 'macOS'
         run: |
           app=target/release/bundle/macos/ordonnanz.app
           make -f packaging/macos/Makefile sign-local APP="$app"
           "$app/Contents/MacOS/ordonnanz-desktop" --smoke
-          make -f packaging/macos/Makefile
+      - name: Package the macOS installer
+        if: runner.os == 'macOS'
+        run: make -f packaging/macos/Makefile
       - name: Inspect native package contents and record checksums
         run: python .github/scripts/desktop_release.py stage ${{ matrix.system }} ${{ matrix.arch }}
       - name: Require clean lockfile and release checks on the populated tree
