@@ -40,9 +40,16 @@ jobs:
           matrix=$(python3 .github/scripts/linux_release.py matrix)
           printf 'value=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
 
-  build:
+  approve:
     needs: source
     environment: desktop-candidates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: printf 'Approved native package builds for %s\n' "$GITHUB_SHA"
+
+  build:
+    needs: [source, approve]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     strategy:

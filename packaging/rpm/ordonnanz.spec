@@ -1,3 +1,6 @@
+# The Cargo release profile builds without debug information.
+%global debug_package %{nil}
+
 Name:           ordonnanz
 Version:        @VERSION@
 Release:        1%{?dist}
