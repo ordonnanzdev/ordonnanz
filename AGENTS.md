@@ -21,6 +21,18 @@ five GitHub repositories and obtain explicit authorization before adding one.
   setup introduction and Live Update support. Never substitute a legacy bundle.
   For unsigned local macOS handoffs, include the preparation script beside the
   PKG and document it as the recommended option after checksum verification.
+- Keep macOS install preparation, unsigned installer creation and GitHub draft updates
+  separate:
+
+  | Stage | Tool and output | Boundary |
+  | --- | --- | --- |
+  | Install on Mac | `packaging/macos/prepare-installer.sh` beside the downloaded PKG; handoff README steps | Clears download quarantine only; never builds, signs or publishes |
+  | Create unsigned PKG | `packaging/macos/build-unsigned.sh` (all, arm64 or x64) → `package-unsigned.sh` + `clean_pkg.py` → `target/unsigned-macos/` | Fresh committed source only; no Developer ID or signing identity; verify contents, architectures, metadata, paths and `--smoke`; separate from `make -f packaging/macos/Makefile` ad-hoc signed builds |
+  | Update GitHub draft | After security review, upload only the rebuilt macOS PKGs and regenerated `SHA256SUMS` to the authorized draft; update notes with the actual source revision; re-download and compare | Never retarget or push tags, change unrelated assets or publish a draft without explicit approval |
+
+  Local handoff folders `~/Downloads/ordonnanz-macos-<arch>` carry the PKG, updated
+  `prepare-installer.sh`, `SHA256SUMS.txt` and README with actual signing status and
+  hashes; preserve earlier files.
 - Never leave a launchable previous app in Applications, even in a hidden folder.
   Keep at most one user-removable ZIP outside Applications. For macOS widget
   fixes, verify the running extension path and displayed status using the
@@ -129,6 +141,7 @@ npm --prefix ui/panel test
 npm --prefix ui/desktop run test:all
 npm --prefix website run typecheck
 npm --prefix website run build    # sync docs + Docusaurus build + verify-build
+packaging/macos/build-unsigned.sh [all|arm64|x64]  # unsigned local macOS PKGs -> target/unsigned-macos
 cargo test -p ordonnanz-config          # one crate
 cargo run -p ordonnanz-cli -- check FILE [--format json]
 ```

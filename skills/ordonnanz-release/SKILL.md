@@ -39,6 +39,13 @@ distribution. Never reuse an earlier installer based on its name or version.
   Inspect the expanded distribution PKG for both HTML pages, the embedded
   desktop.pkg, matching postinstall and helper, app signature and Mach-O
   architectures. Exclude bare component packages and DMGs.
+  For fresh unsigned local arm64 and x64 packages, run
+  `packaging/macos/build-unsigned.sh` from the committed workspace. It disables
+  signing, strips CodeResources and debug maps, builds with remapped paths, runs
+  `packaging/macos/package-unsigned.sh` and `packaging/macos/clean_pkg.py`, and writes
+  `target/unsigned-macos/SHA256SUMS`. Do not use `sign-local` for unsigned outputs.
+  An unsigned PKG reports `Status: no signature`; arm64 binaries may keep only the
+  linker's ad-hoc marker while x64 binaries are unsigned.
   Test two upgrades and verify a single `Previous.noindex/ordonnanz.app.zip`
   outside Applications. Verify Settings can delete only that archive.
   For a live widget check, display the widget and run
@@ -115,6 +122,10 @@ distribution. Never reuse an earlier installer based on its name or version.
    Submodule contents must be obtained from the pinned repositories or a separately
    verified source bundle. Download draft assets to a new directory, compare sizes
    and digests and verify signatures again. Recheck visibility and audience.
+   To refresh macOS PKGs already in a draft, rebuild them from the committed
+   workspace with `build-unsigned.sh`, replace only those assets and `SHA256SUMS`,
+   update the notes with the actual source revision, and re-download to verify.
+   Never retarget the existing tag or overwrite assets outside the authorized set.
 7. **Publish only when authorized.** Revalidate the exact tag, draft ID, asset list,
    digests, security decision and required CI status. Stop on any change. Publish
    only that draft. Verify the resulting release, intended access, links, downloads
