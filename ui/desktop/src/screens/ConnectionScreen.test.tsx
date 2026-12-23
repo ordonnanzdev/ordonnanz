@@ -281,6 +281,37 @@ describe("connection control and status experience", () => {
     expect(html).toMatch(/<button[^>]*data-shortcut="connection\.power"[^>]*><span>Connect<\/span>/);
   });
 
+  it("places the core update offer at the bottom of Connection with version and size", () => {
+    const html = render({
+      initialStatus: idle,
+      initialProfiles: profiles,
+      initialCoreUpdate: {
+        app_version: "0.2.0",
+        bundled_version: "0.2.0",
+        bundled_bytes: 4096,
+        running_version: "0.1.0",
+        running_bytes: 2048,
+        core_running: true,
+        running_core_stale: true,
+        running_core_managed: true,
+        installed_core_present: false,
+        installed_version: null,
+        installed_bytes: null,
+        installed_core_stale: false,
+        update_available: true,
+        can_apply: true,
+        detail: null,
+      },
+    });
+    const notice = html.indexOf('aria-label="Core update"');
+    expect(notice).toBeGreaterThan(-1);
+    expect(notice).toBeGreaterThan(html.indexOf('data-shortcut="connection.traffic"'));
+    expect(html).toContain("Update app core");
+    expect(html).toContain("0.1.0");
+    expect(html).toContain("0.2.0");
+    expect(html).toContain("Update core");
+  });
+
   it("renders error and empty-profile states honestly", () => {
     const errorHtml = render({
       initialStatus: { ...idle, state: "error", last_exit_reason: "not connected; failing invariants: [LI-11]; torn down" },

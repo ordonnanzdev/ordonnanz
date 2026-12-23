@@ -978,6 +978,11 @@ export interface components {
             active_connections?: number;
             /**
              * Format: int64
+             * @description Size in bytes of the running daemon executable image captured at startup.
+             */
+            binary_bytes?: number;
+            /**
+             * Format: int64
              * @description Bytes downloaded in the current connection session (reset on each connect).
              */
             bytes_down: number;
@@ -1027,6 +1032,8 @@ export interface components {
             state: string;
             /** @description Last authenticated TLS negotiation for each observed outbound in the active session. */
             tls_negotiations?: components["schemas"]["OutboundTlsStatus"][];
+            /** @description Semantic version reported by the running daemon binary. */
+            version?: string;
         };
         /**
          * @description Key exchange observed for an outbound TLS handshake.

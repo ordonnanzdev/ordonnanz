@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -1639,6 +1639,9 @@ impl ControlBackend {
                 .as_ref()
                 .and_then(PlatformTunnel::startup_dns_warning);
         }
+        let (version, binary_bytes) = running_core_identity();
+        status.version.clone_from(version);
+        status.binary_bytes = *binary_bytes;
         status.active_connections = self.traces.active_count();
         status.tls_negotiations.clear();
         status.post_quantum = None;
@@ -1674,6 +1677,13 @@ impl ControlBackend {
         let mut state = self.lock();
         if state.attempt == attempt {
             advance_startup_stage(&mut state, stage);
+        }
+    }
+
+    fn report_startup_log(&self, attempt: u64, level: &'static str, message: String) {
+        let mut state = self.lock();
+        if state.attempt == attempt {
+            push_log(&mut state, level, redact(&message));
         }
     }
 
@@ -2431,6 +2441,8 @@ impl ControlBackend {
                 launch.profile = profile_path;
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 let progress = self.clone();
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                let log_progress = self.clone();
                 match start_platform_tunnel(
                     &launch,
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -2438,6 +2450,9 @@ impl ControlBackend {
                         observer: Some(self.flow_observer()),
                         prepared: Some(crate::driver_session::PreparedSession {
                             report: Box::new(move |stage| progress.report_startup(attempt, stage)),
+                            log: Box::new(move |level, message| {
+                                log_progress.report_startup_log(attempt, level, message)
+                            }),
                             automatic_reconnect,
                             switch_endpoints,
                             #[cfg(any(
@@ -10896,12 +10911,26 @@ fn spawn_termination_cleanup(backend: Arc<ControlBackend>, socket: PathBuf, watc
         });
 }
 
+/// Version and executable size captured once when this daemon process starts.
+fn running_core_identity() -> &'static (String, u64) {
+    static IDENTITY: OnceLock<(String, u64)> = OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        let binary_bytes = std::env::current_exe()
+            .ok()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        (env!("CARGO_PKG_VERSION").to_string(), binary_bytes)
+    })
+}
+
 /// Serve the daemon control socket until the process is stopped.
 ///
 /// # Errors
 ///
 /// Returns an error when the state cannot be recovered or the socket cannot be served.
 pub fn serve(args: &ServeArgs) -> Result<ExitCode> {
+    let _ = running_core_identity();
     // GUI-launched processes inherit launchd's low soft open-file limit (256 on macOS);
     // raise it before active flows and control connections exhaust descriptors.
     let _ = ordonnanz_control::raise_open_file_limit();
@@ -11107,6 +11136,24 @@ mod tests {
             select_test_connector(&snapshot, &request, &settings).expect_err("blocked"),
             "The test destination is blocked by the routing policy.",
         );
+    }
+
+    #[test]
+    fn status_reports_running_core_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "ordonnanz-core-identity-{}-test",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend =
+            ControlBackend::open(dir.clone(), dir.join("state"), None, false, false, None).unwrap();
+        let status = backend.status().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(status.version, running_core_identity().0);
+        assert_eq!(status.binary_bytes, running_core_identity().1);
+        assert!(status.binary_bytes > 0);
     }
 
     #[test]

@@ -25,6 +25,7 @@ import type { ProfileView, StatusResponse } from "../bridge/types";
 import {
   nativeExtensionStatus,
   nativeOpenSystemSettings,
+  type CoreUpdateStatus,
   type NativeExtensionStatus,
 } from "../bridge/client";
 import { readOnReopen, shouldPoll } from "../polling";
@@ -52,6 +53,7 @@ import { ProfileTestsDialog } from "./ProfileTestsDialog";
 import { describeFailure } from "./SettingsScreen";
 import { useUiMode } from "../uiMode";
 import type { ScreenId } from "../navigation";
+import { CoreUpdateNotice } from "./CoreUpdateNotice";
 import {
   connectionModeCapabilityIssue,
   connectionModeForPlatform,
@@ -77,6 +79,7 @@ export interface ConnectionScreenProps {
   initialCapabilities?: CapabilityView[];
   initialMode?: string;
   initialDismissedTips?: string[];
+  initialCoreUpdate?: CoreUpdateStatus;
   onOpenPermissions?: () => void;
   onNavigate?: (screen: ScreenId) => void;
 }
@@ -183,6 +186,7 @@ export const ConnectionScreen = ({
   initialCapabilities,
   initialMode,
   initialDismissedTips,
+  initialCoreUpdate,
   onOpenPermissions,
   onNavigate,
 }: ConnectionScreenProps) => {
@@ -1143,6 +1147,12 @@ export const ConnectionScreen = ({
           )}
         </Panel>
       )}
+
+      <CoreUpdateNotice
+        initial={initialCoreUpdate}
+        connected={active || starting}
+        refreshKey={`${status.state}:${status.profile ?? ""}`}
+      />
 
       {profileToTest && (
         <ProfileTestsDialog stayOpen profiles={[profileToTest]} defaultUrl={testUrl} onClose={() => setProfileToTest(null)} />

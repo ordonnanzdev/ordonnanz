@@ -710,6 +710,11 @@ const PF_ANCHOR: &str = "ordonnanz";
 const PF_ANCHOR_STATEMENT: &str = "anchor \"ordonnanz\"";
 
 /// Build the PF ruleset for the `ordonnanz` anchor.
+///
+/// Each transport permit allows the permit address on any port: the macOS permit route pins
+/// the whole server address to the physical interface, so a port-scoped pass rule drops
+/// every other service on that address (for example a provider panel) instead of letting it
+/// reach the tunnel. Only the configured server addresses receive that address-wide pass.
 pub fn pf_rules(interface: &str, permits: &[SocketAddr]) -> String {
     let mut rules =
         String::from("table <ordonnanz_direct> persist\nblock drop all\npass on lo0 all\n");
@@ -718,18 +723,10 @@ pub fn pf_rules(interface: &str, permits: &[SocketAddr]) -> String {
     ));
     rules.push_str("pass out quick proto { tcp udp } to <ordonnanz_direct> keep state\n");
     for permit in permits {
-        if permit.port() == 0 {
-            rules.push_str(&format!(
-                "pass out quick proto {{ tcp udp }} to {} keep state\n",
-                permit.ip()
-            ));
-        } else {
-            rules.push_str(&format!(
-                "pass out quick proto {{ tcp udp }} to {} port {} keep state\n",
-                permit.ip(),
-                permit.port()
-            ));
-        }
+        rules.push_str(&format!(
+            "pass out quick proto {{ tcp udp }} to {} keep state\n",
+            permit.ip()
+        ));
     }
     rules
 }
@@ -2172,7 +2169,8 @@ mod tests {
             .find_map(|call| call.stdin.as_deref())
             .unwrap();
         assert!(rules.contains("pass out quick on utun9 all keep state (if-bound)"));
-        assert!(rules.contains("to 192.0.2.9 port 443"));
+        assert!(rules.contains("to 192.0.2.9 keep state\n"));
+        assert!(!rules.contains("to 192.0.2.9 port 443"));
         assert!(!rules.contains("to <ordonnanz_direct>"));
         assert!(rules.ends_with("block drop quick all label \"ordonnanz-kill-switch\"\n"));
     }
@@ -2254,8 +2252,9 @@ mod tests {
             .filter_map(|call| call.stdin.as_deref())
             .collect();
         assert_eq!(pf_updates.len(), 1);
-        assert!(pf_updates[0].contains("192.0.2.3 port 8443"));
-        assert!(pf_updates[0].contains("2001:db8::3 port 443"));
+        assert!(pf_updates[0].contains("to 192.0.2.3 keep state"));
+        assert!(pf_updates[0].contains("to 2001:db8::3 keep state"));
+        assert!(!pf_updates[0].contains("port 8443"));
         assert_eq!(calls[4].program, "pfctl");
         drop(calls);
         platform.runner.calls.lock().unwrap().clear();
@@ -2548,9 +2547,7 @@ default            192.168.50.1       UGScIg                en1
         );
         assert!(rules.contains("pass on lo0 all\n"));
         assert!(rules.contains("pass out on utun7 all keep state (if-bound)\n"));
-        assert!(
-            rules.contains("pass out quick proto { tcp udp } to 203.0.113.9 port 443 keep state\n")
-        );
+        assert!(rules.contains("pass out quick proto { tcp udp } to 203.0.113.9 keep state\n"));
         assert!(pf_main_has_anchor(
             "anchor \"com.apple/*\"\nanchor \"ordonnanz\"\n"
         ));

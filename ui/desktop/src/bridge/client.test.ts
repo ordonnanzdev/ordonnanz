@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BRIDGE_CONTRACT, checkForUpdate, daemonRequest, nativeProfileInstall, normalizeBridgeError, installUpdate, saveUpdateInstaller, stageUpdate } from "./client";
+import { BRIDGE_CONTRACT, checkForUpdate, coreUpdateApply, coreUpdateStatus, daemonRequest, nativeProfileInstall, normalizeBridgeError, installUpdate, saveUpdateInstaller, stageUpdate } from "./client";
 import { networkApi, statusApi, systemApi } from "../daemonApi";
 
 describe("desktop bridge client", () => {
@@ -31,6 +31,30 @@ describe("desktop bridge client", () => {
         ["stage_update", { offerId: release.offer_id }],
         ["install_update", { offerId: release.offer_id }],
         ["save_update_installer", { offerId: release.offer_id }],
+      ]);
+    } finally {
+      host.window = original;
+    }
+  });
+
+  it("checks and applies host core updates through typed commands", async () => {
+    const host = globalThis as { window?: unknown };
+    const original = host.window;
+    const calls: unknown[] = [];
+    const status = { update_available: true, can_apply: true, running_version: "0.1.0", bundled_version: "0.2.0" };
+    const outcome = { updated: true, was_connected: false, reconnected: false, installed_core_updated: false, reconnect_error: null };
+    host.window = { __TAURI_INTERNALS__: {
+      invoke: async (command: string, args?: unknown) => {
+        calls.push([command, args]);
+        return command === "core_update_apply" ? outcome : status;
+      },
+    } };
+    try {
+      await expect(coreUpdateStatus()).resolves.toEqual(status);
+      await expect(coreUpdateApply()).resolves.toEqual(outcome);
+      expect(calls).toEqual([
+        ["core_update_status", undefined],
+        ["core_update_apply", undefined],
       ]);
     } finally {
       host.window = original;

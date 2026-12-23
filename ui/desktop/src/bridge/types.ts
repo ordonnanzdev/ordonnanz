@@ -25,6 +25,8 @@ export interface StatusResponse {
   generation: number;
   active_connections?: number;
   post_quantum?: PostQuantumStatus | null;
+  version?: string;
+  binary_bytes?: number;
   tls_negotiations?: {
     outbound: string;
     key_exchange: "classical" | "hybrid";

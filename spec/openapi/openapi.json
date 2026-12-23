@@ -2792,6 +2792,12 @@
             "description": "Number of currently open local-proxy connections.",
             "minimum": 0
           },
+          "binary_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Size in bytes of the running daemon executable image captured at startup.",
+            "minimum": 0
+          },
           "bytes_down": {
             "type": "integer",
             "format": "int64",
@@ -2922,6 +2928,10 @@
               "$ref": "#/components/schemas/OutboundTlsStatus"
             },
             "description": "Last authenticated TLS negotiation for each observed outbound in the active session."
+          },
+          "version": {
+            "type": "string",
+            "description": "Semantic version reported by the running daemon binary."
           }
         }
       },

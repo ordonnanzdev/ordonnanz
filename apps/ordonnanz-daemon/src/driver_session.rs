@@ -59,6 +59,8 @@ pub(crate) type ReconnectEndpoints = BTreeMap<(String, u16), SocketAddr>;
 pub(crate) struct PreparedSession {
     /// Report a bounded, non-sensitive operation name to the current connection attempt.
     pub(crate) report: Box<dyn Fn(&'static str) + Send + Sync>,
+    /// Append a redacted diagnostic line to the current connection attempt's core log.
+    pub(crate) log: Box<dyn Fn(&'static str, String) + Send + Sync>,
     /// Wait for the VPN endpoint on the restored physical path before rebuilding.
     pub(crate) automatic_reconnect: bool,
     /// Resolved through the old tunnel before its routes were removed.
@@ -117,12 +119,39 @@ pub(crate) struct SessionDns {
 }
 
 /// Probe observations collected by the shared session.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ProbeEvidence {
     pub(crate) resolver: Option<IpAddr>,
     pub(crate) stun_observed: Option<IpAddr>,
     pub(crate) canary_verified: bool,
-    canary_failure: Option<&'static str>,
+    dns_failure: Option<String>,
+    stun_failure: Option<String>,
+    canary_failure: Option<String>,
+}
+
+impl ProbeEvidence {
+    fn log_messages(&self) -> Vec<(&'static str, String)> {
+        let mut messages = Vec::new();
+        if let Some(address) = self.resolver {
+            messages.push(("info", format!("probe DNS passed via {address}")));
+        } else if let Some(reason) = &self.dns_failure {
+            messages.push(("warn", format!("probe DNS failed: {reason}")));
+        }
+        if let Some(address) = self.stun_observed {
+            messages.push(("info", format!("probe STUN observed egress {address}")));
+        } else if let Some(reason) = &self.stun_failure {
+            messages.push(("warn", format!("probe STUN failed: {reason}")));
+        }
+        if self.canary_verified {
+            messages.push((
+                "info",
+                "probe TCP echo passed: 1400-byte canary echoed through the tunnel".to_string(),
+            ));
+        } else if let Some(reason) = &self.canary_failure {
+            messages.push(("warn", format!("probe TCP echo failed: {reason}")));
+        }
+        messages
+    }
 }
 
 /// Typed probe-gate failure returned by [`start_session`].
@@ -130,7 +159,9 @@ pub(crate) struct ProbeEvidence {
 pub(crate) struct SessionProbeFailure {
     pub(crate) failed: Vec<&'static str>,
     pub(crate) inconclusive: Vec<&'static str>,
-    canary_failure: Option<&'static str>,
+    dns_failure: Option<String>,
+    stun_failure: Option<String>,
+    canary_failure: Option<String>,
     strict: bool,
 }
 
@@ -143,7 +174,13 @@ impl std::fmt::Display for SessionProbeFailure {
                 self.failed.join(", "),
                 self.inconclusive.join(", ")
             )?;
-            if let Some(reason) = self.canary_failure {
+            if let Some(reason) = &self.dns_failure {
+                write!(formatter, "; LI-4 DNS: {reason}")?;
+            }
+            if let Some(reason) = &self.stun_failure {
+                write!(formatter, "; LI-11 STUN: {reason}")?;
+            }
+            if let Some(reason) = &self.canary_failure {
                 write!(formatter, "; LI-13 TCP echo: {reason}")?;
             }
             Ok(())
@@ -195,6 +232,11 @@ pub(crate) trait SessionPlatform: Sized + Send + 'static {
 
     /// Snapshot platform state that must exist before routes or helper calls change.
     fn prepare(args: &UpArgs, options: &SessionOptions) -> Result<Self>;
+
+    /// Report competing adapters or proxy settings observed before helper setup.
+    fn startup_warnings(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
 
     /// Build the platform DNS upstream and direct-DNS permit list.
     fn prepare_dns(
@@ -445,6 +487,7 @@ pub(crate) fn start_session<P: SessionPlatform>(
     let report_dns_health = options.prepared.is_some();
     let PreparedSession {
         report: progress,
+        log,
         automatic_reconnect,
         switch_endpoints,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -488,6 +531,7 @@ pub(crate) fn start_session<P: SessionPlatform>(
             )?);
             PreparedSession {
                 report: Box::new(|_| {}),
+                log: Box::new(|_, _| {}),
                 automatic_reconnect: false,
                 switch_endpoints: None,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -607,6 +651,9 @@ pub(crate) fn start_session<P: SessionPlatform>(
         (Some(permit_server), endpoints.permits(), Some(outbound))
     };
     let mut platform = P::prepare(args, &options)?;
+    for (level, message) in platform.startup_warnings() {
+        log(level, message);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -691,6 +738,10 @@ pub(crate) fn start_session<P: SessionPlatform>(
         };
     drop(entered);
     let redirect_port = resolver.port();
+    log(
+        "info",
+        format!("local DNS resolver bound on 127.0.0.1:{redirect_port}"),
+    );
     progress("routes");
     let direct_dns = if direct_only {
         &[][..]
@@ -842,10 +893,13 @@ pub(crate) fn start_session<P: SessionPlatform>(
         match probe_mode {
             SessionProbeMode::CollectAndStrict { use_local_dns } => {
                 progress("probes");
-                Ok(
+                let evidence =
                     collect_probes(args, Some(outbound), use_local_dns.then_some(redirect_port))
-                        .await,
-                )
+                        .await;
+                for (level, message) in evidence.log_messages() {
+                    log(level, message);
+                }
+                Ok(evidence)
             }
             SessionProbeMode::CheckResolver => {
                 progress("readiness");
@@ -882,6 +936,9 @@ pub(crate) fn start_session<P: SessionPlatform>(
                 permit_server.context("primary transport has no prepared endpoint")?;
             progress("invariants");
             let proxy_override = platform.proxy_override(options.report_proxy_readback);
+            let dns_failure = evidence.dns_failure.clone();
+            let stun_failure = evidence.stun_failure.clone();
+            let canary_failure = evidence.canary_failure.clone();
             let state = session_state(&mut platform, args, permit_server, evidence, proxy_override);
             let report = evaluate(&state);
             let failed: Vec<&'static str> = report
@@ -899,7 +956,9 @@ pub(crate) fn start_session<P: SessionPlatform>(
                 Err(anyhow::Error::new(SessionProbeFailure {
                     failed,
                     inconclusive,
-                    canary_failure: evidence.canary_failure,
+                    dns_failure,
+                    stun_failure,
+                    canary_failure,
                     strict,
                 }))
             } else {
@@ -1598,10 +1657,10 @@ pub(crate) async fn collect_probes(
     let dns_probe = async {
         if let Some(port) = local_dns_port {
             return match check_local_dns(port, &args.canary_domain, timeout).await {
-                Ok(()) => Some(Ipv4Addr::LOCALHOST.into()),
+                Ok(()) => (Some(Ipv4Addr::LOCALHOST.into()), None),
                 Err(error) => {
                     eprintln!("ordonnanzd: captured DNS probe failed: {error}");
-                    None
+                    (None, Some(error.to_string()))
                 }
             };
         }
@@ -1613,19 +1672,19 @@ pub(crate) async fn collect_probes(
                 {
                     Ok(Ok(observation)) => {
                         println!("ordonnanzd: dns answered by {}", observation.source);
-                        Some(observation.source.ip())
+                        (Some(observation.source.ip()), None)
                     }
                     Ok(Err(error)) => {
                         eprintln!("ordonnanzd: dns probe failed: {error}");
-                        None
+                        (None, Some(error.to_string()))
                     }
                     Err(error) => {
                         eprintln!("ordonnanzd: dns probe task failed: {error}");
-                        None
+                        (None, Some(format!("DNS probe task failed: {error}")))
                     }
                 }
             }
-            None => None,
+            None => (None, Some("no DNS probe target configured".to_string())),
         }
     };
 
@@ -1646,15 +1705,15 @@ pub(crate) async fn collect_probes(
                 match result {
                     Ok(observation) => {
                         println!("ordonnanzd: stun observed {}", observation.mapped);
-                        Some(observation.mapped.ip())
+                        (Some(observation.mapped.ip()), None)
                     }
                     Err(error) => {
                         eprintln!("ordonnanzd: stun probe failed: {error}");
-                        None
+                        (None, Some(error.to_string()))
                     }
                 }
             }
-            None => None,
+            None => (None, Some("no STUN probe target configured".to_string())),
         }
     };
 
@@ -1668,7 +1727,7 @@ pub(crate) async fn collect_probes(
                     }
                     Err(reason) => {
                         eprintln!("ordonnanzd: canary probe failed: {reason}");
-                        (false, Some(reason))
+                        (false, Some(reason.to_string()))
                     }
                 }
             }
@@ -1684,24 +1743,29 @@ pub(crate) async fn collect_probes(
                     }
                     Ok(Err(error)) => {
                         eprintln!("ordonnanzd: canary probe failed: {error}");
-                        (false, None)
+                        (false, Some(error.to_string()))
                     }
                     Err(error) => {
                         eprintln!("ordonnanzd: canary probe task failed: {error}");
-                        (false, None)
+                        (false, Some(format!("canary probe task failed: {error}")))
                     }
                 }
             }
-            None => (false, None),
+            None => (
+                false,
+                Some("no TCP echo probe target configured".to_string()),
+            ),
         }
     };
 
-    let (resolver, stun_observed, (canary_verified, canary_failure)) =
+    let ((resolver, dns_failure), (stun_observed, stun_failure), (canary_verified, canary_failure)) =
         tokio::join!(dns_probe, stun_probe, canary_probe);
     ProbeEvidence {
         resolver,
         stun_observed,
         canary_verified,
+        dns_failure,
+        stun_failure,
         canary_failure,
     }
 }
@@ -1752,13 +1816,89 @@ mod cancellation_tests {
         let summary = SessionProbeFailure {
             failed: vec![],
             inconclusive: vec!["LI-13"],
-            canary_failure: Some(failure),
+            dns_failure: None,
+            stun_failure: None,
+            canary_failure: Some(failure.to_string()),
             strict: true,
         };
         assert!(summary.to_string().ends_with(
             "inconclusive invariants: [LI-13]; torn down; LI-13 TCP echo: reply did not match the probe payload"
         ));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn probe_failure_summary_and_logs_include_every_probe_reason() {
+        let evidence = ProbeEvidence {
+            resolver: None,
+            stun_observed: None,
+            canary_verified: false,
+            dns_failure: Some("tunnel DNS check timed out".to_string()),
+            stun_failure: Some("tunnel STUN probe timed out".to_string()),
+            canary_failure: Some("TCP connection closed during the exchange".to_string()),
+        };
+        let messages = evidence.log_messages();
+        assert_eq!(
+            messages,
+            vec![
+                (
+                    "warn",
+                    "probe DNS failed: tunnel DNS check timed out".to_string()
+                ),
+                (
+                    "warn",
+                    "probe STUN failed: tunnel STUN probe timed out".to_string()
+                ),
+                (
+                    "warn",
+                    "probe TCP echo failed: TCP connection closed during the exchange".to_string()
+                ),
+            ]
+        );
+        let summary = SessionProbeFailure {
+            failed: vec![],
+            inconclusive: vec!["LI-4", "LI-11", "LI-13"],
+            dns_failure: evidence.dns_failure.clone(),
+            stun_failure: evidence.stun_failure.clone(),
+            canary_failure: evidence.canary_failure.clone(),
+            strict: true,
+        };
+        let rendered = summary.to_string();
+        assert!(rendered.contains("LI-4 DNS: tunnel DNS check timed out"));
+        assert!(rendered.contains("LI-11 STUN: tunnel STUN probe timed out"));
+        assert!(rendered.contains("LI-13 TCP echo: TCP connection closed during the exchange"));
+
+        let healthy = ProbeEvidence {
+            resolver: Some(Ipv4Addr::LOCALHOST.into()),
+            stun_observed: Some("198.51.100.7".parse().expect("address")),
+            canary_verified: true,
+            dns_failure: None,
+            stun_failure: None,
+            canary_failure: None,
+        };
+        let messages = healthy.log_messages();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|(level, _)| *level == "info")
+                .count(),
+            3
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|(_, message)| message.contains("probe DNS passed"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|(_, message)| message.contains("probe STUN observed egress"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|(_, message)| message.contains("probe TCP echo passed"))
+        );
     }
 
     #[tokio::test]

@@ -68,6 +68,21 @@ impl WindowsNetworkProbes {
             .map_err(|error| error.to_string())
     }
 
+    /// Run the lightweight adapter, route and proxy probes without process enumeration.
+    pub(crate) fn collect_adapter_state() -> Result<Self, String> {
+        let output = command_output(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("windows_adapter_probes.ps1"),
+            ],
+        )?;
+        serde_json::from_str(output.trim_start_matches('\u{feff}').trim())
+            .map_err(|error| error.to_string())
+    }
+
     /// Read one probe result and report a failure without discarding other observations.
     pub(crate) fn output(&self, key: &str, failure: &str, notes: &mut Vec<String>) -> Option<&str> {
         let output = self.0.get(key).and_then(Option::as_deref);
@@ -76,6 +91,122 @@ impl WindowsNetworkProbes {
         }
         output
     }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn adapter_startup_messages(
+    interfaces: &[NetworkInterfaceView],
+    default_routes: &[NetworkRouteView],
+    proxy: &NetworkProxyView,
+) -> Vec<(&'static str, String)> {
+    let mut messages = Vec::new();
+    let mut tunnel_routes: std::collections::BTreeMap<&str, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for route in default_routes {
+        if route.flags.iter().any(|flag| flag == "I") {
+            continue;
+        }
+        let Some(name) = route.interface.as_deref() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("ordnzt") || lower.starts_with("ordonnanz") {
+            continue;
+        }
+        let Some(interface) = interfaces.iter().find(|entry| entry.name == name) else {
+            continue;
+        };
+        if interface.kind != "tunnel" || !interface.up {
+            continue;
+        }
+        tunnel_routes
+            .entry(name)
+            .or_default()
+            .push(route.family.as_str());
+    }
+    for interface in interfaces {
+        if interface.kind != "tunnel" || !interface.up {
+            continue;
+        }
+        let lower = interface.name.to_ascii_lowercase();
+        if lower.starts_with("ordnzt") || lower.starts_with("ordonnanz") {
+            continue;
+        }
+        let description = interface
+            .description
+            .as_deref()
+            .map(|value| format!(" ({value})"))
+            .unwrap_or_default();
+        if let Some(families) = tunnel_routes.get(interface.name.as_str()) {
+            messages.push((
+                "warn",
+                format!(
+                    "network conflict: default {} route uses tunnel adapter `{}`{}; another VPN client is active and may interfere with startup",
+                    families.join("/"),
+                    interface.name,
+                    description
+                ),
+            ));
+        } else {
+            messages.push((
+                "info",
+                format!(
+                    "network adapter: tunnel `{}`{} is up; no default route competes with ordonnanz",
+                    interface.name, description
+                ),
+            ));
+        }
+    }
+    let mut proxy_kinds = Vec::new();
+    if proxy.http_proxy.is_some() {
+        proxy_kinds.push("HTTP");
+    }
+    if proxy.https_proxy.is_some() {
+        proxy_kinds.push("HTTPS");
+    }
+    if proxy.socks_proxy.is_some() {
+        proxy_kinds.push("SOCKS");
+    }
+    if proxy
+        .auto_config_url
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+    {
+        proxy_kinds.push("PAC");
+    }
+    if !proxy_kinds.is_empty() {
+        messages.push((
+            "warn",
+            format!(
+                "network conflict: system proxy is enabled ({}); applications may bypass the tunnel or another VPN client may be active",
+                proxy_kinds.join(", ")
+            ),
+        ));
+    }
+    messages
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_startup_warnings() -> Vec<(&'static str, String)> {
+    let Ok(probes) = WindowsNetworkProbes::collect_adapter_state() else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    let adapters = probes.output("adapters", "", &mut notes).unwrap_or("[]");
+    let interfaces = parse_windows_interfaces(adapters, "[]").unwrap_or_default();
+    let routes = probes
+        .output("routes", "", &mut notes)
+        .and_then(|text| parse_windows_routes(text).ok())
+        .unwrap_or_default();
+    let default_routes: Vec<NetworkRouteView> = routes
+        .into_iter()
+        .filter(|route| is_default_destination(&route.destination))
+        .collect();
+    let proxy = probes
+        .output("proxy", "", &mut notes)
+        .and_then(|text| parse_windows_proxy(text).ok())
+        .unwrap_or_default();
+    adapter_startup_messages(&interfaces, &default_routes, &proxy)
 }
 
 fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
@@ -99,13 +230,32 @@ fn command_output(program: &str, args: &[&str]) -> Result<String, String> {
 fn interface_kind(name: &str, description: Option<&str>) -> String {
     let lower_name = name.to_ascii_lowercase();
     let lower_desc = description.unwrap_or_default().to_ascii_lowercase();
-    if lower_name == "lo" || lower_name == "lo0" || lower_name.starts_with("loopback") {
-        "loopback"
-    } else if lower_name.starts_with("utun")
+    let tunnel_name = lower_name.starts_with("utun")
         || lower_name.starts_with("tun")
         || lower_name.starts_with("wg")
         || lower_name.starts_with("tap")
-    {
+        || lower_name
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|token| {
+                matches!(
+                    token,
+                    "tun" | "wg" | "wintun" | "wireguard" | "tailscale" | "openvpn" | "vpn" | "tap"
+                )
+            });
+    let tunnel_description = [
+        "wintun",
+        "tap-windows",
+        "wireguard",
+        "tailscale",
+        "openvpn",
+        "tunnel",
+        "vpn",
+    ]
+    .iter()
+    .any(|token| lower_desc.contains(token));
+    if lower_name == "lo" || lower_name == "lo0" || lower_name.starts_with("loopback") {
+        "loopback"
+    } else if tunnel_name || tunnel_description {
         "tunnel"
     } else if lower_name.starts_with("wl")
         || lower_name.starts_with("wlan")
@@ -964,6 +1114,93 @@ mod tests {
         );
         assert_eq!(ports.get("en0").map(String::as_str), Some("Wi-Fi"));
         assert_eq!(interface_kind("en0", Some("Wi-Fi")), "wireless");
+        assert_eq!(
+            interface_kind("neko-tun", Some("Wintun Userspace Tunnel")),
+            "tunnel"
+        );
+        assert_eq!(interface_kind("neko-tun", None), "tunnel");
+        assert_eq!(
+            interface_kind(
+                "OpenVPN Connect DCO Adapter",
+                Some("OpenVPN Data Channel Offload")
+            ),
+            "tunnel"
+        );
+        assert_eq!(interface_kind("Ethernet", Some("Intel Ethernet")), "wired");
+        assert_eq!(
+            interface_kind(
+                "Local Area Connection* 1",
+                Some("Microsoft Wi-Fi Direct Virtual Adapter")
+            ),
+            "wireless"
+        );
+    }
+
+    #[test]
+    fn adapter_startup_messages_report_competing_tunnels_and_system_proxy() {
+        let interface =
+            |name: &str, description: Option<&str>, kind: &str, up: bool| NetworkInterfaceView {
+                name: name.to_string(),
+                description: description.map(str::to_string),
+                kind: kind.to_string(),
+                up,
+                mac_address: None,
+                mtu: None,
+                addresses: Vec::new(),
+            };
+        let interfaces = vec![
+            interface("neko-tun", Some("Wintun Userspace Tunnel"), "tunnel", true),
+            interface("wg0", None, "tunnel", true),
+            interface("ordnzt0", Some("Wintun Userspace Tunnel"), "tunnel", true),
+            interface("Ethernet", Some("Intel Ethernet"), "wired", true),
+        ];
+        let default_routes = vec![
+            NetworkRouteView {
+                family: "ipv4".to_string(),
+                destination: "0.0.0.0/0".to_string(),
+                gateway: None,
+                interface: Some("neko-tun".to_string()),
+                metric: Some(0),
+                flags: Vec::new(),
+            },
+            NetworkRouteView {
+                family: "ipv4".to_string(),
+                destination: "0.0.0.0/0".to_string(),
+                gateway: Some("192.168.1.1".to_string()),
+                interface: Some("Ethernet".to_string()),
+                metric: Some(25),
+                flags: Vec::new(),
+            },
+        ];
+        let proxy = NetworkProxyView {
+            http_proxy: Some("http://127.0.0.1:2080".to_string()),
+            https_proxy: Some("http://127.0.0.1:2080".to_string()),
+            ..NetworkProxyView::default()
+        };
+        let messages = adapter_startup_messages(&interfaces, &default_routes, &proxy);
+        assert!(
+            messages.iter().any(|(level, message)| *level == "warn"
+                && message.contains("neko-tun")
+                && message.contains("default ipv4 route")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|(level, message)| *level == "info"
+                && message.contains("wg0")
+                && message.contains("no default route")),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|(level, message)| *level == "warn"
+                && message.contains("system proxy is enabled (HTTP, HTTPS)")),
+            "{messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|(_, message)| message.contains("ordnzt0") || message.contains("Ethernet")),
+            "physical and own adapters must not be reported: {messages:?}"
+        );
     }
 
     #[test]

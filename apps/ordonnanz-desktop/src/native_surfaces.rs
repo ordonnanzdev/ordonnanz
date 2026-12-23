@@ -1203,6 +1203,8 @@ mod tests {
             active_connections: 0,
             tls_negotiations: Vec::new(),
             post_quantum: None,
+            version: String::new(),
+            binary_bytes: 0,
         }
     }
 

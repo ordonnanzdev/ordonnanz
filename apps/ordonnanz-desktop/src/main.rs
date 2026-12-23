@@ -10,6 +10,7 @@
 mod bridge;
 mod core;
 mod core_install;
+mod core_update;
 mod deep_link;
 #[cfg(any(unix, windows))]
 mod instance;
@@ -612,6 +613,8 @@ fn main() {
             bridge::core_uninstall_core,
             bridge::core_configure_path,
             bridge::core_remove_path,
+            core_update::core_update_status,
+            core_update::core_update_apply,
         ])
         .setup(move |app| {
             app.state::<notifications::Alerts>()

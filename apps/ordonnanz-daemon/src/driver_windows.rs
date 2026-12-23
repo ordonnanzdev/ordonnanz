@@ -431,6 +431,10 @@ impl SessionPlatform for WindowsSession {
         })
     }
 
+    fn startup_warnings(&self) -> Vec<(&'static str, String)> {
+        crate::network_map::windows_startup_warnings()
+    }
+
     fn prepare_dns(
         &mut self,
         _args: &UpArgs,

@@ -418,6 +418,61 @@ impl CoreSupervisor {
         }
     }
 
+    /// Whether the running core is app-managed and can be stopped for replacement.
+    pub(crate) fn can_replace_core(&self) -> bool {
+        if self
+            .state
+            .lock()
+            .is_ok_and(|state| state.child.is_some() || state.managed.is_some())
+        {
+            return true;
+        }
+        self.read_pid_record().is_some() || !daemon_ready(&self.socket)
+    }
+
+    /// Stop the app-managed core before replacing its executables, without recording a reconnect.
+    pub(crate) fn stop_managed_core_for_update(&self) -> Result<(), &'static str> {
+        let mut state = self.state.lock().map_err(|_| "Core state unavailable")?;
+        let child = state.child.take();
+        let mut managed = state.managed.take();
+        drop(state);
+        if child.is_none() && managed.is_none() {
+            if let Some(record) = self.read_pid_record() {
+                managed = Some(ManagedCore {
+                    pid: record.pid,
+                    binary: PathBuf::from(record.binary),
+                });
+            }
+        }
+        if child.is_none() && managed.is_none() && daemon_ready(&self.socket) {
+            return Err(
+                "The running core is managed outside the app. Restart it with your service manager, then reopen the app.",
+            );
+        }
+        if let Some(mut child) = child {
+            terminate_child(&mut child);
+        } else if let Some(managed) = managed {
+            terminate_pid(managed.pid, &managed.binary);
+            if process_matches(managed.pid, &managed.binary) {
+                return Err("The old core did not exit. Retry the core update.");
+            }
+        }
+        if daemon_ready(&self.socket) {
+            return Err(
+                "Another core is still answering on the control socket. Close it and retry.",
+            );
+        }
+        let _ = fs::remove_file(&self.pid_file);
+        let _ = fs::remove_file(&self.socket);
+        self.clear_reconnect_record();
+        Ok(())
+    }
+
+    /// Executable path of the bundled sibling core used for new starts.
+    pub(crate) fn bundled_binary(&self) -> Option<&Path> {
+        self.binary.as_deref()
+    }
+
     /// Watch for a connection attempt that stalls while installing Windows tunnel state and
     /// restart the managed core to release its helper connection.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1411,6 +1466,53 @@ mod unix_tests {
                 "daemon {flag} must carry the probe default"
             );
         }
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn update_stop_terminates_only_the_managed_core_and_clears_its_record() {
+        let (directory, socket) = temp_socket("ustop");
+        let sleeper = spawn_orphan_sleeper();
+        let binary = PathBuf::from("/bin/sleep");
+        let supervisor =
+            CoreSupervisor::new(socket.clone(), Some(directory.join("new-ordonnanzd")));
+        assert!(supervisor.can_replace_core());
+        supervisor
+            .stop_managed_core_for_update()
+            .expect("stopping without a running core is a no-op");
+        supervisor
+            .write_pid_record(sleeper, &binary)
+            .expect("pid record");
+        {
+            let mut state = supervisor.state.lock().expect("state lock");
+            state.managed = Some(ManagedCore {
+                pid: sleeper,
+                binary: binary.clone(),
+            });
+        }
+        supervisor.write_reconnect_record("work").unwrap();
+        assert!(supervisor.can_replace_core());
+        supervisor
+            .stop_managed_core_for_update()
+            .expect("stop managed core");
+        assert!(!process_matches(sleeper, &binary));
+        assert!(!supervisor.pid_file.exists());
+        assert!(!supervisor.reconnect_file.exists());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn update_stop_refuses_an_external_core_without_removing_its_socket() {
+        let (directory, socket) = temp_socket("uext");
+        let listener = UnixListener::bind(&socket).expect("bind socket");
+        let supervisor = CoreSupervisor::new(socket.clone(), None);
+        assert!(!supervisor.can_replace_core());
+        let error = supervisor
+            .stop_managed_core_for_update()
+            .expect_err("external core must be refused");
+        assert!(error.contains("managed outside the app"), "{error}");
+        assert!(socket.exists());
+        drop(listener);
         let _ = fs::remove_dir_all(directory);
     }
 

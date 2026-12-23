@@ -1447,7 +1447,10 @@ pub struct PhysicalDefaultRoute {
 pub fn physical_default_route_script() -> String {
     [
         "$ErrorActionPreference='SilentlyContinue'",
-        "foreach ($prefix in @('0.0.0.0/0','::/0')) { $route = Get-NetRoute -DestinationPrefix $prefix -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -notlike 'ordnzt*' -and $_.InterfaceAlias -notlike 'ordonnanz*' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; if ($null -ne $route) { Write-Output ($prefix + '|' + $route.InterfaceAlias + '|' + $route.NextHop) } }",
+        "$adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue)",
+        "$physical = @($adapters | Where-Object { $_.Status -eq 'Up' -and ($_.HardwareInterface -eq $true -or (-not $_.Virtual -and $_.InterfaceDescription -notmatch 'Wintun|TAP-Windows|WireGuard|Tailscale|OpenVPN|VPN|Tunnel')) } | Select-Object -ExpandProperty Name)",
+        "$virtual = @($adapters | Where-Object { $_.Virtual -eq $true -or $_.InterfaceDescription -match 'Wintun|TAP-Windows|WireGuard|Tailscale|OpenVPN|VPN|Tunnel' -or $_.Name -match '(^|[-_ ])tun($|[-_ ])' } | Select-Object -ExpandProperty Name)",
+        "foreach ($prefix in @('0.0.0.0/0','::/0')) { $routes = @(Get-NetRoute -DestinationPrefix $prefix -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -notlike 'ordnzt*' -and $_.InterfaceAlias -notlike 'ordonnanz*' }); $physicalRoutes = @($routes | Where-Object { $_.InterfaceAlias -in $physical }); if ($physicalRoutes.Count -gt 0) { $routes = $physicalRoutes } else { $routes = @($routes | Where-Object { $_.InterfaceAlias -notin $virtual }) }; $route = $routes | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; if ($null -ne $route) { Write-Output ($prefix + '|' + $route.InterfaceAlias + '|' + $route.NextHop) } }",
         "exit 0",
     ]
     .join("; ")
@@ -3145,6 +3148,14 @@ mod tests {
         let route =
             parse_physical_default_route("0.0.0.0/0|Ethernet|10.211.55.1\n::/0|Ethernet|fe80::1\n")
                 .expect("physical route");
+        let script = physical_default_route_script();
+        assert!(script.contains("Get-NetAdapter"));
+        assert!(script.contains("HardwareInterface"));
+        assert!(script.contains("Wintun|TAP-Windows|WireGuard|Tailscale|OpenVPN|VPN|Tunnel"));
+        assert!(script.contains("InterfaceAlias -in $physical"));
+        assert!(script.contains("$physicalRoutes.Count -gt 0"));
+        assert!(script.contains("InterfaceAlias -notin $virtual"));
+        assert!(script.contains("(^|[-_ ])tun($|[-_ ])"));
         assert_eq!(route.interface.as_deref(), Some("Ethernet"));
         assert_eq!(route.gateway_v4, Some(IpAddr::from([10, 211, 55, 1])));
         assert_eq!(

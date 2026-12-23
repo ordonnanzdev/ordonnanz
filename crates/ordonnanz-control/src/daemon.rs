@@ -224,6 +224,12 @@ pub struct StatusResponse {
     /// Sanitized key establishment and authentication for the active managed path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_quantum: Option<PostQuantumStatus>,
+    /// Semantic version reported by the running daemon binary.
+    #[serde(default)]
+    pub version: String,
+    /// Size in bytes of the running daemon executable image captured at startup.
+    #[serde(default)]
+    pub binary_bytes: u64,
 }
 
 /// Key exchange observed for an outbound TLS handshake.

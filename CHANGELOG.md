@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- macOS TUN no longer drops traffic to non-transport ports on the VPN server address
+  while connected. The server permit route already pins that whole address to the
+  physical interface, so the PF permit now covers the server address instead of only
+  the transport port; a provider panel or other service on the same server stays
+  reachable while the tunnel is active.
+
+- The Connection page now notices when the running core or installed core commands
+  do not match the core bundled with the app. The update offer shows the old and
+  new version and size, safely disconnects an active connection, stops the old core,
+  installs the new core, and reconnects the profile; while disconnected it leaves the
+  connection off.
+
 - The macOS preparation script now finds Ordonnanz PKGs regardless of version,
   architecture label or signing suffix, clears quarantine from each one it finds,
   and confirms when a PKG is already ready to open.
@@ -20,6 +32,19 @@ All notable changes to this project are documented here. The format follows
 - Windows helper PowerShell commands now time out after 20 seconds. The desktop host
   automatically restarts a managed core whose connection stays in the routes step longer
   than its startup grace (scaled by Windows OS bypass prefixes) and reconnects the profile.
+
+- Windows TUN selects a physical hardware adapter instead of another VPN client's TUN
+  adapter when choosing the uplink for server permits and endpoint DNS. The network map
+  classifies Wintun, TAP, WireGuard, OpenVPN and `*-tun` adapters as tunnels and reports
+  competing default routes as `tunnel-interface` conflicts.
+
+- Core & app logs now record each startup probe result and failure reason for DNS (LI-4),
+  STUN (LI-11) and the TCP echo (LI-13), and the startup failure line lists every
+  inconclusive probe reason instead of only the TCP echo reason. Windows startup also logs
+  active tunnel adapters, competing default routes and an enabled system proxy before the
+  helper changes routing, and logs the bound local DNS resolver address (`127.0.0.1:53` on
+  Windows TUN). Windows physical uplink detection keeps a per-family non-virtual fallback
+  so normal physical connections and DNS planning still work when no hardware adapter matches.
 
 - Fix Arch package metadata, Windows NSIS payload path resolution, and Linux candidate package validation.
 

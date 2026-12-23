@@ -122,6 +122,38 @@ export const installUpdate = (offerId: string): Promise<void> =>
 export const saveUpdateInstaller = (offerId: string): Promise<string> =>
   invokeHost("save_update_installer", { offerId });
 
+export interface CoreUpdateStatus {
+  app_version: string;
+  bundled_version: string | null;
+  bundled_bytes: number | null;
+  running_version: string | null;
+  running_bytes: number | null;
+  core_running: boolean;
+  running_core_stale: boolean;
+  running_core_managed: boolean;
+  installed_core_present: boolean;
+  installed_version: string | null;
+  installed_bytes: number | null;
+  installed_core_stale: boolean;
+  update_available: boolean;
+  can_apply: boolean;
+  detail: string | null;
+}
+
+export interface CoreUpdateOutcome {
+  updated: boolean;
+  was_connected: boolean;
+  reconnected: boolean;
+  installed_core_updated: boolean;
+  reconnect_error: string | null;
+}
+
+export const coreUpdateStatus = (): Promise<CoreUpdateStatus> =>
+  invokeHost("core_update_status");
+
+export const coreUpdateApply = (): Promise<CoreUpdateOutcome> =>
+  invokeHost("core_update_apply");
+
 export const saveLogExport = (scope: "logs" | "routing" | "events" | "all" | "diagnostics", format: "txt" | "csv" | "json", content: string): Promise<string> =>
   invokeHost("save_log_export", { scope, format, content });
 export const daemonUp = (profile?: string | null): Promise<StatusResponse> =>
