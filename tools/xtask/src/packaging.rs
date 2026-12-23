@@ -331,6 +331,7 @@ pub fn check_packaging(root: &Path) -> Result<Vec<String>> {
             "pkgname=ordonnanz",
             "pkgver=@VERSION@",
             "arch=(",
+            "options=('!lto')",
             "depends=('glibc' 'iproute2' 'nftables')",
             "install='ordonnanz.install'",
             "cargo build --release --locked -p ordonnanz-cli -p ordonnanz-daemon -p ordonnanz-helper -p ordonnanz-server -p ordonnanz-mcp",
@@ -1116,6 +1117,7 @@ mod tests {
         assert!(!rpm.contains("%systemd_postun_with_restart"));
         assert!(!rpm.contains("/etc/init.d/"));
         let arch = fs::read_to_string(root.join("packaging/arch/PKGBUILD")).expect("PKGBUILD");
+        assert!(arch.contains("options=('!lto')"));
         assert!(arch.contains("depends=('glibc' 'iproute2' 'nftables')"));
         assert!(arch.contains("optdepends=('polkit"));
         assert!(arch.contains("install='ordonnanz.install'"));

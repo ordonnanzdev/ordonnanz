@@ -4,6 +4,9 @@ pkgver=@VERSION@
 pkgrel=1
 pkgdesc="Native Rust VPN client and server core"
 arch=('x86_64' 'aarch64')
+# makepkg's default LTO flags compile ring and SQLite C objects as GCC LTO
+# bytecode, which rust-lld cannot link; keep native package objects non-LTO.
+options=('!lto')
 url="https://github.com/ordonnanzdev/ordonnanz"
 license=('AGPL-3.0-or-later')
 depends=('glibc' 'iproute2' 'nftables')
