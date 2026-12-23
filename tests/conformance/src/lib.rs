@@ -342,7 +342,14 @@ pub struct Finding {
     pub marker: String,
 }
 
+/// Go's build-info magic, present in Go executables including pinned reference oracles.
+const GO_BUILDINFO_MAGIC: &[u8] = b"\xff Go buildinf:";
+
 /// Scan an artifact tree for reference oracle binaries or version markers.
+///
+/// File and directory names are checked directly. Text files and Go executables are
+/// scanned for marker bytes; compiled Rust binaries are skipped because shipping
+/// features legitimately embed names such as `sing-box` and `xray-core`.
 ///
 /// # Errors
 ///
@@ -413,6 +420,13 @@ pub fn scan_release_tree(
                 path: path.display().to_string(),
                 source,
             })?;
+            let is_text = !bytes.contains(&0);
+            let is_go_binary = bytes
+                .windows(GO_BUILDINFO_MAGIC.len())
+                .any(|window| window == GO_BUILDINFO_MAGIC);
+            if !is_text && !is_go_binary {
+                continue;
+            }
             for marker in &markers {
                 if bytes
                     .windows(marker.len())
@@ -529,7 +543,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("conformance-release-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("clean")).expect("clean dir");
-        fs::write(dir.join("clean").join("ordonnanzd"), b"ordinary binary").expect("writes");
+        fs::write(
+            dir.join("clean").join("ordonnanzd"),
+            b"\x7fELF\0ordinary binary mentioning sing-box and xray-core",
+        )
+        .expect("writes");
         let clean = scan_release_tree(&dir.join("clean"), &manifest).expect("scans");
         assert!(clean.is_empty(), "clean tree has no findings: {clean:?}");
 
@@ -547,6 +565,16 @@ mod tests {
         .expect("writes marker");
         let dirty = scan_release_tree(&dir.join("dirty"), &manifest).expect("scans");
         assert!(dirty.iter().any(|finding| finding.marker == "wireguard-go"));
+        let mut renamed_go = GO_BUILDINFO_MAGIC.to_vec();
+        renamed_go.extend_from_slice(b"\0github.com/SagerNet/sing-box");
+        fs::write(dir.join("dirty").join("renamed-oracle"), renamed_go).expect("writes go binary");
+        let dirty = scan_release_tree(&dir.join("dirty"), &manifest).expect("scans");
+        assert!(
+            dirty
+                .iter()
+                .any(|finding| finding.path == "renamed-oracle" && finding.marker == "sing-box"),
+            "renamed Go oracle is found: {dirty:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
