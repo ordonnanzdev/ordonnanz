@@ -132,10 +132,11 @@ test ! -e /usr/libexec/"$NAME"-helper
 test ! -e /etc/init.d/"$NAME"d
 test ! -e /etc/init.d/"$NAME"-helper
 if [ -d /out ]; then
-    set -- "$packages"/*/"$NAME-$VERSION-"*.apk
-    test "$#" -eq 1
-    test -f "$1"
-    cp "$1" /out/
+    package=$(find "$packages" -type f -name "$NAME-$VERSION-*.apk" ! -name '*-doc.apk')
+    test -n "$package"
+    test "$(printf '%s\n' "$package" | wc -l)" -eq 1
+    test -f "$package"
+    cp "$package" /out/
 fi
 echo "ok: Alpine apk build/install/OpenRC/socket contract verified"
 INNER
