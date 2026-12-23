@@ -3,7 +3,7 @@
 - **Status:** blocked (no-go pending Windows SDK/MSIX signing environment; capability-disabled)
 - **Date:** 2026-12-19
 - **Deciders:** ordonnanz maintainers
-- **Related:** `WIN-08`, `WIN-09`, `WIN-11`, `WIN-14`, `WIN-15`, ADR-0024, `docs/specs/windows-support/specs.md`, `docs/task/windows-support/tasks.md`, `examples/specs/full-core-spec/40-os-integration.md`
+- **Related:** `WIN-08`, `WIN-09`, `WIN-11`, `WIN-14`, `WIN-15`, ADR-0024, `examples/specs/full-core-spec/40-os-integration.md`
 
 ## Context
 

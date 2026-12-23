@@ -3,7 +3,7 @@
 - **Status:** accepted
 - **Date:** 2026-12-19
 - **Deciders:** Ordonnanz maintainers
-- **Related:** [PQ-01 and follow-on work](../../docs/task/post-quantum-cryptography/tasks.md#pq-01--post-quantum-threat-model-crypto-inventory-and-policy-adr), [PQ-R01](../../docs/specs/post-quantum-cryptography/specs.md#5-requirements-and-acceptance-criteria), [ADR-0011](0011-ml-dsa-65-pqv.md), [ADR-0012](0012-pure-rust-tls-client.md), [ADR-0014](0014-quic-transport.md)
+- **Related:** PQ-01/PQ-R01, [ADR-0011](0011-ml-dsa-65-pqv.md), [ADR-0012](0012-pure-rust-tls-client.md), [ADR-0014](0014-quic-transport.md)
 
 ## Context
 

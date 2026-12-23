@@ -3,7 +3,7 @@
 - **Status:** accepted
 - **Date:** 2026-12-17
 - **Deciders:** ordonnanz maintainers
-- **Related:** UI-50..UI-55, ADR-0016, `docs/specs/desktop-client/specs.md`, `docs/book/src/desktop.md`
+- **Related:** UI-50..UI-55, ADR-0016, `docs/book/src/desktop.md`
 
 ## Context
 

@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-16
-- Related: UI-01, `docs/specs/desktop-client/specs.md`, ADR-0002
+- Related: UI-01, ADR-0002
 
 ## Context
 

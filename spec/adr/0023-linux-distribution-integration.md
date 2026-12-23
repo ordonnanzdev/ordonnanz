@@ -3,7 +3,7 @@
 - **Status:** accepted
 - **Date:** 2026-12-18
 - **Deciders:** ordonnanz maintainers
-- **Related:** UI-56..UI-65, ADR-0008, ADR-0010, ADR-0016, `examples/specs/full-core-spec/40-os-integration.md`, `docs/specs/desktop-client/specs.md`, `docs/specs/desktop-client/security-review.md`
+- **Related:** UI-56..UI-65, ADR-0008, ADR-0010, ADR-0016, `examples/specs/full-core-spec/40-os-integration.md`
 
 ## Context
 

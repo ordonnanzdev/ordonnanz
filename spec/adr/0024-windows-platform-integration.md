@@ -3,7 +3,7 @@
 - **Status:** accepted
 - **Date:** 2026-12-19
 - **Deciders:** ordonnanz maintainers
-- **Related:** `WIN-01`..`WIN-15`, `B2`, `F1`..`F3`, `A4`, `G1`, ADR-0016, ADR-0021, ADR-0022, ADR-0023, `examples/specs/full-core-spec/40-os-integration.md`, `examples/specs/full-core-spec/87-task-catalog.md` (`X-10`, `X-11`, `X-12`), `docs/specs/windows-support/specs.md`, `docs/task/windows-support/tasks.md`, `docs/diagrams/windows-support.excalidraw.json`
+- **Related:** `WIN-01`..`WIN-15`, `B2`, `F1`..`F3`, `A4`, `G1`, ADR-0016, ADR-0021, ADR-0022, ADR-0023, `examples/specs/full-core-spec/40-os-integration.md`, `examples/specs/full-core-spec/87-task-catalog.md` (`X-10`, `X-11`, `X-12`), `docs/diagrams/windows-support.excalidraw.json`
 
 ## Context
 
@@ -38,7 +38,7 @@ Windows 10 and 11.
 
 ## Decision
 
-Windows support follows one contract recorded in `docs/specs/windows-support/specs.md`: a
+Windows support follows one contract: a
 privileged helper service owns privileged network state, an unprivileged daemon owns profiles,
 routing decisions, accounting and probes, and the desktop host owns UI, native surfaces and
 packaging. Every OS feature is capability-gated and verified on Windows VMs.
