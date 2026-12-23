@@ -24,20 +24,20 @@ fi
 failed=0
 for package in "${packages[@]}"; do
     if ! attributes=$(/usr/bin/xattr "$package" 2>/dev/null); then
-        printf 'Could not read the installer attributes for %s. Check that you can access the PKG.\n' "${package##*/}" >&2
+        printf 'Could not read the macOS attributes for %s. Check that you can access the PKG.\n' "${package##*/}" >&2
         failed=1
         continue
     fi
 
     if /usr/bin/grep -Fxq com.apple.quarantine <<< "$attributes"; then
         if ! /usr/bin/xattr -d com.apple.quarantine "$package" 2>/dev/null; then
-            printf 'Could not remove quarantine from %s. Check that you can modify the PKG.\n' "${package##*/}" >&2
+            printf 'Could not remove the macOS quarantine flag from %s. Check that you can modify the PKG.\n' "${package##*/}" >&2
             failed=1
             continue
         fi
-        printf 'Removed quarantine from %s.\n' "${package##*/}"
+        printf 'Removed the macOS quarantine flag from %s. The installer is ready to open.\n' "${package##*/}"
     else
-        printf 'No quarantine attribute on %s.\n' "${package##*/}"
+        printf 'No macOS quarantine flag on %s. The installer is ready to open.\n' "${package##*/}"
     fi
 done
 

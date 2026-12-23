@@ -63,9 +63,9 @@ distribution. Never reuse an earlier installer based on its name or version.
   `bash ./prepare-installer.sh` from the installer folder for a trusted build.
   Show `xattr -d com.apple.quarantine` with the actual PKG path under `~/Downloads`
   as the manual alternative. The script finds every Ordonnanz macOS PKG beside itself
-  regardless of version, architecture label or signing suffix and removes only their
-  quarantine attribute. Keep the release signing and notarization requirements for
-  distribution.
+  regardless of version, architecture label or signing suffix, removes only their
+  quarantine attribute, and confirms when each PKG is ready to open. Keep the release
+  signing and notarization requirements for distribution.
 
 ## Preconditions
 
