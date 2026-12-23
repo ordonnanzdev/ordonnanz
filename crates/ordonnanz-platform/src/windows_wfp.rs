@@ -237,10 +237,7 @@ mod native {
     }
 
     fn fwpm_error(operation: &str, status: u32) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("{operation} failed with WFP status 0x{status:08x}"),
-        )
+        io::Error::other(format!("{operation} failed with WFP status 0x{status:08x}"))
     }
 
     fn wide(value: &str) -> Vec<u16> {
@@ -491,6 +488,7 @@ mod native {
         value: ConditionValue,
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_filter(
         engine: HANDLE,
         key: GUID,
@@ -513,6 +511,7 @@ mod native {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_filter_with_lifetime(
         engine: HANDLE,
         key: GUID,

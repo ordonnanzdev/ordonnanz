@@ -787,11 +787,10 @@ fn linux_pause_crash_recovers_previous_state() {
 #[cfg(windows)]
 #[test]
 fn windows_report_console_attachment() {
-    let attached = std::fs::OpenOptions::new()
-        .write(true)
-        .open(r"\\.\CONOUT$")
-        .is_ok();
-    println!("console attached = {attached}");
+    // SAFETY: GetConsoleWindow has no preconditions and returns a borrowed window
+    // handle that this test only checks for null without dereferencing it.
+    let window = unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() };
+    println!("console window attached = {}", !window.is_null());
 }
 
 #[cfg(windows)]
@@ -808,7 +807,10 @@ fn windows_background_command_has_no_console_and_returns_output() {
             None,
         )
         .unwrap();
-    assert!(output.contains("console attached = false"));
+    assert!(
+        output.contains("console window attached = false"),
+        "{output:?}"
+    );
 }
 
 #[test]

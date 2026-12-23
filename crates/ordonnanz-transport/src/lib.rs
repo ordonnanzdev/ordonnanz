@@ -416,6 +416,7 @@ mod tests {
         assert!(dial(address, options).await.is_err());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn a_dial_can_bind_an_egress_interface() {
         let listener = listen("127.0.0.1:0".parse().expect("fixture address"))

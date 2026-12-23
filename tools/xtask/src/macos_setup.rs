@@ -882,6 +882,7 @@ fn run_capture(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn parses_default_and_override_options() {
         let options = parse_options(&["macos-setup".to_string()]).expect("defaults");

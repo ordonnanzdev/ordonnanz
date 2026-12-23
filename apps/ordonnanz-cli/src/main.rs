@@ -23,7 +23,13 @@ mod tui;
 
 /// Check, explain and operate an ordonnanz profile.
 #[derive(Debug, Parser)]
-#[command(name = "ordonnanz", version, about, propagate_version = true)]
+#[command(
+    name = "ordonnanz",
+    bin_name = "ordonnanz",
+    version,
+    about,
+    propagate_version = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

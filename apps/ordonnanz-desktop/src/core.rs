@@ -760,7 +760,7 @@ fn process_matches(pid: u32, binary: &Path) -> bool {
             .unwrap_or_default()
             .trim()
             .trim_matches('"');
-        return actual.eq_ignore_ascii_case(expected);
+        actual.eq_ignore_ascii_case(expected)
     }
     #[cfg(not(windows))]
     {
@@ -850,7 +850,6 @@ fn terminate_pid(pid: u32, binary: &Path) {
     #[cfg(windows)]
     {
         signal_pid(pid, "-KILL");
-        return;
     }
     #[cfg(not(windows))]
     {

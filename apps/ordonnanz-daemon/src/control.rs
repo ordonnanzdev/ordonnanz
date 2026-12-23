@@ -11682,7 +11682,11 @@ mod tests {
         );
         assert_eq!(
             capability.supported,
-            cfg!(any(target_os = "macos", target_os = "linux"))
+            cfg!(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "windows"
+            ))
         );
         let lower = capability.detail.to_ascii_lowercase();
         assert!(lower.contains("unknown app"));
