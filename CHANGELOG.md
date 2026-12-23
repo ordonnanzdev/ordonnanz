@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- The macOS preparation script now finds Ordonnanz PKGs regardless of version,
+  architecture label or signing suffix and clears quarantine from each one it finds.
+
 - Windows installers now bundle executables linked with the static C runtime so helper
   service registration works without a separate Visual C++ Redistributable installation.
 

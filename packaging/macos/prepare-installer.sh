@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prepare the unsigned Ordonnanz installer on macOS.
+# Prepare unsigned Ordonnanz installers on macOS.
 set -euo pipefail
 
 if [[ $(/usr/bin/uname -s) != Darwin ]]; then
@@ -10,29 +10,35 @@ fi
 installer_dir=$(cd -P -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd)
 shopt -s nullglob
 packages=()
-for candidate in "$installer_dir"/ordonnanz-*-macos-{arm64,x64}.pkg; do
+for candidate in "$installer_dir"/ordonnanz-*.pkg; do
     if [[ -f "$candidate" && ! -L "$candidate" ]]; then
         packages+=("$candidate")
     fi
 done
 
-if [[ ${#packages[@]} -ne 1 ]]; then
-    printf 'Keep exactly one Ordonnanz macOS PKG beside this script and try again.\n' >&2
+if [[ ${#packages[@]} -eq 0 ]]; then
+    printf 'No Ordonnanz macOS PKG found beside this script. Put the downloaded PKG in the same folder and try again.\n' >&2
     exit 1
 fi
 
-package=${packages[0]}
-if ! attributes=$(/usr/bin/xattr "$package" 2>/dev/null); then
-    printf 'Could not read the installer attributes. Check that you can access the PKG.\n' >&2
-    exit 1
-fi
-
-if /usr/bin/grep -Fxq com.apple.quarantine <<< "$attributes"; then
-    if ! /usr/bin/xattr -d com.apple.quarantine "$package" 2>/dev/null; then
-        printf 'Could not remove quarantine. Check that you can modify the PKG.\n' >&2
-        exit 1
+failed=0
+for package in "${packages[@]}"; do
+    if ! attributes=$(/usr/bin/xattr "$package" 2>/dev/null); then
+        printf 'Could not read the installer attributes for %s. Check that you can access the PKG.\n' "${package##*/}" >&2
+        failed=1
+        continue
     fi
-    printf 'Removed quarantine from %s.\n' "${package##*/}"
-else
-    printf 'No quarantine attribute on %s.\n' "${package##*/}"
-fi
+
+    if /usr/bin/grep -Fxq com.apple.quarantine <<< "$attributes"; then
+        if ! /usr/bin/xattr -d com.apple.quarantine "$package" 2>/dev/null; then
+            printf 'Could not remove quarantine from %s. Check that you can modify the PKG.\n' "${package##*/}" >&2
+            failed=1
+            continue
+        fi
+        printf 'Removed quarantine from %s.\n' "${package##*/}"
+    else
+        printf 'No quarantine attribute on %s.\n' "${package##*/}"
+    fi
+done
+
+exit "$failed"
