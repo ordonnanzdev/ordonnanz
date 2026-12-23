@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Fix Arch package metadata, Windows NSIS payload path resolution, and Linux candidate package validation.
+
 - Desktop release candidates also build a portable Linux AppImage alongside DEB and RPM
   packages, cross-compile Intel macOS on the Apple Silicon runner and reuse prepared
   build caches and one shared desktop frontend build.

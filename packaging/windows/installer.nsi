@@ -17,25 +17,25 @@ SetCompressor /SOLID lzma
   !define ARCH "x64"
 !endif
 !ifndef SOURCE_DIR
-  !define SOURCE_DIR "target/release"
+  !define SOURCE_DIR "target\release"
 !endif
 !ifndef WINTUN_DLL
-  !define WINTUN_DLL "${SOURCE_DIR}/wintun.dll"
+  !define WINTUN_DLL "${SOURCE_DIR}\wintun.dll"
 !endif
 !ifndef PATH_SCRIPT
-  !define PATH_SCRIPT "packaging/windows/configure-path.ps1"
+  !define PATH_SCRIPT "packaging\windows\configure-path.ps1"
 !endif
 !ifndef LICENSE_FILE
   !define LICENSE_FILE "LICENSE"
 !endif
 !ifndef WINTUN_LICENSE_FILE
-  !define WINTUN_LICENSE_FILE "packaging/windows/wintun-LICENSE.txt"
+  !define WINTUN_LICENSE_FILE "packaging\windows\wintun-LICENSE.txt"
 !endif
 !ifndef ICON_FILE
-  !define ICON_FILE "apps/ordonnanz-desktop/icons/icon.ico"
+  !define ICON_FILE "apps\ordonnanz-desktop\icons\icon.ico"
 !endif
 !ifndef OUTFILE
-  !define OUTFILE "target/windows/ordonnanz-${VERSION}-${ARCH}-setup.exe"
+  !define OUTFILE "target\windows\ordonnanz-${VERSION}-${ARCH}-setup.exe"
 !endif
 
 !if "${ARCH}" != "x64"
@@ -44,29 +44,29 @@ SetCompressor /SOLID lzma
   !endif
 !endif
 
-!if /FileExists "${SOURCE_DIR}/ordonnanz-desktop.exe"
+!if /FileExists "${SOURCE_DIR}\ordonnanz-desktop.exe"
 !else
-  !error "missing Windows payload: ${SOURCE_DIR}/ordonnanz-desktop.exe"
+  !error "missing Windows payload: ${SOURCE_DIR}\ordonnanz-desktop.exe"
 !endif
-!if /FileExists "${SOURCE_DIR}/ordonnanz.exe"
+!if /FileExists "${SOURCE_DIR}\ordonnanz.exe"
 !else
-  !error "missing Windows payload: ${SOURCE_DIR}/ordonnanz.exe"
+  !error "missing Windows payload: ${SOURCE_DIR}\ordonnanz.exe"
 !endif
-!if /FileExists "${SOURCE_DIR}/ordonnanzd.exe"
+!if /FileExists "${SOURCE_DIR}\ordonnanzd.exe"
 !else
-  !error "missing Windows payload: ${SOURCE_DIR}/ordonnanzd.exe"
+  !error "missing Windows payload: ${SOURCE_DIR}\ordonnanzd.exe"
 !endif
-!if /FileExists "${SOURCE_DIR}/ordonnanz-helper.exe"
+!if /FileExists "${SOURCE_DIR}\ordonnanz-helper.exe"
 !else
-  !error "missing Windows payload: ${SOURCE_DIR}/ordonnanz-helper.exe"
+  !error "missing Windows payload: ${SOURCE_DIR}\ordonnanz-helper.exe"
 !endif
-!if /FileExists "${SOURCE_DIR}/ordonnanz-server.exe"
+!if /FileExists "${SOURCE_DIR}\ordonnanz-server.exe"
 !else
-  !error "missing Windows payload: ${SOURCE_DIR}/ordonnanz-server.exe"
+  !error "missing Windows payload: ${SOURCE_DIR}\ordonnanz-server.exe"
 !endif
-!if /FileExists "${SOURCE_DIR}/ordonnanz-mcp.exe"
+!if /FileExists "${SOURCE_DIR}\ordonnanz-mcp.exe"
 !else
-  !error "missing Windows payload: ${SOURCE_DIR}/ordonnanz-mcp.exe"
+  !error "missing Windows payload: ${SOURCE_DIR}\ordonnanz-mcp.exe"
 !endif
 !if /FileExists "${WINTUN_DLL}"
 !else
@@ -113,12 +113,12 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 ordonnanz authors"
 !include "FileFunc.nsh"
 Var LiveStage
 Var LiveArgs
-!include "apps/ordonnanz-desktop/windows/installer-hooks.nsh"
+!include "apps\ordonnanz-desktop\windows\installer-hooks.nsh"
 
 !define MUI_ICON "${ICON_FILE}"
 !define MUI_UNICON "${ICON_FILE}"
 !define MUI_ABORTWARNING
-!include "packaging/windows/setup.nsh"
+!include "packaging\windows\setup.nsh"
 BrandingText "ordonnanz   /   ${VERSION}"
 Page custom SetupIntro SetupOptions
 !insertmacro MUI_PAGE_INSTFILES
@@ -169,7 +169,7 @@ Section "ordonnanz" SecMain
   !insertmacro ORDONNANZ_RESOLVE_HELPER_OWNER
   ${GetParameters} $LiveArgs
   InitPluginsDir
-  File /oname=$PLUGINSDIR\setup-session.ps1 "packaging/windows/setup-session.ps1"
+  File /oname=$PLUGINSDIR\setup-session.ps1 "packaging\windows\setup-session.ps1"
   StrCpy $SetupMode 0
   StrCpy $LiveStage ""
   StrCpy $SetupNotice "The helper is installed. Open ordonnanz from Start when you are ready."
@@ -203,12 +203,12 @@ Section "ordonnanz" SecMain
     !insertmacro ORDONNANZ_STOP_BEFORE_INSTALL
     SetOutPath "$INSTDIR"
   ${EndIf}
-  File "${SOURCE_DIR}/ordonnanz-desktop.exe"
-  File "${SOURCE_DIR}/ordonnanz.exe"
-  File "${SOURCE_DIR}/ordonnanzd.exe"
-  File "${SOURCE_DIR}/ordonnanz-helper.exe"
-  File "${SOURCE_DIR}/ordonnanz-server.exe"
-  File "${SOURCE_DIR}/ordonnanz-mcp.exe"
+  File "${SOURCE_DIR}\ordonnanz-desktop.exe"
+  File "${SOURCE_DIR}\ordonnanz.exe"
+  File "${SOURCE_DIR}\ordonnanzd.exe"
+  File "${SOURCE_DIR}\ordonnanz-helper.exe"
+  File "${SOURCE_DIR}\ordonnanz-server.exe"
+  File "${SOURCE_DIR}\ordonnanz-mcp.exe"
   File "${WINTUN_DLL}"
   File "${PATH_SCRIPT}"
   File /oname=LICENSE.txt "${LICENSE_FILE}"
@@ -223,7 +223,7 @@ Section "ordonnanz" SecMain
   ${OrIf} $SetupMode == 13
     SetOutPath "$INSTDIR"
     InitPluginsDir
-    File /oname=$PLUGINSDIR\live-swap.ps1 "packaging/windows/live-swap.ps1"
+    File /oname=$PLUGINSDIR\live-swap.ps1 "packaging\windows\live-swap.ps1"
     ${If} $SetupMode == 11
     ${OrIf} $SetupMode == 13
       !insertmacro SetupSession Upgrade

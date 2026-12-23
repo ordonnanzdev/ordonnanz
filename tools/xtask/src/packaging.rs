@@ -332,7 +332,7 @@ pub fn check_packaging(root: &Path) -> Result<Vec<String>> {
             "pkgver=@VERSION@",
             "arch=(",
             "depends=('glibc' 'iproute2' 'nftables')",
-            "install=('ordonnanz.install')",
+            "install='ordonnanz.install'",
             "cargo build --release --locked -p ordonnanz-cli -p ordonnanz-daemon -p ordonnanz-helper -p ordonnanz-server -p ordonnanz-mcp",
             "package()",
             "usr/libexec/ordonnanz-helper",
@@ -1118,7 +1118,7 @@ mod tests {
         let arch = fs::read_to_string(root.join("packaging/arch/PKGBUILD")).expect("PKGBUILD");
         assert!(arch.contains("depends=('glibc' 'iproute2' 'nftables')"));
         assert!(arch.contains("optdepends=('polkit"));
-        assert!(arch.contains("install=('ordonnanz.install')"));
+        assert!(arch.contains("install='ordonnanz.install'"));
         assert!(
             arch.contains(
                 "cargo build --release --locked -p ordonnanz-cli -p ordonnanz-daemon -p ordonnanz-helper -p ordonnanz-server -p ordonnanz-mcp"

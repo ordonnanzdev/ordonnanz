@@ -213,10 +213,15 @@ def stage(system, arch, bundle=Path("target/release/bundle")):
             else:
                 cmd = ["dpkg-deb", "--contents"] if ext == "deb" else ["rpm", "-qplv"]
                 listing = subprocess.check_output([*cmd, src], text=True)
+                paths = {
+                    "/" + line.rsplit(None, 1)[-1].lstrip("./")
+                    for line in listing.splitlines()
+                    if line.startswith("-rwx") and line.rsplit(None, 1)[-1].strip()
+                }
                 for binary in BINARIES:
                     prefix = "libexec" if binary == "ordonnanz-helper" else "bin"
-                    require(any(line.startswith("-rwx") and line.endswith(f"/usr/{prefix}/{binary}")
-                                for line in listing.splitlines()), f"Missing executable {binary}")
+                    require(f"/usr/{prefix}/{binary}" in paths,
+                            f"Missing executable {binary} in {ext} package")
                 require("ordonnanz-helper.service" in listing and "Helper1.policy" in listing,
                         "Missing Linux helper integration")
         if system == "windows":
