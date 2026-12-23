@@ -838,6 +838,23 @@ fn join_output(reader: std::thread::JoinHandle<io::Result<Vec<u8>>>) -> io::Resu
         .map_err(|_| io::Error::other("command output reader panicked"))?
 }
 
+fn terminate_timed_out_child(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    {
+        let pid = child.id().to_string();
+        let mut command = Command::new("taskkill.exe");
+        hide_console_window(&mut command);
+        let _ = command
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<Output> {
     let stdout_pipe = child
         .stdout
@@ -858,31 +875,32 @@ fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<O
         }
     };
     let deadline = Instant::now() + timeout;
-    let waited = loop {
+    let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_timed_out_child(child);
                 break Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("command timed out after {} seconds", timeout.as_secs()),
                 ));
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_timed_out_child(child);
                 break Err(error);
             }
         }
     };
+    // Returning on timeout/error without joining the reader threads prevents an inherited
+    // pipe from blocking the timeout; the terminated process tree releases them.
+    let status = status?;
     let stdout = join_output(stdout)?;
     let stderr = join_output(stderr)?;
     Ok(Output {
-        status: waited?,
+        status,
         stdout,
         stderr,
     })
@@ -2693,7 +2711,7 @@ mod tests {
         assert_eq!(output, "ready");
 
         let mut child = Command::new("sh")
-            .args(["-c", "sleep 5"])
+            .args(["-c", "exec sleep 5"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
