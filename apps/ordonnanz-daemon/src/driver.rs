@@ -354,10 +354,14 @@ impl std::error::Error for HelperDenied {}
 
 struct LinuxDirectEgress {
     helper: SharedHelper,
+    direct_only: bool,
 }
 
 impl DirectEgress for LinuxDirectEgress {
     fn allow_direct(&self, destination: SocketAddr) -> Result<(), OutboundError> {
+        if self.direct_only {
+            return Ok(());
+        }
         let mut link = self.helper.lock().map_err(|_| {
             OutboundError::Io(std::io::Error::other("helper connection lock is poisoned"))
         })?;
@@ -400,6 +404,29 @@ impl DirectEgress for LinuxDirectEgress {
         address: SocketAddr,
         interface: &str,
     ) -> std::io::Result<()> {
+        if self.direct_only {
+            let mut link = self
+                .helper
+                .lock()
+                .map_err(|_| std::io::Error::other("helper link lock is poisoned"))?;
+            let (reply, _) = link
+                .request_with_descriptor(
+                    Request::MarkSocket {
+                        mark: TRANSPORT_MARK,
+                    },
+                    Some(fd),
+                )
+                .map_err(std::io::Error::other)?;
+            match reply.response {
+                Response::Ok => {}
+                other => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("helper rejected direct socket mark: {other:?}"),
+                    ));
+                }
+            }
+        }
         bind_socket_to_interface(fd, interface, address.is_ipv6())
     }
 }
@@ -426,6 +453,7 @@ pub(crate) struct LinuxSession {
     marker_activation: Option<MarkerActivation>,
     resolver_manager: Option<LinuxResolverManager<SystemResolverRunner>>,
     physical_interface: Option<String>,
+    direct_only: bool,
 }
 
 impl SessionPlatform for LinuxSession {
@@ -452,9 +480,10 @@ impl SessionPlatform for LinuxSession {
         }
     }
 
-    fn prepare(_args: &UpArgs, _options: &SessionOptions) -> Result<Self> {
+    fn prepare(_args: &UpArgs, options: &SessionOptions) -> Result<Self> {
         Ok(Self {
             physical_interface: default_route_interface().ok(),
+            direct_only: options.direct_only,
             ..Self::default()
         })
     }
@@ -463,7 +492,7 @@ impl SessionPlatform for LinuxSession {
         &mut self,
         _args: &UpArgs,
         _profile_dns: &PipelineConfig,
-        outbound: &OutboundConfig,
+        outbound: Option<&OutboundConfig>,
         runtime_state: &Arc<Runtime>,
         runtime_handle: &tokio::runtime::Handle,
         dns_timeout: Duration,
@@ -475,15 +504,24 @@ impl SessionPlatform for LinuxSession {
         let binder: Option<Arc<dyn LocalDnsBinder>> = Some(Arc::new(LinuxLocalDnsBinder {
             interface: self.physical_interface.clone(),
         }));
-        let upstream = Arc::new(SplitDnsUpstream::new(
-            outbound.clone(),
-            dns_timeout,
-            runtime_handle.clone(),
-            Arc::clone(runtime_state),
-            local_system_servers,
-            binder,
-            Some(TRANSPORT_MARK),
-        ));
+        let upstream = match outbound {
+            Some(outbound) => Arc::new(SplitDnsUpstream::new(
+                outbound.clone(),
+                dns_timeout,
+                runtime_handle.clone(),
+                Arc::clone(runtime_state),
+                local_system_servers,
+                binder,
+                Some(TRANSPORT_MARK),
+            )),
+            None => Arc::new(SplitDnsUpstream::new_direct(
+                dns_timeout,
+                Arc::clone(runtime_state),
+                local_system_servers,
+                binder,
+                Some(TRANSPORT_MARK),
+            )),
+        };
         Ok(SessionDns {
             upstream,
             direct_dns: Vec::new(),
@@ -568,6 +606,7 @@ impl SessionPlatform for LinuxSession {
         self.helper.as_ref().map(|helper| {
             Arc::new(LinuxDirectEgress {
                 helper: Arc::clone(helper),
+                direct_only: self.direct_only,
             }) as Arc<dyn DirectEgress>
         })
     }
@@ -656,6 +695,7 @@ fn up_profile(args: &UpArgs) -> Result<ExitCode> {
         windows_bypass_prefixes: Vec::new(),
         strict_route: true,
         stop: None,
+        direct_only: false,
     };
     match start_shared_session::<LinuxSession>(args, options) {
         Ok(tunnel) => {
@@ -703,6 +743,7 @@ fn up_probe_only(args: &UpArgs) -> Result<ExitCode> {
         windows_bypass_prefixes: Vec::new(),
         strict_route: true,
         stop: None,
+        direct_only: false,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)

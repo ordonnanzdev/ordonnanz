@@ -526,6 +526,8 @@ fn main() {
             let _ = pid;
         }
     }
+    #[cfg(target_os = "windows")]
+    supervisor.spawn_startup_watchdog();
     let alerts = notifications::Alerts::default();
     supervisor.auto_reconnect_after_reopen(alerts.clone());
     #[cfg(target_os = "macos")]

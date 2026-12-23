@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Windows installers now bundle executables linked with the static C runtime so helper
+  service registration works without a separate Visual C++ Redistributable installation.
+
+- Add **Optimizer only** connection mode on Windows, Linux and macOS: helper TUN
+  packet capture routes every flow directly with local DNS optimization and traffic
+  priority, without a VPN profile, server, or proxy.
+
+- Windows helper PowerShell commands now time out after 20 seconds. The desktop host
+  automatically restarts a managed core whose connection stays in the routes step longer
+  than its startup grace (scaled by Windows OS bypass prefixes) and reconnects the profile.
+
 - Fix Arch package metadata, Windows NSIS payload path resolution, and Linux candidate package validation.
 
 - Desktop release candidates also build a portable Linux AppImage alongside DEB and RPM

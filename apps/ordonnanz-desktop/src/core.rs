@@ -53,6 +53,82 @@ const TERMINATE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const DETACH_TIMEOUT: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod startup_watch {
+    use std::time::{Duration, Instant};
+
+    use ordonnanz_control::daemon::StatusResponse;
+
+    pub(super) const STARTUP_WATCH_INTERVAL: Duration = Duration::from_secs(2);
+    const ROUTES_STUCK_BASE_GRACE: Duration = Duration::from_secs(30);
+    const ROUTES_BYPASS_PREFIX_GRACE: Duration = Duration::from_secs(2);
+    const MAX_WATCHED_BYPASS_PREFIXES: usize = 128;
+    const AUTO_RECOVERY_WINDOW: Duration = Duration::from_secs(600);
+    const MAX_AUTO_RECOVERIES: usize = 2;
+
+    fn routes_startup_grace(bypass_prefixes: usize) -> Duration {
+        let prefixes =
+            u32::try_from(bypass_prefixes.min(MAX_WATCHED_BYPASS_PREFIXES)).unwrap_or(128);
+        ROUTES_STUCK_BASE_GRACE + ROUTES_BYPASS_PREFIX_GRACE.saturating_mul(prefixes)
+    }
+
+    pub(super) struct StuckRoutesWatch {
+        seen: Option<(Option<String>, Option<i64>, String)>,
+        since: Instant,
+        grace: Duration,
+        recoveries: Vec<Instant>,
+    }
+
+    impl StuckRoutesWatch {
+        pub(super) fn new() -> Self {
+            Self {
+                seen: None,
+                since: Instant::now(),
+                grace: ROUTES_STUCK_BASE_GRACE,
+                recoveries: Vec::new(),
+            }
+        }
+
+        pub(super) fn evaluate(
+            &mut self,
+            status: &StatusResponse,
+            bypass_prefixes: usize,
+            now: Instant,
+        ) -> Option<String> {
+            if status.state != "starting" || status.startup_stage.as_deref() != Some("routes") {
+                self.seen = None;
+                return None;
+            }
+            let signature = (
+                status.profile.clone(),
+                status.since,
+                status.startup_stage.clone().unwrap_or_default(),
+            );
+            if self.seen.as_ref() != Some(&signature) {
+                self.seen = Some(signature);
+                self.since = now;
+                self.grace = routes_startup_grace(bypass_prefixes);
+                return None;
+            }
+            if now.saturating_duration_since(self.since) < self.grace {
+                return None;
+            }
+            self.recoveries
+                .retain(|at| now.saturating_duration_since(*at) < AUTO_RECOVERY_WINDOW);
+            if self.recoveries.len() >= MAX_AUTO_RECOVERIES {
+                return None;
+            }
+            let profile = status
+                .profile
+                .clone()
+                .or_else(|| status.last_profile.clone())
+                .filter(|name| !name.is_empty())?;
+            self.recoveries.push(now);
+            self.seen = None;
+            Some(profile)
+        }
+    }
+}
 
 /// Result of ensuring the core daemon is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,25 +381,96 @@ impl CoreSupervisor {
     pub(crate) fn restart_for_recovery(&self) -> Result<(), &'static str> {
         {
             let mut state = self.state.lock().map_err(|_| "Core state unavailable")?;
-            let child = state
-                .child
-                .as_mut()
-                .ok_or("Restart the external core or reopen the app if it was left running in the background, then retry recovery.")?;
-            // EOF requests graceful shutdown. Retain the process handle so the
-            // fallback cannot signal a different process that reused its PID.
-            drop(child.stdin.take());
-            if !wait_for_core_exit(child)? {
-                child.kill().map_err(|_| "Cannot stop the app's core")?;
+            if let Some(child) = state.child.as_mut() {
+                // EOF requests graceful shutdown. Retain the process handle so the
+                // fallback cannot signal a different process that reused its PID.
+                drop(child.stdin.take());
                 if !wait_for_core_exit(child)? {
-                    return Err("The app's core did not exit. Retry recovery.");
+                    child.kill().map_err(|_| "Cannot stop the app's core")?;
+                    if !wait_for_core_exit(child)? {
+                        return Err("The app's core did not exit. Retry recovery.");
+                    }
                 }
+            } else if let Some(managed) = state.managed.as_ref() {
+                terminate_pid(managed.pid, &managed.binary);
+                let deadline = Instant::now() + TERMINATE_TIMEOUT;
+                while process_matches(managed.pid, &managed.binary) {
+                    if Instant::now() >= deadline {
+                        return Err("The app's core did not exit. Retry recovery.");
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            } else {
+                return Err(
+                    "Restart the external core or reopen the app if it was left running in the background, then retry recovery.",
+                );
             }
+        }
+        let _ = fs::remove_file(&self.pid_file);
+        if !daemon_ready(&self.socket) {
+            let _ = fs::remove_file(&self.socket);
         }
         match self.ensure() {
             CoreStart::Unavailable(_) => {
                 Err("Core restart failed. Reopen the app and check network settings.")
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Watch for a connection attempt that stalls while installing Windows tunnel state and
+    /// restart the managed core to release its helper connection.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn spawn_startup_watchdog(self: &std::sync::Arc<Self>) {
+        let supervisor = std::sync::Arc::clone(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("ordonnanz-startup-watchdog".to_string())
+            .spawn(move || {
+                let bridge = DesktopBridge::for_managed_core(supervisor.socket.clone());
+                let mut watch = startup_watch::StuckRoutesWatch::new();
+                loop {
+                    std::thread::sleep(startup_watch::STARTUP_WATCH_INTERVAL);
+                    let Ok(status) = bridge.status() else {
+                        continue;
+                    };
+                    let bypass_prefixes = if status.state == "starting"
+                        && status.startup_stage.as_deref() == Some("routes")
+                    {
+                        bridge
+                            .settings()
+                            .map(|response| {
+                                response
+                                    .settings
+                                    .connection
+                                    .windows_bypass_prefixes
+                                    .len()
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let Some(profile) =
+                        watch.evaluate(&status, bypass_prefixes, Instant::now())
+                    else {
+                        continue;
+                    };
+                    eprintln!(
+                        "ordonnanz-desktop: connection startup stalled in routes for profile `{profile}`; restarting the core automatically"
+                    );
+                    if let Err(error) = supervisor.restart_for_recovery() {
+                        eprintln!("ordonnanz-desktop: automatic core restart failed: {error}");
+                        continue;
+                    }
+                    if let Err(error) = bridge.up(Some(profile)) {
+                        eprintln!(
+                            "ordonnanz-desktop: automatic reconnect after core restart failed: {}",
+                            error.message
+                        );
+                    }
+                }
+            })
+        {
+            eprintln!("ordonnanz-desktop: startup watchdog failed: {error}");
         }
     }
 
@@ -1571,6 +1718,28 @@ mod unix_tests {
     }
 
     #[test]
+    fn recovery_restarts_an_attached_managed_core_from_its_pid_record() {
+        let (directory, socket) = temp_socket("attached-restart");
+        let sleeper = spawn_orphan_sleeper();
+        let binary = PathBuf::from("/bin/sleep");
+        let supervisor = CoreSupervisor::new(socket, Some(directory.join("missing-ordonnanzd")));
+        supervisor
+            .write_pid_record(sleeper, &binary)
+            .expect("pid record");
+        {
+            let mut state = supervisor.state.lock().expect("state lock");
+            state.managed = Some(ManagedCore {
+                pid: sleeper,
+                binary: binary.clone(),
+            });
+        }
+        let error = supervisor.restart_for_recovery().unwrap_err();
+        assert!(error.contains("restart failed"), "{error}");
+        assert!(!process_matches(sleeper, &binary));
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn auto_reconnect_reopens_only_when_enabled_with_pending_intent() {
         let (directory, socket) = temp_socket("reconnect");
         let mock = MockDaemon::start(
@@ -1640,6 +1809,7 @@ mod unix_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::startup_watch::StuckRoutesWatch;
     use super::*;
 
     #[test]
@@ -1693,6 +1863,89 @@ mod tests {
         };
         assert_eq!(
             reconnect_profile_on_reopen(None, &settings, Some(&unrelated)),
+            None
+        );
+    }
+
+    #[test]
+    fn stalled_routes_watch_recovers_after_grace_and_resets_on_stage_change() {
+        let start = Instant::now();
+        let routes = StatusResponse {
+            state: "starting".to_string(),
+            profile: Some("work".to_string()),
+            since: Some(100),
+            startup_stage: Some("routes".to_string()),
+            ..StatusResponse::default()
+        };
+        let mut watch = StuckRoutesWatch::new();
+        assert_eq!(watch.evaluate(&routes, 0, start), None);
+        assert_eq!(
+            watch.evaluate(&routes, 0, start + Duration::from_secs(29)),
+            None
+        );
+        assert_eq!(
+            watch.evaluate(&routes, 0, start + Duration::from_secs(31)),
+            Some("work".to_string())
+        );
+
+        assert_eq!(
+            watch.evaluate(&routes, 0, start + Duration::from_secs(32)),
+            None
+        );
+        assert_eq!(
+            watch.evaluate(&routes, 0, start + Duration::from_secs(64)),
+            Some("work".to_string())
+        );
+        assert_eq!(
+            watch.evaluate(&routes, 0, start + Duration::from_secs(65)),
+            None
+        );
+        assert_eq!(
+            watch.evaluate(&routes, 0, start + Duration::from_secs(97)),
+            None
+        );
+
+        let resolver = StatusResponse {
+            startup_stage: Some("resolver".to_string()),
+            ..routes
+        };
+        let mut resolver_watch = StuckRoutesWatch::new();
+        assert_eq!(resolver_watch.evaluate(&resolver, 0, start), None);
+        assert_eq!(
+            resolver_watch.evaluate(&resolver, 0, start + Duration::from_secs(600)),
+            None
+        );
+    }
+
+    #[test]
+    fn stalled_routes_watch_scales_grace_with_windows_bypass_prefixes() {
+        let start = Instant::now();
+        let routes = StatusResponse {
+            state: "starting".to_string(),
+            profile: Some("work".to_string()),
+            since: Some(100),
+            startup_stage: Some("routes".to_string()),
+            ..StatusResponse::default()
+        };
+        let mut watch = StuckRoutesWatch::new();
+        assert_eq!(watch.evaluate(&routes, 10, start), None);
+        assert_eq!(
+            watch.evaluate(&routes, 10, start + Duration::from_secs(49)),
+            None
+        );
+        assert_eq!(
+            watch.evaluate(&routes, 10, start + Duration::from_secs(51)),
+            Some("work".to_string())
+        );
+        let without_profile = StatusResponse {
+            profile: None,
+            last_profile: None,
+            ..routes
+        };
+        let mut orphan = StuckRoutesWatch::new();
+        assert_eq!(orphan.evaluate(&without_profile, 0, start), None);
+        assert_eq!(
+            orphan.evaluate(&without_profile, 0, start + Duration::from_secs(31)),
             None
         );
     }

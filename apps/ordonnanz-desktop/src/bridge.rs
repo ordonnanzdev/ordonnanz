@@ -613,7 +613,7 @@ impl DesktopBridge {
             }
             if matches!(
                 connection.mode.as_str(),
-                "tun" | "tun+system-proxy" | "tun+local-proxy"
+                "tun" | "tun+system-proxy" | "tun+local-proxy" | "optimizer"
             ) {
                 let current = self.run_with(cancel, |client| client.status())?;
                 if matches!(current.state.as_str(), "active" | "starting")

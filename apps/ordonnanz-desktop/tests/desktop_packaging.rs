@@ -707,6 +707,31 @@ fn windows_installers_resolve_the_helper_owner_before_stopping_the_previous_inst
 }
 
 #[test]
+fn windows_builds_link_a_static_c_runtime() {
+    let root = workspace_root();
+    for (path, expected) in [
+        (
+            ".github/workflows/desktop-release.yml",
+            "RUSTFLAGS: -C target-feature=+crt-static",
+        ),
+        (
+            ".github/workflows/prepare.yml",
+            "RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}",
+        ),
+        (
+            ".github/workflows/ci.yml",
+            "RUSTFLAGS: ${{ runner.os == 'Windows' && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}",
+        ),
+    ] {
+        let workflow = std::fs::read_to_string(root.join(path)).expect("workflow");
+        assert!(
+            workflow.contains(expected),
+            "{path} must build Windows executables without a VC runtime DLL dependency"
+        );
+    }
+}
+
+#[test]
 fn windows_packaging_files_contain_no_personal_paths_or_secrets() {
     let root = workspace_root();
     let files = [

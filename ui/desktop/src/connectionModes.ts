@@ -37,6 +37,15 @@ export const CONNECTION_MODE_OPTIONS: ConnectionModeOption[] = [
     usesOsProxy: false,
   },
   {
+    id: "optimizer",
+    label: "Optimizer only",
+    description:
+      "No VPN profile or server: every flow routes directly while device-wide DNS optimization and packet priority stay active.",
+    usesTun: true,
+    usesLocalProxy: false,
+    usesOsProxy: false,
+  },
+  {
     id: "native",
     label: "Native macOS VPN profile (TUN)",
     description:
@@ -117,6 +126,18 @@ export const connectionModeCapabilityIssue = (
   capabilities: CapabilityView[],
 ): string | null => {
   const option = connectionModeOption(id);
+  if (option.id === "optimizer") {
+    const optimizer = capabilities.find((capability) => capability.key === "connection.optimizer");
+    if (optimizer && !optimizer.supported) {
+      return `Optimizer only ${modeCapabilityProblemSuffix} ${optimizer.detail}`;
+    }
+    if (!optimizer) {
+      const tun = capabilities.find((capability) => capability.key === "connection.tun");
+      if (tun && !tun.supported) {
+        return `Optimizer only ${modeCapabilityProblemSuffix} ${tun.detail}`;
+      }
+    }
+  }
   if (option.id === "native") {
     const nativeVpn = capabilities.find((capability) => capability.key === "connection.native_vpn");
     if (!nativeVpn) {

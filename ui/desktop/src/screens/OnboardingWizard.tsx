@@ -524,11 +524,13 @@ export const OnboardingWizard = ({
               <div>
                 <dt>Profiles</dt>
                 <dd>
-                  {validProfiles.length > 0
-                    ? `${validProfiles.length} valid profile${
-                        validProfiles.length === 1 ? " is" : "s are"
-                      } ready. Pick one on Connection.`
-                    : "No valid profile yet. Add or import one on Profiles before connecting."}
+                  {selectedMode === "optimizer"
+                    ? "Optimizer only needs no VPN profile or server. Add one only if you also want a VPN connection."
+                    : validProfiles.length > 0
+                      ? `${validProfiles.length} valid profile${
+                          validProfiles.length === 1 ? " is" : "s are"
+                        } ready. Pick one on Connection.`
+                      : "No valid profile yet. Add or import one on Profiles before connecting."}
                 </dd>
               </div>
             </dl>

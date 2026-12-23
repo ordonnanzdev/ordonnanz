@@ -261,6 +261,26 @@ describe("connection control and status experience", () => {
     expect(html).toContain('disabled=""');
   });
 
+  it("allows Optimizer only to connect without any VPN profile", () => {
+    const html = render({
+      initialStatus: idle,
+      initialProfiles: [],
+      initialMode: "optimizer",
+      initialCapabilities: [
+        { key: "connection.tun", supported: true, detail: "TUN ready" },
+        { key: "connection.optimizer", supported: true, detail: "Optimizer ready" },
+      ],
+      initialProxy: {
+        running: false, mode: "optimizer", bind: null, port: null,
+        protocols: ["http", "socks5"], detail: "not running",
+      },
+    });
+    expect(html).toContain("Optimizer only");
+    expect(html).toContain("Optimizer only routes directly and needs no VPN profile or server.");
+    expect(html).toContain("Optimizer only needs no VPN profile.");
+    expect(html).toMatch(/<button[^>]*data-shortcut="connection\.power"[^>]*><span>Connect<\/span>/);
+  });
+
   it("renders error and empty-profile states honestly", () => {
     const errorHtml = render({
       initialStatus: { ...idle, state: "error", last_exit_reason: "not connected; failing invariants: [LI-11]; torn down" },

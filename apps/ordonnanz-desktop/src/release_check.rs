@@ -285,7 +285,13 @@ async fn release_route(
                 let bind = bridge.update_proxy().map_err(|_| CHECK_FAILED)?;
                 match bind {
                     Some(bind) => Some(local_proxy(&bind).ok_or(CHECK_FAILED)?),
-                    None if matches!(settings.connection.mode.as_str(), "tun" | "native") => None,
+                    None if matches!(
+                        settings.connection.mode.as_str(),
+                        "tun" | "native" | "optimizer"
+                    ) =>
+                    {
+                        None
+                    }
                     None => return Err(CHECK_FAILED),
                 }
             }

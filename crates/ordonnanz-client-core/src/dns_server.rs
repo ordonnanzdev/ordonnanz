@@ -997,7 +997,7 @@ pub trait LocalDnsBinder: Send + Sync {
 /// detour follows the destination's routing decision. Local queries use the
 /// system resolver servers captured before DNS capture was installed.
 pub struct SplitDnsUpstream {
-    tunnel: OutboundDnsUpstream,
+    tunnel: Option<OutboundDnsUpstream>,
     local_servers: Vec<SocketAddr>,
     timeout: Duration,
     runtime: Arc<crate::snapshot::Runtime>,
@@ -1017,7 +1017,25 @@ impl SplitDnsUpstream {
         mark: Option<u32>,
     ) -> Self {
         Self {
-            tunnel: OutboundDnsUpstream::new(config, timeout, handle),
+            tunnel: Some(OutboundDnsUpstream::new(config, timeout, handle)),
+            local_servers,
+            timeout,
+            runtime,
+            binder,
+            mark,
+        }
+    }
+
+    /// Build a direct-only upstream with no tunnel connector (Optimizer-only mode).
+    pub fn new_direct(
+        timeout: Duration,
+        runtime: Arc<crate::snapshot::Runtime>,
+        local_servers: Vec<SocketAddr>,
+        binder: Option<Arc<dyn LocalDnsBinder>>,
+        mark: Option<u32>,
+    ) -> Self {
+        Self {
+            tunnel: None,
             local_servers,
             timeout,
             runtime,
@@ -1055,7 +1073,7 @@ impl SplitDnsUpstream {
                     && !snapshot.balancers().any(|(name, _)| name == tag) =>
             {
                 if route == "direct" {
-                    return Ok(self.tunnel.config.clone());
+                    return self.fallback_connector();
                 }
                 route
             }
@@ -1076,11 +1094,22 @@ impl SplitDnsUpstream {
             ));
         }
         if snapshot.outbound_count() == 0 {
-            return Ok(self.tunnel.config.clone());
+            return self.fallback_connector();
         }
         snapshot.outbound(target).cloned().ok_or_else(|| {
             DnsError::Upstream("DNS route has no configured outbound connector".to_string())
         })
+    }
+
+    fn fallback_connector(&self) -> Result<crate::connector::OutboundConfig, DnsError> {
+        self.tunnel
+            .as_ref()
+            .map(|tunnel| tunnel.config.clone())
+            .ok_or_else(|| {
+                DnsError::Upstream(
+                    "a tunneled DNS resolver requires an active VPN connection".to_string(),
+                )
+            })
     }
 
     fn query_local(
@@ -1156,8 +1185,13 @@ impl SplitDnsUpstream {
                 DnsError::Upstream("no local DNS server returned an answer".to_string())
             }));
         }
+        let tunnel = self.tunnel.as_ref().ok_or_else(|| {
+            DnsError::Upstream(
+                "a tunneled DNS resolver requires an active VPN connection".to_string(),
+            )
+        })?;
         let connector = self.connector_for(snapshot, server, &route)?;
-        self.tunnel.query_with_config(server, question, connector)
+        tunnel.query_with_config(server, question, connector)
     }
 }
 
@@ -1182,7 +1216,14 @@ impl Upstream for SplitDnsUpstream {
     }
 
     fn bootstrap(&self, host: &str) -> Result<Vec<IpAddr>, DnsError> {
-        self.tunnel.bootstrap(host)
+        self.tunnel.as_ref().map_or_else(
+            || {
+                Err(DnsError::Upstream(
+                    "tunneled DNS bootstrap is unavailable without a VPN connection".to_string(),
+                ))
+            },
+            |tunnel| tunnel.bootstrap(host),
+        )
     }
 }
 

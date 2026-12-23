@@ -192,6 +192,53 @@ fn apply_route_overlay(config: &mut RootConfig, overlay: &RouteConfig) {
     config.route = route;
 }
 
+/// Build the direct-only router and optimized local DNS pipeline for Optimizer-only mode.
+///
+/// No VPN outbound is registered: the router's final is `direct`, so every TCP and UDP flow
+/// takes the direct egress path while the DNS pipeline still measures, caches and splits
+/// physical resolvers. The remote DNS preference is ignored because there is no tunnel path;
+/// the default `system` local preference maps to Automatic so physical resolvers are ranked.
+///
+/// # Errors
+///
+/// Returns an error when the DNS preset is invalid or the router cannot compile.
+pub fn optimizer_runtime_parts(
+    dns_preferences: &DnsPreferences,
+) -> Result<(ordonnanz_route::Router, PipelineConfig)> {
+    let config = RootConfig {
+        config_version: ordonnanz_config::SUPPORTED_CONFIG_VERSION,
+        log: Default::default(),
+        dns: Default::default(),
+        inbounds: Vec::new(),
+        outbounds: Vec::new(),
+        route: Default::default(),
+        security: None,
+        extensions: Default::default(),
+    };
+    let mut preferences = dns_preferences.clone();
+    if preferences.local == DnsPreferences::default().local {
+        preferences.local = "auto".to_string();
+    }
+    preferences.remote = "auto".to_string();
+    let mut pipeline = build_dns_pipeline(&config, true, false, &preferences)?;
+    pipeline.servers.retain(|server| {
+        server
+            .detour
+            .as_deref()
+            .is_none_or(|tag| tag == DIRECT_OUTBOUND)
+    });
+    pipeline.options.automatic_remote.clear();
+    if pipeline
+        .final_server
+        .as_deref()
+        .is_some_and(|tag| !pipeline.servers.iter().any(|server| server.tag == tag))
+    {
+        pipeline.final_server = pipeline.servers.first().map(|server| server.tag.clone());
+    }
+    let router = ordonnanz_route::Router::compile(&[], DIRECT_OUTBOUND)?;
+    Ok((router, pipeline))
+}
+
 #[cfg(test)]
 pub(crate) fn build_profile(config: &RootConfig, mark: Option<u32>) -> Result<DaemonProfile> {
     build_profile_with_catalog(config, mark, None, &DnsPreferences::default())
@@ -1380,6 +1427,71 @@ mod tests {
             .expect("reserved local server");
         assert_eq!(local.address, "local");
         assert_eq!(local.detour.as_deref(), Some("direct"));
+    }
+
+    #[test]
+    fn optimizer_runtime_parts_use_direct_router_and_local_dns_optimization() {
+        let preferences = DnsPreferences {
+            remote: "cloudflare-doh".to_string(),
+            local: "system".to_string(),
+        };
+        let (router, dns) = optimizer_runtime_parts(&preferences).expect("optimizer parts");
+        let runtime = ordonnanz_client_core::Runtime::new(
+            router,
+            ordonnanz_dns::Pipeline::new(dns.clone()).expect("dns"),
+        );
+        let decision = runtime.snapshot().route(&ordonnanz_route::Query::domain(
+            "otherwise-proxied.example",
+            443,
+            ordonnanz_route::Network::Tcp,
+        ));
+        assert_eq!(decision.outbound, DIRECT_OUTBOUND);
+        assert!(
+            dns.servers
+                .iter()
+                .all(|server| matches!(server.detour.as_deref(), None | Some(DIRECT_OUTBOUND))),
+            "optimizer DNS must stay on the direct path: {:?}",
+            dns.servers
+        );
+        assert!(dns.options.automatic_remote.is_empty());
+        assert!(dns.options.automatic_local.iter().any(|tag| tag == "local"));
+        assert!(
+            dns.options
+                .automatic_local
+                .iter()
+                .any(|tag| tag == "auto-local-cloudflare")
+        );
+        let local = dns
+            .servers
+            .iter()
+            .find(|server| server.tag == "local")
+            .expect("local slot");
+        assert_eq!(local.address, "local");
+        assert_eq!(local.detour.as_deref(), Some(DIRECT_OUTBOUND));
+        assert!(
+            !dns.servers
+                .iter()
+                .any(|server| server.tag == "remote-selected")
+        );
+
+        let explicit = DnsPreferences {
+            remote: "quad9-doh".to_string(),
+            local: "udp://9.9.9.9:53".to_string(),
+        };
+        let (_, dns) = optimizer_runtime_parts(&explicit).expect("explicit local optimizer DNS");
+        let local = dns
+            .servers
+            .iter()
+            .find(|server| server.tag == "local")
+            .expect("explicit local slot");
+        assert_eq!(local.address, "udp://9.9.9.9:53");
+        assert_eq!(local.detour.as_deref(), Some(DIRECT_OUTBOUND));
+        assert!(dns.options.automatic_local.is_empty());
+        assert!(
+            !dns.servers
+                .iter()
+                .any(|server| server.tag == "remote-selected")
+        );
     }
 
     #[test]

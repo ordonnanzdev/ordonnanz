@@ -27,6 +27,7 @@ use ordonnanz_client_core::probes::{
 use ordonnanz_client_core::tun::TunDevice;
 use ordonnanz_client_core::{FlowObserver, Runtime, RuntimeSnapshot, evaluate};
 use ordonnanz_config::RouteConfig;
+use ordonnanz_core::{Host, Target};
 use ordonnanz_dns::{DnsPreferences, PipelineConfig};
 use tokio::task::JoinHandle;
 
@@ -77,6 +78,8 @@ pub(crate) struct PreparedSession {
     pub(crate) outbound_tag: String,
     /// DNS policy compiled from the same profile.
     pub(crate) dns: PipelineConfig,
+    /// Optimizer-only session: no VPN outbound, no transport endpoint, all flows direct.
+    pub(crate) direct_only: bool,
 }
 
 /// Options passed by a platform wrapper into the shared session orchestration.
@@ -103,6 +106,8 @@ pub(crate) struct SessionOptions {
     pub(crate) strict_route: bool,
     /// The control backend signals a stop. Standalone probe runs have no sender.
     pub(crate) stop: Option<tokio::sync::watch::Receiver<()>>,
+    /// Optimizer-only session prepared by the daemon (direct routing, no VPN endpoint).
+    pub(crate) direct_only: bool,
 }
 
 /// DNS upstream and direct-DNS permit targets supplied by a platform adapter.
@@ -196,7 +201,7 @@ pub(crate) trait SessionPlatform: Sized + Send + 'static {
         &mut self,
         args: &UpArgs,
         profile_dns: &PipelineConfig,
-        outbound: &OutboundConfig,
+        outbound: Option<&OutboundConfig>,
         runtime_state: &Arc<Runtime>,
         runtime_handle: &tokio::runtime::Handle,
         dns_timeout: Duration,
@@ -291,7 +296,7 @@ pub(crate) struct RunningTunnel<P: SessionPlatform> {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     flow_failure: Arc<Mutex<Option<String>>>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    permit_server: SocketAddr,
+    permit_server: Option<SocketAddr>,
     #[cfg(target_os = "macos")]
     startup_dns_warning: Arc<Mutex<Option<ordonnanz_control::daemon::StartupDnsWarning>>>,
     #[cfg(target_os = "macos")]
@@ -351,7 +356,7 @@ impl<P: SessionPlatform> RunningTunnel<P> {
 
     /// The permitted server endpoint used for the periodic reachability probe.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn permit_server(&self) -> SocketAddr {
+    pub(crate) fn permit_server(&self) -> Option<SocketAddr> {
         self.permit_server
     }
 
@@ -421,10 +426,21 @@ pub(crate) fn start_session<P: SessionPlatform>(
     args: &UpArgs,
     mut options: SessionOptions,
 ) -> Result<RunningTunnel<P>> {
-    let path = args
-        .profile
-        .clone()
-        .context("serve tunnel mode requires a profile file")?;
+    let direct_only = options
+        .prepared
+        .as_ref()
+        .is_some_and(|session| session.direct_only)
+        || options.direct_only;
+    options.direct_only = direct_only;
+    let path = if direct_only {
+        None
+    } else {
+        Some(
+            args.profile
+                .clone()
+                .context("serve tunnel mode requires a profile file")?,
+        )
+    };
     #[cfg(target_os = "macos")]
     let report_dns_health = options.prepared.is_some();
     let PreparedSession {
@@ -439,9 +455,13 @@ pub(crate) fn start_session<P: SessionPlatform>(
         outbound_tag,
         dns,
         runtime: runtime_state,
+        direct_only: prepared_direct_only,
     } = match options.prepared.take() {
         Some(session) => session,
         None => {
+            let path = path
+                .as_ref()
+                .context("serve tunnel mode requires a profile file")?;
             let DaemonProfile {
                 outbound_tag,
                 outbounds,
@@ -451,7 +471,7 @@ pub(crate) fn start_session<P: SessionPlatform>(
                 router,
                 ..
             } = load_profile_with_options_and_dns(
-                &path,
+                path,
                 P::profile_mark(),
                 options.route_overlay.as_ref(),
                 options.rule_sets_dir.as_deref(),
@@ -478,106 +498,114 @@ pub(crate) fn start_session<P: SessionPlatform>(
                 runtime,
                 outbound_tag,
                 dns,
+                direct_only: false,
             }
         }
     };
+    let direct_only = direct_only || prepared_direct_only;
     let snapshot = runtime_state.snapshot();
-    if !cfg!(any(target_os = "linux", target_os = "macos"))
+    if !direct_only
+        && !cfg!(any(target_os = "linux", target_os = "macos"))
         && (snapshot.outbound_count() > 1
             || snapshot.has_balancers()
             || snapshot.observatory().is_some())
     {
         bail!("this tunnel driver cannot activate the profile's outbound routing");
     }
-    progress("server");
-    let resolve_endpoints = |resolve: &mut dyn FnMut(&OutboundConfig) -> Result<SocketAddr>| {
-        TunnelEndpoints::resolve(&snapshot, &outbound_tag, args.server.as_deref(), resolve)
-    };
-    #[cfg(target_os = "linux")]
-    let resolve_current = || {
-        if options.kill_switch {
-            if let Some(previous) = &reconnect_endpoints {
-                resolve_endpoints(&mut |config| {
-                    previous
-                        .get(&(config.server().to_owned(), config.port()))
-                        .copied()
-                        .context("The saved VPN endpoint is unavailable")
-                })
-            } else {
-                let needs_dns = snapshot.outbounds().any(|(_, config)| {
-                    config
-                        .server()
-                        .trim()
-                        .trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_err()
-                });
-                crate::driver::with_guarded_endpoint_dns(args, needs_dns, |resolvers| {
-                    resolve_endpoints(&mut |config| {
-                        crate::driver::resolve_guarded_endpoint(
-                            config,
-                            resolvers,
-                            options.stop.as_ref(),
-                        )
-                    })
-                })
-            }
-        } else {
-            resolve_endpoints(&mut resolve_outbound_server)
-        }
-    };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let resolve_current = || {
-        if options.kill_switch {
-            if let Some(previous) = &reconnect_endpoints {
-                resolve_endpoints(&mut |config| {
-                    previous
-                        .get(&(config.server().to_owned(), config.port()))
-                        .copied()
-                        .context("The saved VPN endpoint is unavailable")
-                })
-            } else {
-                #[cfg(target_os = "macos")]
-                use crate::driver_macos::with_guarded_endpoint_dns;
-                #[cfg(target_os = "windows")]
-                use crate::driver_windows::with_guarded_endpoint_dns;
-                with_guarded_endpoint_dns(args, resolve_endpoints, options.stop.as_ref())
-            }
-        } else {
-            resolve_endpoints(&mut resolve_outbound_server)
-        }
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let resolve_current = || resolve_endpoints(&mut resolve_outbound_server);
-    let endpoints = if let Some(resolved) = &switch_endpoints {
-        resolve_endpoints(&mut |config| {
-            resolved
-                .get(&(config.server().to_owned(), config.port()))
-                .copied()
-                .context("The protected switch has no address for this server")
-        })
+    let (permit_server, permits, outbound) = if direct_only {
+        (None, BTreeSet::new(), None)
     } else {
-        resolve_current()
-    };
-    let endpoints = endpoints.map_err(|error| {
-        if automatic_reconnect && error.is::<std::io::Error>() {
-            return ReconnectNetworkPending::EndpointDns.into();
+        progress("server");
+        let resolve_endpoints = |resolve: &mut dyn FnMut(&OutboundConfig) -> Result<SocketAddr>| {
+            TunnelEndpoints::resolve(&snapshot, &outbound_tag, args.server.as_deref(), resolve)
+        };
+        #[cfg(target_os = "linux")]
+        let resolve_current = || {
+            if options.kill_switch {
+                if let Some(previous) = &reconnect_endpoints {
+                    resolve_endpoints(&mut |config| {
+                        previous
+                            .get(&(config.server().to_owned(), config.port()))
+                            .copied()
+                            .context("The saved VPN endpoint is unavailable")
+                    })
+                } else {
+                    let needs_dns = snapshot.outbounds().any(|(_, config)| {
+                        config
+                            .server()
+                            .trim()
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_err()
+                    });
+                    crate::driver::with_guarded_endpoint_dns(args, needs_dns, |resolvers| {
+                        resolve_endpoints(&mut |config| {
+                            crate::driver::resolve_guarded_endpoint(
+                                config,
+                                resolvers,
+                                options.stop.as_ref(),
+                            )
+                        })
+                    })
+                }
+            } else {
+                resolve_endpoints(&mut resolve_outbound_server)
+            }
+        };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let resolve_current = || {
+            if options.kill_switch {
+                if let Some(previous) = &reconnect_endpoints {
+                    resolve_endpoints(&mut |config| {
+                        previous
+                            .get(&(config.server().to_owned(), config.port()))
+                            .copied()
+                            .context("The saved VPN endpoint is unavailable")
+                    })
+                } else {
+                    #[cfg(target_os = "macos")]
+                    use crate::driver_macos::with_guarded_endpoint_dns;
+                    #[cfg(target_os = "windows")]
+                    use crate::driver_windows::with_guarded_endpoint_dns;
+                    with_guarded_endpoint_dns(args, resolve_endpoints, options.stop.as_ref())
+                }
+            } else {
+                resolve_endpoints(&mut resolve_outbound_server)
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let resolve_current = || resolve_endpoints(&mut resolve_outbound_server);
+        let endpoints = if let Some(resolved) = &switch_endpoints {
+            resolve_endpoints(&mut |config| {
+                resolved
+                    .get(&(config.server().to_owned(), config.port()))
+                    .copied()
+                    .context("The protected switch has no address for this server")
+            })
+        } else {
+            resolve_current()
+        };
+        let endpoints = endpoints.map_err(|error| {
+            if automatic_reconnect && error.is::<std::io::Error>() {
+                return ReconnectNetworkPending::EndpointDns.into();
+            }
+            error
+        })?;
+        let permit_server = endpoints
+            .addresses
+            .get(outbound_tag.as_str())
+            .copied()
+            .context("primary transport has no prepared endpoint")?;
+        if !runtime_state.pin_transport_outbounds(&endpoints.addresses, P::profile_mark()) {
+            bail!("transport endpoint plan does not match the initial profile");
         }
-        error
-    })?;
-    let permit_server = endpoints
-        .addresses
-        .get(outbound_tag.as_str())
-        .copied()
-        .context("primary transport has no prepared endpoint")?;
-    if !runtime_state.pin_transport_outbounds(&endpoints.addresses, P::profile_mark()) {
-        bail!("transport endpoint plan does not match the initial profile");
-    }
-    let outbound = runtime_state
-        .snapshot()
-        .outbound(&outbound_tag)
-        .context("primary transport is missing from the profile")?
-        .clone();
+        let outbound = runtime_state
+            .snapshot()
+            .outbound(&outbound_tag)
+            .context("primary transport is missing from the profile")?
+            .clone();
+        (Some(permit_server), endpoints.permits(), Some(outbound))
+    };
     let mut platform = P::prepare(args, &options)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -597,8 +625,12 @@ pub(crate) fn start_session<P: SessionPlatform>(
         automatic_reconnect && (options.kill_switch || switch_endpoints.is_some());
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let guarded_reconnect = false;
-    if automatic_reconnect && !guarded_reconnect {
+    if !direct_only && automatic_reconnect && !guarded_reconnect {
         progress("server");
+        let outbound = outbound
+            .as_ref()
+            .context("primary transport is missing from the profile")?;
+        let permit_server = permit_server.context("primary transport has no prepared endpoint")?;
         let mut physical = outbound.clone();
         physical.set_mark(None);
         let endpoint = check_transport_endpoint(
@@ -616,7 +648,7 @@ pub(crate) fn start_session<P: SessionPlatform>(
     let session_dns = match platform.prepare_dns(
         args,
         &dns,
-        &outbound,
+        outbound.as_ref(),
         &runtime_state,
         runtime.handle(),
         dns_timeout,
@@ -660,12 +692,17 @@ pub(crate) fn start_session<P: SessionPlatform>(
     drop(entered);
     let redirect_port = resolver.port();
     progress("routes");
+    let direct_dns = if direct_only {
+        &[][..]
+    } else {
+        session_dns.direct_dns.as_slice()
+    };
     let tun = match platform.connect_with_transport_permits(
         args,
         &options,
-        &endpoints.permits(),
+        &permits,
         Some(redirect_port),
-        &session_dns.direct_dns,
+        direct_dns,
     ) {
         Ok(tun) => tun,
         Err(error) => {
@@ -700,15 +737,18 @@ pub(crate) fn start_session<P: SessionPlatform>(
         direct_egress.clone(),
     ));
     let (mut flow_task, watcher) = runtime.block_on(async {
-        let watcher = spawn_profile_watcher_with_options(
-            Arc::clone(&runtime_state),
-            path.clone(),
-            watcher_mark,
-            Duration::from_millis(250),
-            watcher_overlay,
-            watcher_rule_sets,
-            watcher_dns_preferences,
-        );
+        let watcher = match path.clone() {
+            Some(path) => spawn_profile_watcher_with_options(
+                Arc::clone(&runtime_state),
+                path,
+                watcher_mark,
+                Duration::from_millis(250),
+                watcher_overlay,
+                watcher_rule_sets,
+                watcher_dns_preferences,
+            ),
+            None => tokio::spawn(async { std::future::pending::<()>().await }),
+        };
         let worker = routes.clone();
         // The coordinator must retain only the routing template. Holding a second
         // reference to the initial worker here would prevent retirement forever.
@@ -723,7 +763,10 @@ pub(crate) fn start_session<P: SessionPlatform>(
             .ok()
             .map(|path| (path, env!("CARGO_PKG_VERSION").to_owned()));
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if let (Some(canary), Some((executable, version))) = (args.probe_canary, candidate) {
+        if !direct_only
+            && let (Some(canary), Some((executable, version)), Some(outbound)) =
+                (args.probe_canary, candidate, outbound.as_ref())
+        {
             update = Some(crate::update_worker::Coordinator::new(
                 dialer.clone(),
                 worker,
@@ -774,32 +817,46 @@ pub(crate) fn start_session<P: SessionPlatform>(
     ));
     let probe_mode = P::probe_mode();
     let checks = async {
+        if direct_only {
+            progress("probes");
+            check_optimizer_ready(
+                &routes,
+                redirect_port,
+                &args.canary_domain,
+                args.probe_canary,
+                dns_timeout,
+            )
+            .await?;
+            return Ok(ProbeEvidence::default());
+        }
+        let permit_server = permit_server.context("primary transport has no prepared endpoint")?;
+        let outbound = outbound
+            .as_ref()
+            .context("primary transport is missing from the profile")?;
         if guarded_reconnect {
             progress("server");
-            check_transport_endpoint(permit_server, Some(&outbound), dns_timeout)
+            check_transport_endpoint(permit_server, Some(outbound), dns_timeout)
                 .await
                 .map_err(|_| ReconnectNetworkPending::EndpointTransport)?;
         }
         match probe_mode {
             SessionProbeMode::CollectAndStrict { use_local_dns } => {
                 progress("probes");
-                Ok(collect_probes(
-                    args,
-                    Some(&outbound),
-                    use_local_dns.then_some(redirect_port),
+                Ok(
+                    collect_probes(args, Some(outbound), use_local_dns.then_some(redirect_port))
+                        .await,
                 )
-                .await)
             }
             SessionProbeMode::CheckResolver => {
                 progress("readiness");
                 #[cfg(target_os = "macos")]
                 if report_dns_health {
-                    check_transport_endpoint(permit_server, Some(&outbound), dns_timeout).await?;
+                    check_transport_endpoint(permit_server, Some(outbound), dns_timeout).await?;
                     return Ok(ProbeEvidence::default());
                 }
                 check_tun_ready(
                     permit_server,
-                    Some(&outbound),
+                    Some(outbound),
                     redirect_port,
                     &args.canary_domain,
                     dns_timeout,
@@ -817,6 +874,12 @@ pub(crate) fn start_session<P: SessionPlatform>(
         ))
         .unwrap_or_else(|| Err(anyhow::anyhow!("Connection cancelled")))
         .and_then(|evidence| {
+            if direct_only {
+                progress("invariants");
+                return check_handoff(&flow_task, options.stop.as_ref());
+            }
+            let permit_server =
+                permit_server.context("primary transport has no prepared endpoint")?;
             progress("invariants");
             let proxy_override = platform.proxy_override(options.report_proxy_readback);
             let state = session_state(&mut platform, args, permit_server, evidence, proxy_override);
@@ -854,16 +917,28 @@ pub(crate) fn start_session<P: SessionPlatform>(
         cleanup.context(TunnelCleanupPending)?;
         return Err(error);
     }
+    let vpn_upstream: Option<Arc<dyn ordonnanz_dns::Upstream + Send + Sync>> =
+        outbound.as_ref().map(|config| {
+            Arc::new(OutboundDnsUpstream::new(
+                config.clone(),
+                dns_timeout,
+                runtime.handle().clone(),
+            )) as Arc<dyn ordonnanz_dns::Upstream + Send + Sync>
+        });
+    let country_egress = if direct_only {
+        direct_egress
+    } else {
+        direct_egress.filter(|_| options.dns_preferences.local == "auto" && !options.kill_switch)
+    };
+    let require_hybrid = outbound
+        .as_ref()
+        .is_some_and(OutboundConfig::requires_hybrid_key_exchange);
     let dns_selection_task = runtime.spawn(measure_automatic_dns(
         Arc::clone(&runtime_state),
         Arc::clone(&control_upstream),
-        Arc::new(OutboundDnsUpstream::new(
-            outbound.clone(),
-            dns_timeout,
-            runtime.handle().clone(),
-        )),
-        direct_egress.filter(|_| options.dns_preferences.local == "auto" && !options.kill_switch),
-        outbound.requires_hybrid_key_exchange(),
+        vpn_upstream,
+        country_egress,
+        require_hybrid,
     ));
     #[cfg(target_os = "macos")]
     let startup_dns_warning = Arc::new(Mutex::new(None));
@@ -913,7 +988,7 @@ pub(crate) fn start_session<P: SessionPlatform>(
 async fn measure_automatic_dns(
     runtime: Arc<Runtime>,
     local_upstream: Arc<dyn ordonnanz_dns::Upstream + Send + Sync>,
-    vpn_upstream: Arc<dyn ordonnanz_dns::Upstream + Send + Sync>,
+    vpn_upstream: Option<Arc<dyn ordonnanz_dns::Upstream + Send + Sync>>,
     country_egress: Option<Arc<dyn DirectEgress>>,
     require_hybrid: bool,
 ) {
@@ -924,16 +999,18 @@ async fn measure_automatic_dns(
         let mut probes = tokio::task::JoinSet::new();
         // Measure the connected VPN even if the profile routes or rejects the test name
         // differently. The pinned outbound used here belongs to this TUN session.
-        for server in pipeline.automatic_servers(None).filter(|server| {
-            ordonnanz_dns::server_path_label(server, ordonnanz_dns::RouteDisposition::Proxy)
-                == "tunnel"
-        }) {
-            spawn_dns_probe(
-                &mut probes,
-                server.clone(),
-                Arc::clone(&vpn_upstream),
-                generation,
-            );
+        if let Some(vpn_upstream) = &vpn_upstream {
+            for server in pipeline.automatic_servers(None).filter(|server| {
+                ordonnanz_dns::server_path_label(server, ordonnanz_dns::RouteDisposition::Proxy)
+                    == "tunnel"
+            }) {
+                spawn_dns_probe(
+                    &mut probes,
+                    server.clone(),
+                    Arc::clone(vpn_upstream),
+                    generation,
+                );
+            }
         }
 
         let country = match country_egress
@@ -1339,6 +1416,64 @@ async fn check_tun_ready(
             server.await
         }
     }
+}
+
+async fn check_optimizer_ready(
+    routes: &RoutedFlowDialer,
+    port: u16,
+    domain: &str,
+    canary: Option<SocketAddr>,
+    timeout: Duration,
+) -> Result<()> {
+    use ordonnanz_client_core::netstack::FlowDialer as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let deadline = timeout.saturating_mul(2) + Duration::from_secs(1);
+    let dns = async {
+        check_local_dns(port, domain, deadline)
+            .await
+            .context("Optimizer DNS check failed. Check the local resolver or increase its timeout")
+    };
+    let direct = async {
+        let Some(server) = canary else {
+            return Ok(());
+        };
+        let host = match server.ip() {
+            IpAddr::V4(address) => Host::Ipv4(address),
+            IpAddr::V6(address) => Host::Ipv6(address),
+            #[allow(unreachable_patterns)]
+            _ => bail!("unsupported canary address"),
+        };
+        let target = Target::new(host, server.port());
+        let mut payload = [0x5A_u8; 1400];
+        payload[1399] = b'\n';
+        let mut stream = tokio::time::timeout(timeout, routes.dial(target))
+            .await
+            .map_err(|_| anyhow::anyhow!("Optimizer direct connection timed out"))?
+            .map_err(|error| anyhow::anyhow!("Optimizer direct connection failed: {error}"))?;
+        stream
+            .write_all(&payload)
+            .await
+            .context("Optimizer direct probe write failed")?;
+        stream
+            .shutdown()
+            .await
+            .context("Optimizer direct probe shutdown failed")?;
+        let mut echoed = vec![0_u8; payload.len()];
+        tokio::time::timeout(timeout, stream.read_exact(&mut echoed))
+            .await
+            .map_err(|_| anyhow::anyhow!("Optimizer direct echo timed out"))?
+            .context("Optimizer direct probe read failed")?;
+        if echoed != payload {
+            bail!("Optimizer direct echo did not match the probe payload");
+        }
+        Ok(())
+    };
+    let checks = async { tokio::try_join!(dns, direct).map(|_| ()) };
+    tokio::time::timeout(deadline, checks)
+        .await
+        .map_err(|_| anyhow::anyhow!("Optimizer readiness check timed out"))??;
+    Ok(())
 }
 
 pub(crate) async fn check_transport_endpoint(

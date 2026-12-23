@@ -46,12 +46,29 @@ describe("connection modes and page tips", () => {
       "tun",
       "tun+system-proxy",
       "tun+local-proxy",
+      "optimizer",
       "native",
       "system-proxy",
       "local-proxy",
     ]);
     expect(connectionModeLabel("tun+system-proxy")).toBe("TUN + system proxy");
     expect(connectionModeLabel("local-proxy")).toBe("Local proxy only");
+    expect(connectionModeLabel("optimizer")).toBe("Optimizer only");
+    expect(
+      connectionModeCapabilityIssue("optimizer", [
+        { key: "connection.optimizer", supported: false, detail: "helper unavailable" },
+      ]),
+    ).toContain("helper unavailable");
+    expect(
+      connectionModeCapabilityIssue("optimizer", [
+        { key: "connection.optimizer", supported: true, detail: "helper ready" },
+      ]),
+    ).toBeNull();
+    expect(
+      connectionModeCapabilityIssue("optimizer", [
+        { key: "connection.tun", supported: false, detail: "TUN helper unavailable" },
+      ]),
+    ).toContain("TUN helper unavailable");
     expect(
       connectionModeCapabilityIssue("tun+local-proxy", [
         { key: "connection.tun", supported: false, detail: "signed extension missing" },
@@ -78,9 +95,16 @@ describe("connection modes and page tips", () => {
     expect(tipForMode("tun+system-proxy")?.tone).toBe("warning");
     expect(tipForMode("tun+system-proxy")?.body).toContain("two layers");
     expect(tipForMode("local-proxy")?.body).toContain("Configure apps manually");
+    expect(tipForMode("optimizer")?.title).toContain("Optimizer only");
+    expect(tipForMode("optimizer")?.body).toContain("directly");
     expect(TIP_PAGES).toHaveLength(1);
     expect(TIP_PAGES[0].id).toBe("connection");
-    expect(TIP_PAGES[0].tips).toHaveLength(6);
+    expect(TIP_PAGES[0].tips).toHaveLength(7);
+    for (const platform of ["macos", "linux", "windows", "other"] as const) {
+      expect(
+        connectionModeOptionsForPlatform(platform).map((option) => option.id),
+      ).toContain("optimizer");
+    }
     expect(tipForMode("native", "macos")?.title).toContain("Native macOS VPN profile");
     expect(tipForMode("native", "macos")?.body).toContain("Login Items & Extensions");
     expect(tipForMode("native", "linux")).toBeUndefined();

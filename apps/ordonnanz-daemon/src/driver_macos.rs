@@ -83,6 +83,7 @@ impl HelperLink {
 
 struct MacosDirectEgress {
     helper: Arc<Mutex<HelperLink>>,
+    direct_only: bool,
 }
 
 /// Keep the bound port reserved until the matching PF rule has been removed.
@@ -164,6 +165,9 @@ impl DirectEgress for MacosDirectEgress {
     }
 
     fn allow_direct(&self, destination: SocketAddr) -> Result<(), OutboundError> {
+        if self.direct_only {
+            return Ok(());
+        }
         let mut link = self.helper.lock().map_err(|_| {
             OutboundError::Io(std::io::Error::other("helper connection lock is poisoned"))
         })?;
@@ -237,6 +241,7 @@ fn direct_dns_targets(dns: &PipelineConfig, system_servers: &[SocketAddr]) -> Ve
 pub(crate) struct MacosSession {
     initial_network: DefaultRoute,
     helper: Option<Arc<Mutex<HelperLink>>>,
+    direct_only: bool,
 }
 
 impl SessionPlatform for MacosSession {
@@ -261,10 +266,11 @@ impl SessionPlatform for MacosSession {
         SessionProbeMode::CheckResolver
     }
 
-    fn prepare(_args: &UpArgs, _options: &SessionOptions) -> Result<Self> {
+    fn prepare(_args: &UpArgs, options: &SessionOptions) -> Result<Self> {
         Ok(Self {
             initial_network: default_route_snapshot().unwrap_or_default(),
             helper: None,
+            direct_only: options.direct_only,
         })
     }
 
@@ -272,7 +278,7 @@ impl SessionPlatform for MacosSession {
         &mut self,
         _args: &UpArgs,
         profile_dns: &PipelineConfig,
-        outbound: &OutboundConfig,
+        outbound: Option<&OutboundConfig>,
         runtime_state: &Arc<Runtime>,
         runtime_handle: &tokio::runtime::Handle,
         dns_timeout: Duration,
@@ -287,8 +293,8 @@ impl SessionPlatform for MacosSession {
         let binder: Option<Arc<dyn LocalDnsBinder>> = Some(Arc::new(MacosLocalDnsBinder {
             interface: self.initial_network.interface.clone(),
         }));
-        let upstream: Arc<dyn ordonnanz_dns::Upstream + Send + Sync> =
-            Arc::new(SplitDnsUpstream::new(
+        let upstream: Arc<dyn ordonnanz_dns::Upstream + Send + Sync> = match outbound {
+            Some(outbound) => Arc::new(SplitDnsUpstream::new(
                 outbound.clone(),
                 dns_timeout,
                 runtime_handle.clone(),
@@ -296,7 +302,15 @@ impl SessionPlatform for MacosSession {
                 local_system_servers,
                 binder,
                 None,
-            ));
+            )),
+            None => Arc::new(SplitDnsUpstream::new_direct(
+                dns_timeout,
+                Arc::clone(runtime_state),
+                local_system_servers,
+                binder,
+                None,
+            )),
+        };
         Ok(SessionDns {
             upstream,
             direct_dns,
@@ -377,6 +391,7 @@ impl SessionPlatform for MacosSession {
         self.helper.as_ref().map(|helper| {
             Arc::new(MacosDirectEgress {
                 helper: Arc::clone(helper),
+                direct_only: self.direct_only,
             }) as Arc<dyn DirectEgress>
         })
     }

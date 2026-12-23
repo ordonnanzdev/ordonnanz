@@ -161,14 +161,16 @@ struct WindowsDirectEgress {
     helper: Arc<Mutex<HelperLink>>,
     interface: Mutex<Option<(String, Instant)>>,
     sources: Mutex<Vec<(String, bool, IpAddr)>>,
+    direct_only: bool,
 }
 
 impl WindowsDirectEgress {
-    fn new(helper: Arc<Mutex<HelperLink>>) -> Self {
+    fn new(helper: Arc<Mutex<HelperLink>>, direct_only: bool) -> Self {
         Self {
             helper,
             interface: Mutex::new(None),
             sources: Mutex::new(Vec::new()),
+            direct_only,
         }
     }
 
@@ -255,6 +257,9 @@ impl DirectEgress for WindowsDirectEgress {
     }
 
     fn allow_direct(&self, destination: SocketAddr) -> Result<(), OutboundError> {
+        if self.direct_only {
+            return Ok(());
+        }
         let mut link = self.helper.lock().map_err(|_| {
             OutboundError::Io(std::io::Error::other("helper connection lock is poisoned"))
         })?;
@@ -320,6 +325,7 @@ struct WindowsLocalDnsBinder {
     helper_slot: Arc<Mutex<Option<SharedHelperLink>>>,
     interface: Option<String>,
     permitted: Mutex<HashSet<SocketAddr>>,
+    direct_only: bool,
 }
 
 impl LocalDnsBinder for WindowsLocalDnsBinder {
@@ -329,10 +335,11 @@ impl LocalDnsBinder for WindowsLocalDnsBinder {
                 "no physical default interface is available for local DNS".to_string(),
             )
         })?;
-        let already_permitted = match self.permitted.lock() {
-            Ok(guard) => guard.contains(&target),
-            Err(poisoned) => poisoned.into_inner().contains(&target),
-        };
+        let already_permitted = self.direct_only
+            || match self.permitted.lock() {
+                Ok(guard) => guard.contains(&target),
+                Err(poisoned) => poisoned.into_inner().contains(&target),
+            };
         if !already_permitted {
             let helper = match self.helper_slot.lock() {
                 Ok(guard) => guard.clone(),
@@ -380,6 +387,7 @@ impl LocalDnsBinder for WindowsLocalDnsBinder {
 pub(crate) struct WindowsSession {
     helper: Option<SharedHelperLink>,
     helper_slot: Arc<Mutex<Option<SharedHelperLink>>>,
+    direct_only: bool,
 }
 
 impl Default for WindowsSession {
@@ -387,6 +395,7 @@ impl Default for WindowsSession {
         Self {
             helper: None,
             helper_slot: Arc::new(Mutex::new(None)),
+            direct_only: false,
         }
     }
 }
@@ -415,15 +424,18 @@ impl SessionPlatform for WindowsSession {
         }
     }
 
-    fn prepare(_args: &UpArgs, _options: &SessionOptions) -> Result<Self> {
-        Ok(Self::default())
+    fn prepare(_args: &UpArgs, options: &SessionOptions) -> Result<Self> {
+        Ok(Self {
+            direct_only: options.direct_only,
+            ..Self::default()
+        })
     }
 
     fn prepare_dns(
         &mut self,
         _args: &UpArgs,
         _profile_dns: &PipelineConfig,
-        outbound: &OutboundConfig,
+        outbound: Option<&OutboundConfig>,
         runtime_state: &Arc<Runtime>,
         runtime_handle: &tokio::runtime::Handle,
         dns_timeout: Duration,
@@ -437,16 +449,26 @@ impl SessionPlatform for WindowsSession {
             helper_slot: Arc::clone(&self.helper_slot),
             interface: default_route_interface().ok(),
             permitted: Mutex::new(HashSet::new()),
+            direct_only: self.direct_only,
         });
-        let upstream = Arc::new(SplitDnsUpstream::new(
-            outbound.clone(),
-            dns_timeout,
-            runtime_handle.clone(),
-            Arc::clone(runtime_state),
-            local_system_servers,
-            Some(binder),
-            None,
-        ));
+        let upstream = match outbound {
+            Some(outbound) => Arc::new(SplitDnsUpstream::new(
+                outbound.clone(),
+                dns_timeout,
+                runtime_handle.clone(),
+                Arc::clone(runtime_state),
+                local_system_servers,
+                Some(binder),
+                None,
+            )),
+            None => Arc::new(SplitDnsUpstream::new_direct(
+                dns_timeout,
+                Arc::clone(runtime_state),
+                local_system_servers,
+                Some(binder),
+                None,
+            )),
+        };
         Ok(SessionDns {
             upstream,
             direct_dns: Vec::new(),
@@ -476,6 +498,37 @@ impl SessionPlatform for WindowsSession {
         redirect_port: Option<u16>,
         _direct_dns: &[SocketAddr],
     ) -> Result<Self::Device> {
+        self.connect_with_transport_permits(
+            args,
+            options,
+            &std::collections::BTreeSet::from([permit_server]),
+            redirect_port,
+            &[],
+        )
+    }
+
+    fn connect_with_transport_permits(
+        &mut self,
+        args: &UpArgs,
+        options: &SessionOptions,
+        permits: &std::collections::BTreeSet<SocketAddr>,
+        redirect_port: Option<u16>,
+        _direct_dns: &[SocketAddr],
+    ) -> Result<Self::Device> {
+        let direct_only = options.direct_only;
+        let server = if direct_only {
+            if !permits.is_empty() {
+                bail!("Optimizer-only mode does not permit VPN server endpoints");
+            }
+            None
+        } else {
+            Some(
+                *permits
+                    .first()
+                    .filter(|_| permits.len() == 1)
+                    .context("this tunnel driver requires one transport endpoint")?,
+            )
+        };
         let pipe = args.helper_socket.to_string_lossy().to_string();
         let (down_pipe, up_pipe) = helper_packet_pipe_paths(&pipe)?;
         let mut link = HelperLink::connect(&pipe)?;
@@ -483,7 +536,7 @@ impl SessionPlatform for WindowsSession {
             &mut link,
             args,
             options,
-            permit_server,
+            server,
             redirect_port,
             &down_pipe,
             &up_pipe,
@@ -495,6 +548,7 @@ impl SessionPlatform for WindowsSession {
                     Err(poisoned) => *poisoned.into_inner() = Some(Arc::clone(&helper)),
                 }
                 self.helper = Some(helper);
+                self.direct_only = direct_only;
                 Ok(device)
             }
             Err(error) => {
@@ -514,7 +568,10 @@ impl SessionPlatform for WindowsSession {
 
     fn direct_egress(&self) -> Option<Arc<dyn DirectEgress>> {
         self.helper.as_ref().map(|helper| {
-            Arc::new(WindowsDirectEgress::new(Arc::clone(helper))) as Arc<dyn DirectEgress>
+            Arc::new(WindowsDirectEgress::new(
+                Arc::clone(helper),
+                self.direct_only,
+            )) as Arc<dyn DirectEgress>
         })
     }
 
@@ -605,6 +662,7 @@ fn up_profile(args: &UpArgs) -> Result<ExitCode> {
         strict_route: true,
         kill_switch: false,
         stop: None,
+        direct_only: false,
     };
     match start_shared_session::<WindowsSession>(args, options) {
         Ok(tunnel) => {
@@ -652,6 +710,7 @@ fn up_probe_only(args: &UpArgs) -> Result<ExitCode> {
         strict_route: true,
         kill_switch: false,
         stop: None,
+        direct_only: false,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -728,13 +787,17 @@ fn bring_up(
     link: &mut HelperLink,
     args: &UpArgs,
     options: &SessionOptions,
-    server: SocketAddr,
+    server: Option<SocketAddr>,
     redirect_port: Option<u16>,
     down_pipe: &str,
     up_pipe: &str,
 ) -> Result<HelperTunDevice> {
     if options.ipv6_policy == ordonnanz_client_core::platform::Ipv6Policy::Nat64 {
         bail!("Windows IPv6 NAT64 mode is not supported; choose IPv6 block or tunnel");
+    }
+    let direct_only = options.direct_only;
+    if direct_only && server.is_some() {
+        bail!("Optimizer-only mode does not permit a VPN server endpoint");
     }
     let reply = link.request(Request::OpenTun {
         name: args.interface.clone(),
@@ -764,14 +827,16 @@ fn bring_up(
         cidr: TUN_ADDRESS_CIDR.to_string(),
     })?)?;
 
-    // Fail-closed order: guard drop rule before any route or DNS change.
-    expect_ok(&link.request(Request::ApplyFirewall {
-        rules: Vec::new(),
-        allowed_marks: Vec::new(),
-    })?)?;
-    expect_ok(&link.request(Request::SetStrictRoute {
-        enabled: options.strict_route,
-    })?)?;
+    if !direct_only {
+        // Fail-closed order: guard drop rule before any route or DNS change.
+        expect_ok(&link.request(Request::ApplyFirewall {
+            rules: Vec::new(),
+            allowed_marks: Vec::new(),
+        })?)?;
+        expect_ok(&link.request(Request::SetStrictRoute {
+            enabled: options.strict_route,
+        })?)?;
+    }
 
     let mut routes = vec![
         Route {
@@ -810,25 +875,27 @@ fn bring_up(
         redirect_port: Some(redirect_port.unwrap_or(WINDOWS_DNS_CAPTURE_PORT)),
     })?)?;
 
-    let address_keyword = match server.ip() {
-        IpAddr::V4(_) => "ip daddr",
-        IpAddr::V6(_) => "ip6 daddr",
-    };
-    let permit_rules = vec![
-        format!(
-            "{address_keyword} {} tcp dport {} accept",
-            server.ip(),
-            server.port()
-        ),
-        format!(
-            "{address_keyword} {} udp dport {} accept",
-            server.ip(),
-            server.port()
-        ),
-    ];
-    expect_ok(&link.request(Request::ApplyFirewall {
-        rules: permit_rules,
-        allowed_marks: Vec::new(),
-    })?)?;
+    if let Some(server) = server.filter(|_| !direct_only) {
+        let address_keyword = match server.ip() {
+            IpAddr::V4(_) => "ip daddr",
+            IpAddr::V6(_) => "ip6 daddr",
+        };
+        let permit_rules = vec![
+            format!(
+                "{address_keyword} {} tcp dport {} accept",
+                server.ip(),
+                server.port()
+            ),
+            format!(
+                "{address_keyword} {} udp dport {} accept",
+                server.ip(),
+                server.port()
+            ),
+        ];
+        expect_ok(&link.request(Request::ApplyFirewall {
+            rules: permit_rules,
+            allowed_marks: Vec::new(),
+        })?)?;
+    }
     Ok(device)
 }

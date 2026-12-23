@@ -825,8 +825,15 @@ impl State {
     }
 
     fn apply_firewall(&mut self, rules: &[String]) -> Response {
-        let Some(servers) = parse_permit_servers(rules) else {
-            return invalid("firewall request needs valid transport permits".to_string());
+        let servers = if rules.is_empty() {
+            // Optimizer-only mode installs the fail-closed drop rule without a VPN
+            // transport permit; direct sockets stay on the physical interface.
+            Vec::new()
+        } else {
+            let Some(servers) = parse_permit_servers(rules) else {
+                return invalid("firewall request needs valid transport permits".to_string());
+            };
+            servers
         };
         if !self.permit_servers.is_empty() && self.permit_servers != servers {
             return invalid(

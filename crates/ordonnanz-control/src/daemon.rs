@@ -998,6 +998,7 @@ pub const CONNECTION_MODES: &[&str] = &[
     "tun+local-proxy",
     "system-proxy",
     "local-proxy",
+    "optimizer",
     "native",
 ];
 
@@ -1005,7 +1006,7 @@ pub const CONNECTION_MODES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConnectionSettings {
-    /// `tun`, `tun+system-proxy`, `tun+local-proxy`, `system-proxy`, `local-proxy` or `native`.
+    /// `tun`, `tun+system-proxy`, `tun+local-proxy`, `system-proxy`, `local-proxy`, `optimizer` or `native`.
     pub mode: String,
     /// Local mixed/system proxy port.
     pub proxy_port: u16,
@@ -2389,7 +2390,7 @@ pub struct DnsQueryResponse {
 pub struct ProxyStatusResponse {
     /// Whether the local mixed inbound is listening.
     pub running: bool,
-    /// Configured connection mode (`tun`, `tun+system-proxy`, `tun+local-proxy`, `system-proxy`, `local-proxy` or `native`).
+    /// Configured connection mode (`tun`, `tun+system-proxy`, `tun+local-proxy`, `system-proxy`, `local-proxy`, `optimizer` or `native`).
     pub mode: String,
     /// Bound listen address, when running.
     pub bind: Option<String>,

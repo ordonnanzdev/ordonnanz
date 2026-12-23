@@ -120,7 +120,7 @@ describe("desktop settings screen", () => {
     expect(html).toMatch(/<option value="basic"[^>]*>Basic<\/option>/);
     expect(html).toMatch(/<option value="advanced"[^>]*>Advanced<\/option>/);
     expect(html).toContain("Reset all Connection tips");
-    expect(html).toContain("0 of 6 tips hidden on this page.");
+    expect(html).toContain("0 of 7 tips hidden on this page.");
     expect(html).toContain("Backups include secrets only when you choose.");
     expect(html).toContain("Settings sections");
     expect(SETTINGS_SECTION_BUTTONS.map((section) => section.label)).toContain("macOS widgets & controls");
@@ -310,7 +310,7 @@ describe("desktop settings screen", () => {
       expect(html).not.toContain("Widget and control profile");
       expect(html).not.toContain("Widget refresh interval");
       expect(html).not.toContain("samples traffic every second");
-      expect(html).toContain("0 of 5 tips hidden on this page.");
+      expect(html).toContain("0 of 6 tips hidden on this page.");
       expect(html).not.toContain("macOS Shield");
     }
     expect(settingsSectionsForPlatform("linux").map((section) => section.id)).not.toContain(

@@ -38,6 +38,13 @@ export const CONNECTION_MODE_TIPS: Record<string, TipDefinition> = {
     title: "TUN and local proxy are both enabled",
     body: "TUN captures device traffic and the local mixed listener stays available for apps you configure manually. Do not also enable the OS system proxy, or browsers may loop through the proxy twice.",
   },
+  optimizer: {
+    id: "connection:optimizer",
+    mode: "optimizer",
+    tone: "info",
+    title: "Optimizer only (no VPN)",
+    body: "All traffic leaves directly without a VPN profile or server. The helper still captures packets for priority scheduling, and the local DNS pipeline optimizes direct resolvers; no proxy is started and no VPN outbound is dialed.",
+  },
   native: {
     id: "connection:native",
     mode: "native",

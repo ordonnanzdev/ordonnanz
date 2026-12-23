@@ -11,7 +11,8 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use ordonnanz_client_core::platform::{
     Family, Ipv6Policy, Platform, PlatformError, PlatformState, TunnelPlan,
@@ -808,6 +809,85 @@ pub fn run_elevated_hidden(executable: &Path, parameters: &str) -> io::Result<u3
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemRunner;
 
+const POWERSHELL_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const SYSTEM_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn command_timeout(program: &str) -> Duration {
+    if program == "powershell" {
+        POWERSHELL_COMMAND_TIMEOUT
+    } else {
+        SYSTEM_COMMAND_TIMEOUT
+    }
+}
+
+fn spawn_output_reader<R: io::Read + Send + 'static>(
+    mut pipe: R,
+) -> io::Result<std::thread::JoinHandle<io::Result<Vec<u8>>>> {
+    std::thread::Builder::new()
+        .name("ordonnanz-command-output".to_string())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+}
+
+fn join_output(reader: std::thread::JoinHandle<io::Result<Vec<u8>>>) -> io::Result<Vec<u8>> {
+    reader
+        .join()
+        .map_err(|_| io::Error::other("command output reader panicked"))?
+}
+
+fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> io::Result<Output> {
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("command stdout is unavailable"))?;
+    let stdout = spawn_output_reader(stdout_pipe)?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("command stderr is unavailable"))?;
+    let stderr = match spawn_output_reader(stderr_pipe) {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout.join();
+            return Err(error);
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    let waited = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("command timed out after {} seconds", timeout.as_secs()),
+                ));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(error);
+            }
+        }
+    };
+    let stdout = join_output(stdout)?;
+    let stderr = join_output(stderr)?;
+    Ok(Output {
+        status: waited?,
+        stdout,
+        stderr,
+    })
+}
+
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[String], stdin: Option<&str>) -> io::Result<String> {
         let executable = windows_program(program);
@@ -825,7 +905,7 @@ impl CommandRunner for SystemRunner {
                 pipe.write_all(input.as_bytes())?;
             }
         }
-        let output = child.wait_with_output()?;
+        let output = wait_child_with_timeout(&mut child, command_timeout(program))?;
         if !output.status.success() {
             return Err(io::Error::other(format!(
                 "{executable} failed: {}",
@@ -2602,6 +2682,31 @@ mod tests {
         fn close(&mut self) {
             *self.closed.lock().expect("lock") = true;
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_runner_returns_output_and_terminates_timed_out_commands() {
+        let output = SystemRunner
+            .run("sh", &["-c".to_string(), "printf ready".to_string()], None)
+            .expect("short command");
+        assert_eq!(output, "ready");
+
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let started = Instant::now();
+        let error = wait_child_with_timeout(&mut child, Duration::from_millis(100))
+            .expect_err("sleep must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout did not terminate the child promptly"
+        );
+        assert!(child.try_wait().expect("wait").is_some());
     }
 
     #[test]

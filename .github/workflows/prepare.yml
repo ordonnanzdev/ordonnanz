@@ -136,6 +136,8 @@ jobs:
       - name: Build desktop dependencies without packaging
         working-directory: apps/ordonnanz-desktop
         shell: bash
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: |
           set -euo pipefail
           cargo tauri build --ci --no-bundle --config tauri.ci.json -- --locked

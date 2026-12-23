@@ -30,8 +30,7 @@ use ordonnanz_client_core::subscriptions::{
     Provider, ProviderReply, SubscriptionError, parse_feed,
 };
 use ordonnanz_client_core::{
-    ActiveProfile, ENGINE, Profile, ProfileOrigin, ProfileOutbound, ProfileStore, Runtime,
-    SubscriptionGroup,
+    ENGINE, Profile, ProfileOrigin, ProfileOutbound, ProfileStore, Runtime, SubscriptionGroup,
 };
 use ordonnanz_config::{
     Loss, LossSeverity, RootConfig, RouteConfig, Severity, check_str, export_share_link,
@@ -97,10 +96,16 @@ const DEFAULT_SUBSCRIPTION_INTERVAL: u64 = 3600;
 const MIN_SUBSCRIPTION_INTERVAL: u64 = 60;
 const MAX_SUBSCRIPTION_INTERVAL: u64 = 604_800;
 
+const OPTIMIZER_SESSION: &str = "optimizer";
+
+fn mode_is_optimizer(mode: &str) -> bool {
+    mode == OPTIMIZER_SESSION
+}
+
 fn mode_uses_tun(mode: &str) -> bool {
     matches!(
         mode,
-        "tun" | "tun+system-proxy" | "tun+local-proxy" | "native"
+        "tun" | "tun+system-proxy" | "tun+local-proxy" | "optimizer" | "native"
     )
 }
 
@@ -113,6 +118,11 @@ fn mode_uses_local_proxy(mode: &str) -> bool {
 
 fn mode_uses_os_proxy(mode: &str) -> bool {
     matches!(mode, "system-proxy" | "tun+system-proxy")
+}
+
+fn mode_change_requires_disconnect(previous: &str, next: &str) -> bool {
+    mode_uses_tun(previous) != mode_uses_tun(next)
+        || mode_is_optimizer(previous) != mode_is_optimizer(next)
 }
 
 const METRIC_STATE_TRANSITIONS: &str = "ordennanz_daemon_state_transitions_total";
@@ -592,9 +602,9 @@ pub(crate) struct ControlBackend {
 
 struct PreparedUp {
     name: String,
-    profile_path: PathBuf,
+    profile_path: Option<PathBuf>,
     outbound_tag: String,
-    outbound: OutboundConfig,
+    outbound: Option<OutboundConfig>,
     dns: PipelineConfig,
     runtime: Runtime,
     previous_state: String,
@@ -602,6 +612,7 @@ struct PreparedUp {
     switch_endpoints: Option<BTreeMap<(String, u16), std::net::SocketAddr>>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     reconnect_endpoints: Option<crate::driver_session::ReconnectEndpoints>,
+    direct_only: bool,
 }
 
 struct PreparedBypassRuntime {
@@ -821,7 +832,7 @@ impl ControlBackend {
             && state.status.state == "active"
             && matches!(
                 state.settings.connection.mode.as_str(),
-                "tun" | "tun+system-proxy" | "tun+local-proxy"
+                "tun" | "tun+system-proxy" | "tun+local-proxy" | "optimizer"
             );
         if matches!(state.status.state.as_str(), "starting" | "stopping")
             || state.cleanup_pending
@@ -1338,18 +1349,20 @@ impl ControlBackend {
             };
             if probe_due {
                 let timeout = Duration::from_millis(1500);
-                let reachable = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .is_ok_and(|runtime| {
-                        runtime
-                            .block_on(crate::driver_session::check_transport_endpoint(
-                                server,
-                                outbound.as_ref(),
-                                timeout,
-                            ))
-                            .is_ok()
-                    });
+                let reachable = server.is_some_and(|server| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .is_ok_and(|runtime| {
+                            runtime
+                                .block_on(crate::driver_session::check_transport_endpoint(
+                                    server,
+                                    outbound.as_ref(),
+                                    timeout,
+                                ))
+                                .is_ok()
+                        })
+                });
                 if self.lock().attempt != attempt {
                     return;
                 }
@@ -1523,7 +1536,7 @@ impl ControlBackend {
         if !still_pending {
             return;
         }
-        let attempt = match self.mark_starting(&pending.profile) {
+        let attempt = match self.mark_starting(&pending.profile, false) {
             Ok((_, attempt)) => attempt,
             Err(error) => {
                 self.reconnect_failed(&pending, waiting_attempt, &error);
@@ -1804,10 +1817,11 @@ impl ControlBackend {
                 target_os = "windows"
             )) || self.tunnel_template.is_none()
                 || !mode_uses_tun(&next.connection.mode)
-                || next.connection.mode == "native")
+                || next.connection.mode == "native"
+                || mode_is_optimizer(&next.connection.mode))
         {
             return Err(DaemonError::config(
-                "The kill switch requires helper-based TUN on macOS, Windows or Linux",
+                "The kill switch requires a VPN TUN mode and cannot be combined with Optimizer only",
             ));
         }
         if state.settings.connection.kill_switch != next.connection.kill_switch {
@@ -1915,7 +1929,8 @@ impl ControlBackend {
         let (permanent_guard, switch_guard) = {
             let state = self.lock();
             (
-                state.settings.connection.kill_switch,
+                state.settings.connection.kill_switch
+                    && !mode_is_optimizer(&state.settings.connection.mode),
                 state.profile_switch_guard,
             )
         };
@@ -2030,6 +2045,45 @@ impl ControlBackend {
     }
 
     fn prepare_up(&self, request: &UpRequest) -> Result<PreparedUp, DaemonError> {
+        let optimizer = {
+            let state = self.lock();
+            if mode_is_optimizer(&state.settings.connection.mode) {
+                Some((state.status.state.clone(), state.dns_preferences.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((previous_state, dns_preferences)) = optimizer {
+            let (router, dns) =
+                crate::profile::optimizer_runtime_parts(&dns_preferences).map_err(|error| {
+                    DaemonError::config(format!(
+                        "cannot prepare Optimizer-only mode: {}",
+                        redact(&format!("{error:#}"))
+                    ))
+                })?;
+            let runtime = runtime_from_parts(
+                router,
+                dns.clone(),
+                Default::default(),
+                Default::default(),
+                None,
+            )
+            .map_err(|error| DaemonError::config(redact(&format!("{error:#}"))))?;
+            return Ok(PreparedUp {
+                name: OPTIMIZER_SESSION.to_string(),
+                profile_path: None,
+                outbound_tag: ordonnanz_config::DIRECT_OUTBOUND.to_string(),
+                outbound: None,
+                dns,
+                runtime,
+                previous_state,
+                post_quantum_warnings: Default::default(),
+                switch_endpoints: None,
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                reconnect_endpoints: None,
+                direct_only: true,
+            });
+        }
         let files = profile_files(&self.profiles_dir)?;
         let (
             name,
@@ -2154,9 +2208,9 @@ impl ControlBackend {
             .map_err(|error| DaemonError::config(redact(&format!("{error:#}"))))?;
         Ok(PreparedUp {
             name,
-            profile_path: path,
+            profile_path: Some(path),
             outbound_tag,
-            outbound,
+            outbound: Some(outbound),
             dns: dns_config,
             runtime,
             previous_state,
@@ -2164,16 +2218,25 @@ impl ControlBackend {
             switch_endpoints: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             reconnect_endpoints: None,
+            direct_only: false,
         })
     }
 
-    fn mark_starting(&self, name: &str) -> Result<(StatusResponse, u64), DaemonError> {
+    fn mark_starting(
+        &self,
+        name: &str,
+        direct_only: bool,
+    ) -> Result<(StatusResponse, u64), DaemonError> {
         let mut state = self.lock();
         let previous = state.status.clone();
         state.startup_stage = "preparing";
         state.startup_stage_started = Instant::now();
         state.status.state = "starting".to_string();
-        state.status.profile = Some(name.to_string());
+        state.status.profile = if direct_only {
+            None
+        } else {
+            Some(name.to_string())
+        };
         state.status.since = Some(now_seconds());
         state.status.resolver = None;
         state.status.generation = 0;
@@ -2186,13 +2249,24 @@ impl ControlBackend {
         self.traces.clear_game_pause();
         self.traffic.start_session();
         self.routing_logs.clear();
-        self.routing_logs.record(
-            "info",
-            "router",
-            format!("router: starting profile `{name}`"),
-        );
-        push_log(&mut state, "info", format!("starting profile `{name}`"));
-        push_event(&mut state, "up_starting", format!("profile={name}"));
+        let started = if direct_only {
+            "router: starting optimizer-only direct session".to_string()
+        } else {
+            format!("router: starting profile `{name}`")
+        };
+        self.routing_logs.record("info", "router", started);
+        let log = if direct_only {
+            "starting optimizer-only direct session".to_string()
+        } else {
+            format!("starting profile `{name}`")
+        };
+        push_log(&mut state, "info", log);
+        let detail = if direct_only {
+            "mode=optimizer".to_string()
+        } else {
+            format!("profile={name}")
+        };
+        push_event(&mut state, "up_starting", detail);
         Ok((self.status_snapshot(&state), state.attempt))
     }
 
@@ -2202,6 +2276,7 @@ impl ControlBackend {
         error: DaemonError,
         log_message: String,
         event_kind: &str,
+        direct_only: bool,
     ) -> DaemonError {
         self.traffic.deactivate_profile();
         self.routing_logs
@@ -2213,7 +2288,11 @@ impl ControlBackend {
         state.profiles.deactivate();
         advance_startup_stage(&mut state, "failed");
         state.status.state = "error".to_string();
-        state.status.profile = Some(name.to_string());
+        state.status.profile = if direct_only {
+            None
+        } else {
+            Some(name.to_string())
+        };
         state.status.since = Some(now_seconds());
         state.status.resolver = None;
         state.status.generation = 0;
@@ -2226,7 +2305,12 @@ impl ControlBackend {
             error.message.clone()
         });
         push_log(&mut state, "error", log_message);
-        push_event(&mut state, event_kind, format!("profile={name}"));
+        let detail = if direct_only {
+            "mode=optimizer".to_string()
+        } else {
+            format!("profile={name}")
+        };
+        push_event(&mut state, event_kind, detail);
         if let Err(persist_error) = self.persist(&state) {
             return persist_error;
         }
@@ -2257,16 +2341,19 @@ impl ControlBackend {
             switch_endpoints,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             reconnect_endpoints,
+            direct_only,
         } = prepared;
         let runtime = Arc::new(runtime);
         let generation = runtime.generation();
-        let route_label = if runtime.snapshot().has_balancers() {
+        let route_label = if direct_only {
+            "direct optimizer routing".to_string()
+        } else if runtime.snapshot().has_balancers() {
             "balanced routing".to_string()
         } else {
             format!("outbound {outbound_tag}")
         };
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        if let Some(endpoints) = &switch_endpoints {
+        if !direct_only && let Some(endpoints) = &switch_endpoints {
             let mut state = self.lock();
             state.switch_endpoints = endpoints.clone();
             if !state.profile_switch_guard && state.tunnel.is_some() {
@@ -2280,6 +2367,7 @@ impl ControlBackend {
                         error,
                         "Could not record profile switch protection".into(),
                         "up_failed",
+                        direct_only,
                     ));
                 }
             }
@@ -2292,6 +2380,7 @@ impl ControlBackend {
                         error,
                         "Could not arm profile switch protection".into(),
                         "up_failed",
+                        direct_only,
                     ));
                 }
             }
@@ -2324,11 +2413,13 @@ impl ControlBackend {
                 error,
                 TUNNEL_CLEANUP_PENDING.into(),
                 "up_failed",
+                direct_only,
             ));
         }
         self.traffic.activate_profile(&name);
 
-        let native_mode = self.ne_ipc_available && settings.connection.mode == "native";
+        let native_mode =
+            !direct_only && self.ne_ipc_available && settings.connection.mode == "native";
         let tunnel_mode = mode_uses_tun(&settings.connection.mode) && !native_mode;
         let mut effective_outbound = outbound;
         if self.lock().attempt != attempt {
@@ -2337,7 +2428,7 @@ impl ControlBackend {
         let tunnel = if tunnel_mode {
             if let Some(template) = &self.tunnel_template {
                 let mut launch = template.clone();
-                launch.profile = Some(profile_path);
+                launch.profile = profile_path;
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 let progress = self.clone();
                 match start_platform_tunnel(
@@ -2363,8 +2454,9 @@ impl ControlBackend {
                             runtime: Arc::clone(&runtime),
                             outbound_tag: outbound_tag.clone(),
                             dns: dns_config.clone(),
+                            direct_only,
                         }),
-                        route_overlay: bypass_route,
+                        route_overlay: if direct_only { None } else { bypass_route },
                         rule_sets_dir: Some(self.state_dir.join("rule-sets")),
                         report_proxy_readback: false,
                         private_direct: settings.connection.private_direct.unwrap_or(true),
@@ -2376,16 +2468,19 @@ impl ControlBackend {
                             &settings.connection.ipv6_policy,
                         )
                         .unwrap_or(ordonnanz_client_core::platform::Ipv6Policy::Block),
-                        windows_bypass_prefixes: settings
-                            .connection
-                            .windows_bypass_prefixes
-                            .clone(),
-                        strict_route: settings.connection.strict_route,
+                        windows_bypass_prefixes: if direct_only {
+                            Vec::new()
+                        } else {
+                            settings.connection.windows_bypass_prefixes.clone()
+                        },
+                        strict_route: settings.connection.strict_route && !direct_only,
                         #[cfg(target_os = "linux")]
-                        kill_switch: settings.connection.kill_switch || switch_guard,
+                        kill_switch: !direct_only
+                            && (settings.connection.kill_switch || switch_guard),
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
-                        kill_switch: settings.connection.kill_switch,
+                        kill_switch: !direct_only && settings.connection.kill_switch,
                         stop: Some(stop),
+                        direct_only,
                     },
                 ) {
                     Ok(tunnel) => Some(tunnel),
@@ -2399,6 +2494,7 @@ impl ControlBackend {
                             error,
                             TUNNEL_CLEANUP_PENDING.into(),
                             "up_failed",
+                            direct_only,
                         ));
                     }
                     Err(_) if self.lock().attempt != attempt => return Err(cancelled()),
@@ -2407,8 +2503,18 @@ impl ControlBackend {
                         return Err(error);
                     }
                     Err(error) => {
-                        let log = format!("profile `{name}` failed to start: {}", error.message);
-                        return Err(self.fail_activation(&name, error, log, "up_failed"));
+                        let log = if direct_only {
+                            format!("optimizer-only session failed to start: {}", error.message)
+                        } else {
+                            format!("profile `{name}` failed to start: {}", error.message)
+                        };
+                        return Err(self.fail_activation(
+                            &name,
+                            error,
+                            log,
+                            "up_failed",
+                            direct_only,
+                        ));
                     }
                 }
             } else {
@@ -2423,21 +2529,37 @@ impl ControlBackend {
             }
             return Err(cancelled());
         }
+        if direct_only && tunnel.is_none() {
+            let error = DaemonError::config(
+                "Optimizer only requires the TUN helper configured for this daemon session",
+            );
+            return Err(self.fail_activation(
+                &name,
+                error,
+                "Optimizer only requires the TUN helper".into(),
+                "up_failed",
+                true,
+            ));
+        }
         // Pin local proxy and test dials to the exact endpoint permitted by the helper.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        if let Some(session) = &tunnel {
-            effective_outbound.pin_server(session.permit_server());
+        if let (Some(session), Some(effective)) = (&tunnel, effective_outbound.as_mut())
+            && let Some(server) = session.permit_server()
+        {
+            effective.pin_server(server);
         }
-        mark_tunnel_outbound(&mut effective_outbound, tunnel.is_some());
+        if let Some(effective) = effective_outbound.as_mut() {
+            mark_tunnel_outbound(effective, tunnel.is_some());
+        }
 
         if mode_uses_local_proxy(&settings.connection.mode) {
             self.report_startup(attempt, "proxy");
         }
-        let proxy = match if native_mode {
+        let proxy = match if native_mode || direct_only {
             Ok(None)
         } else {
             start_proxy_for(
-                Some(&effective_outbound),
+                effective_outbound.as_ref(),
                 &settings,
                 Some(&runtime),
                 Some(self.routing_logs.sink()),
@@ -2455,7 +2577,7 @@ impl ControlBackend {
                     "local proxy failed to start for `{name}`: {}",
                     error.message
                 );
-                return Err(self.fail_activation(&name, error, log, "proxy_failed"));
+                return Err(self.fail_activation(&name, error, log, "proxy_failed", direct_only));
             }
         };
 
@@ -2470,6 +2592,7 @@ impl ControlBackend {
         }
         let os_proxy = if self.manage_os_proxy
             && !native_mode
+            && !direct_only
             && mode_uses_os_proxy(&settings.connection.mode)
             && proxy.is_some()
         {
@@ -2485,7 +2608,13 @@ impl ControlBackend {
                         "OS system proxy failed to start for `{name}`: {}",
                         error.message
                     );
-                    return Err(self.fail_activation(&name, error, log, "proxy_failed"));
+                    return Err(self.fail_activation(
+                        &name,
+                        error,
+                        log,
+                        "proxy_failed",
+                        direct_only,
+                    ));
                 }
             }
         } else {
@@ -2506,28 +2635,38 @@ impl ControlBackend {
             }
             return Err(cancelled());
         }
-        let switch = state.profiles.switch(&name);
-        let pointer: ActiveProfile = match switch {
-            Ok(pointer) => pointer,
-            Err(error) => {
-                drop(state);
-                if let Some(os_proxy) = os_proxy {
-                    os_proxy.disable();
+        let pointer_revision = if direct_only {
+            state.profiles.deactivate();
+            0
+        } else {
+            match state.profiles.switch(&name) {
+                Ok(pointer) => pointer.revision,
+                Err(error) => {
+                    drop(state);
+                    if let Some(os_proxy) = os_proxy {
+                        os_proxy.disable();
+                    }
+                    if let Some(tunnel) = tunnel {
+                        let _ = self.stop_platform_tunnel(tunnel);
+                    }
+                    drop(proxy);
+                    let daemon_error = DaemonError::config(format!(
+                        "profile store refused switch to `{name}`: {error}"
+                    ));
+                    let log = format!("profile `{name}` failed to start: {}", daemon_error.message);
+                    return Err(self.fail_activation(
+                        &name,
+                        daemon_error,
+                        log,
+                        "up_failed",
+                        direct_only,
+                    ));
                 }
-                if let Some(tunnel) = tunnel {
-                    let _ = self.stop_platform_tunnel(tunnel);
-                }
-                drop(proxy);
-                let daemon_error = DaemonError::config(format!(
-                    "profile store refused switch to `{name}`: {error}"
-                ));
-                let log = format!("profile `{name}` failed to start: {}", daemon_error.message);
-                return Err(self.fail_activation(&name, daemon_error, log, "up_failed"));
             }
         };
 
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        if switch_guard {
+        if !direct_only && switch_guard {
             let finished = if cfg!(target_os = "linux") && settings.connection.kill_switch {
                 Ok(())
             } else {
@@ -2552,6 +2691,7 @@ impl ControlBackend {
                     Self::profile_switch_guard_error(&error),
                     "Could not finish profile switch protection".into(),
                     "up_failed",
+                    false,
                 ));
             }
             state.profile_switch_guard = false;
@@ -2571,38 +2711,65 @@ impl ControlBackend {
         state.os_proxy = os_proxy;
         state.runtime = Some(Arc::clone(&runtime));
         state.dns = Some(dns_config);
-        state.outbound = Some(effective_outbound);
+        state.outbound = effective_outbound;
         advance_startup_stage(&mut state, "active");
         state.status.state = "active".to_string();
-        state.status.profile = Some(name.clone());
+        state.status.profile = if direct_only {
+            None
+        } else {
+            Some(name.clone())
+        };
         state.status.since = Some(now_seconds());
         state.status.resolver = Some("captured-local".to_string());
         state.status.last_exit_reason = None;
-        state.status.last_profile = Some(name.clone());
-        state.status.generation = generation;
-        push_log(
-            &mut state,
-            "info",
-            format!("profile `{name}` activated ({route_label})"),
-        );
-        self.routing_logs.record(
-            "info",
-            "router",
-            format!("router: profile `{name}` connected ({route_label})"),
-        );
-        for warning in post_quantum_warnings {
-            push_log(&mut state, "warning", warning);
-            push_event(&mut state, "security_warning", warning);
+        if !direct_only {
+            state.status.last_profile = Some(name.clone());
         }
-        push_event(&mut state, "up", format!("profile={name}"));
-        record_state_event(
-            &mut state,
-            pointer.revision,
-            &previous_state,
-            "active",
-            format!("profile={name}"),
-        );
-        let _ = self.metrics.increment(METRIC_PROFILE_SWITCHES, &[]);
+        state.status.generation = generation;
+        if direct_only {
+            push_log(
+                &mut state,
+                "info",
+                format!("optimizer-only session activated ({route_label})"),
+            );
+            self.routing_logs.record(
+                "info",
+                "router",
+                format!("router: optimizer-only session connected ({route_label})"),
+            );
+            push_event(&mut state, "up", "mode=optimizer".to_string());
+            record_state_event(
+                &mut state,
+                pointer_revision,
+                &previous_state,
+                "active",
+                "mode=optimizer".to_string(),
+            );
+        } else {
+            push_log(
+                &mut state,
+                "info",
+                format!("profile `{name}` activated ({route_label})"),
+            );
+            self.routing_logs.record(
+                "info",
+                "router",
+                format!("router: profile `{name}` connected ({route_label})"),
+            );
+            for warning in post_quantum_warnings {
+                push_log(&mut state, "warning", warning);
+                push_event(&mut state, "security_warning", warning);
+            }
+            push_event(&mut state, "up", format!("profile={name}"));
+            record_state_event(
+                &mut state,
+                pointer_revision,
+                &previous_state,
+                "active",
+                format!("profile={name}"),
+            );
+            let _ = self.metrics.increment(METRIC_PROFILE_SWITCHES, &[]);
+        }
         let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
         self.persist(&state)?;
         Ok(self.live_status(&state))
@@ -2809,7 +2976,7 @@ fn cleanup_interrupted_session(
     #[cfg(target_os = "macos")]
     if matches!(
         settings.connection.mode.as_str(),
-        "tun" | "tun+system-proxy" | "tun+local-proxy"
+        "tun" | "tun+system-proxy" | "tun+local-proxy" | "optimizer"
     ) {
         if let Some(args) = template {
             crate::driver_macos::repair_interrupted_session(args)
@@ -4910,6 +5077,18 @@ fn settings_capabilities(
             } else {
                 "TUN is available with the Linux helper or the macOS Network Extension provider".to_string()
             },
+        },
+        CapabilityView {
+            key: "connection.optimizer".to_string(),
+            supported: if cfg!(target_os = "linux") {
+                let (tools_ok, _) = linux_tools_status();
+                tun_helper_available && tools_ok
+            } else if cfg!(target_os = "windows") {
+                tun_helper_available
+            } else {
+                cfg!(target_os = "macos") && tun_helper_available
+            },
+            detail: "Optimizer only keeps the TUN helper for packet scheduling and local DNS optimization, sends every flow direct and never dials a VPN profile or server; requires the same helper support as TUN on Windows, Linux and macOS".to_string(),
         },
         CapabilityView {
             key: "connection.kill_switch".to_string(),
@@ -8079,9 +8258,13 @@ impl DaemonBackend for ControlBackend {
             }
         }
         let mut prepared = self.prepare_up(&request)?;
+        let direct_only = prepared.direct_only;
+        let prepared_name = prepared.name.clone();
         let lifecycle = self.lifecycle_lock();
-        self.prepare_protected_switch(&mut prepared)?;
-        let (starting, attempt) = self.mark_starting(&prepared.name)?;
+        if !direct_only {
+            self.prepare_protected_switch(&mut prepared)?;
+        }
+        let (starting, attempt) = self.mark_starting(&prepared.name, direct_only)?;
         drop(lifecycle);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         self.clear_reconnect_intent();
@@ -8098,10 +8281,11 @@ impl DaemonBackend for ControlBackend {
                 let error = DaemonError::new("EIO", "Cannot start connection worker", None, 1);
                 if self.lock().attempt == attempt {
                     return Err(self.fail_activation(
-                        starting.profile.as_deref().unwrap_or_default(),
+                        &prepared_name,
                         error,
                         "Cannot start connection worker".into(),
                         "up_failed",
+                        direct_only,
                     ));
                 }
                 return Err(error);
@@ -9180,11 +9364,11 @@ impl DaemonBackend for ControlBackend {
         ensure_cleanup_complete(&state)?;
         let previous = state.settings.clone();
         if state.status.state == "active"
-            && mode_uses_tun(&previous.connection.mode) != mode_uses_tun(&settings.connection.mode)
+            && mode_change_requires_disconnect(&previous.connection.mode, &settings.connection.mode)
         {
             return Err(DaemonError::new(
                 "EINVAL",
-                "disconnect before changing TUN participation; proxy-only mode changes apply while connected",
+                "disconnect before changing tunnel or optimizer participation; proxy-only mode changes apply while connected",
                 Some("disconnect first, then change the connection mode"),
                 64,
             ));
@@ -9268,11 +9452,11 @@ impl DaemonBackend for ControlBackend {
         let previous = state.settings.clone();
         let reset = SettingsDocument::default();
         if state.status.state == "active"
-            && mode_uses_tun(&previous.connection.mode) != mode_uses_tun(&reset.connection.mode)
+            && mode_change_requires_disconnect(&previous.connection.mode, &reset.connection.mode)
         {
             return Err(DaemonError::new(
                 "EINVAL",
-                "disconnect before resetting settings that change TUN participation",
+                "disconnect before resetting settings that change tunnel or optimizer participation",
                 Some("disconnect first, then reset settings"),
                 64,
             ));
@@ -9348,11 +9532,11 @@ impl DaemonBackend for ControlBackend {
         ensure_cleanup_complete(&state)?;
         let previous = state.settings.clone();
         if state.status.state == "active"
-            && mode_uses_tun(&previous.connection.mode) != mode_uses_tun(&next.connection.mode)
+            && mode_change_requires_disconnect(&previous.connection.mode, &next.connection.mode)
         {
             return Err(DaemonError::new(
                 "EINVAL",
-                "disconnect before restoring settings that change TUN participation",
+                "disconnect before restoring settings that change tunnel or optimizer participation",
                 Some("disconnect first, then restore the backup"),
                 64,
             ));
@@ -10974,6 +11158,61 @@ mod tests {
     }
 
     #[test]
+    fn optimizer_mode_prepares_direct_only_without_a_profile_or_vpn_server() {
+        let dir = std::env::temp_dir().join(format!("ordonnanz-optimizer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = ControlBackend::open(
+            dir.join("profiles"),
+            dir.join("state"),
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let mut settings = backend.settings().unwrap().settings;
+        settings.connection.mode = "optimizer".to_string();
+        backend.update_settings(settings.clone()).unwrap();
+
+        let prepared = backend
+            .prepare_up(&UpRequest {
+                profile: None,
+                wait: Some(false),
+            })
+            .unwrap();
+        assert!(prepared.direct_only);
+        assert_eq!(prepared.name, "optimizer");
+        assert!(prepared.outbound.is_none());
+        assert!(prepared.profile_path.is_none());
+        let route = prepared
+            .runtime
+            .snapshot()
+            .route(&ordonnanz_route::Query::domain(
+                "example.com",
+                443,
+                ordonnanz_route::Network::Tcp,
+            ));
+        assert_eq!(route.outbound, ordonnanz_config::DIRECT_OUTBOUND);
+        assert!(prepared.dns.servers.iter().all(|server| matches!(
+            server.detour.as_deref(),
+            None | Some(ordonnanz_config::DIRECT_OUTBOUND)
+        )));
+
+        settings.connection.kill_switch = true;
+        let error = backend
+            .update_settings(settings)
+            .expect_err("kill switch must not combine with optimizer mode");
+        assert!(error.message.contains("Optimizer only"));
+
+        let capabilities = backend.settings_capabilities().unwrap().capabilities;
+        assert!(capabilities.iter().any(|capability| {
+            capability.key == "connection.optimizer" && !capability.supported
+        }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn selected_profile_does_not_import_unrelated_profiles_during_connect() {
         let dir = std::env::temp_dir().join(format!("ordonnanz-prepare-{}", std::process::id()));
         let backend = backend_with_work_profile(&dir);
@@ -11005,7 +11244,7 @@ mod tests {
             wait: Some(false),
         };
         let stale = backend.prepare_up(&request()).unwrap();
-        let (_, first) = backend.mark_starting("work").unwrap();
+        let (_, first) = backend.mark_starting("work", false).unwrap();
         assert_eq!(backend.up(request()).unwrap().state, "starting");
         assert!(
             backend
@@ -11016,7 +11255,7 @@ mod tests {
                 .is_err()
         );
         backend.down(DownRequest { force: Some(true) }).unwrap();
-        let (_, second) = backend.mark_starting("work").unwrap();
+        let (_, second) = backend.mark_starting("work", false).unwrap();
         let before = backend.lock().logs.len();
         backend.report_startup(second, "resolver");
         backend.report_startup(second, "resolver");
@@ -11487,7 +11726,7 @@ mod tests {
             endpoints: None,
         };
         backend.lock_reconnect().pending = Some(pending.clone());
-        let (_, attempt) = backend.mark_starting("work").unwrap();
+        let (_, attempt) = backend.mark_starting("work", false).unwrap();
         let waiting = DaemonError::new("ENETWAIT", "waiting for the VPN server", None, 3);
         for _ in 0..8 {
             backend.reconnect_failed(&pending, attempt, &waiting);
@@ -11509,7 +11748,7 @@ mod tests {
         );
 
         backend.down(DownRequest { force: Some(true) }).unwrap();
-        let (_, new_attempt) = backend.mark_starting("work").unwrap();
+        let (_, new_attempt) = backend.mark_starting("work", false).unwrap();
         backend.lock_reconnect().pending = Some(pending.clone());
         let failure = DaemonError::new("ETUNNEL", "old tunnel setup failed", None, 3);
         backend.reconnect_failed(&pending, attempt, &failure);

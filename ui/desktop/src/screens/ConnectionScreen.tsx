@@ -225,6 +225,7 @@ export const ConnectionScreen = ({
     initialDismissedTips ?? readDismissedTips(),
   );
   const [modeBusy, setModeBusy] = useState(false);
+  const optimizerMode = connectionMode === "optimizer";
   const [selectedProfile, setSelectedProfile] = useState<string>(() =>
     preferredConnectionProfile(initialIdle, initialProfiles ?? []),
   );
@@ -415,7 +416,7 @@ export const ConnectionScreen = ({
         notify(kind === "recover" ? "Core is idle. Check your network before reconnecting." : "Disconnected.");
         if (kind === "recover") retry();
       } else if (kind === "up" && response.state === "active") {
-        notify(`Profile ${profile} is active.`);
+        notify(profile ? `Profile ${profile} is active.` : "Optimizer session is active.");
       }
     } catch (failure) {
       if (id !== actionId.current) return;
@@ -504,7 +505,7 @@ export const ConnectionScreen = ({
   const displayedSelection = validProfiles.find((profile) => profile.name === (lockedProfile ?? selectedProfile));
   const testProfile = active ? status.profile : displayedSelection?.name ?? null;
   const groupLocked = starting || stopping || busyAction !== null;
-  const canSwitch = (active || waitingToReconnect) && Boolean(
+  const canSwitch = !optimizerMode && (active || waitingToReconnect) && Boolean(
     displayedSelection && displayedSelection.name !== status.profile,
   );
   const previousProfileCheck = profileCheck && (
@@ -541,12 +542,16 @@ export const ConnectionScreen = ({
   const osProxyMode = proxyMode || selectedMode.usesOsProxy;
   const switchGuardHeld = !unreachable && status.profile_switch_guard === true && !active && !starting && !stopping;
   const startupText = busyAction === "up"
-    ? isMac && selectedMode.usesTun && connectionMode !== "native"
-      ? "Preparing the profile and checking tunnel helper permissions"
-      : "Preparing the selected profile and requesting a connection"
+    ? optimizerMode
+      ? "Preparing Optimizer only and checking the TUN helper permissions"
+      : isMac && selectedMode.usesTun && connectionMode !== "native"
+        ? "Preparing the profile and checking tunnel helper permissions"
+        : "Preparing the selected profile and requesting a connection"
     : startupMessage(status.startup_stage);
   const startedAt = connectStarted ?? status.since ?? clockSeconds;
-  const displayedProfile = busyAction === "up" ? selectedProfile : status.profile;
+  const displayedProfile = optimizerMode
+    ? null
+    : busyAction === "up" ? selectedProfile : status.profile;
 
   const closeProfileDialog = () => {
     if (profileBusy) return;
@@ -634,7 +639,9 @@ export const ConnectionScreen = ({
             value={displayedSelection?.name ?? ""}
             disabled={groupLocked || validProfiles.length === 0 || profileBusy || unreachable}
             onChange={(event) => setSelectedProfile(event.target.value)}
-            hint={groupLocked ? "A connection change is in progress." : active || waitingToReconnect
+            hint={optimizerMode
+              ? "Optimizer only routes directly and needs no VPN profile or server."
+              : groupLocked ? "A connection change is in progress." : active || waitingToReconnect
               ? "Choose another profile, then select Switch profile."
               : status.last_profile && status.last_profile === displayedSelection?.name
                 ? `Last connected profile remembered: ${status.last_profile}.`
@@ -655,7 +662,9 @@ export const ConnectionScreen = ({
         {validProfiles.length === 0 && (
           <EmptyState
             title="No valid profiles"
-            description={subscriptionManaged ? "Refresh this group from its subscription link in Profiles." : "Import a share link or configuration into this group to connect."}
+            description={optimizerMode
+              ? "Optimizer only needs no VPN profile. Import one only if you also want a VPN connection."
+              : subscriptionManaged ? "Refresh this group from its subscription link in Profiles." : "Import a share link or configuration into this group to connect."}
           />
         )}
         <div className="connection-hero">
@@ -675,6 +684,13 @@ export const ConnectionScreen = ({
                   <TruncatedText text={displayedProfile} maxChars={48} dir="ltr" />
                 </strong>
                 {active && status.generation > 0 ? ` · generation ${status.generation}` : ""}
+              </p>
+            )}
+            {optimizerMode && (starting || active) && (
+              <p className="ui-field__hint">
+                {active
+                  ? "Optimizer only is active: every flow routes directly with DNS optimization and packet priority; no VPN outbound is used."
+                  : "Starting Optimizer only without dialing a VPN profile or server."}
               </p>
             )}
             {status.last_exit_reason && phase === "error" && (
@@ -739,13 +755,16 @@ export const ConnectionScreen = ({
                 shortcut="connection.power"
                 loading={stopping}
                 disabled={
-                  !displayedSelection ||
+                  (!displayedSelection && !optimizerMode) ||
                   busyAction !== null ||
                   unreachable ||
                   stopping ||
                   nativeModeBlocked
                 }
-                onClick={() => { if (displayedSelection) void act("up", displayedSelection.name); }}
+                onClick={() => {
+                  if (optimizerMode) void act("up");
+                  else if (displayedSelection) void act("up", displayedSelection.name);
+                }}
               >
                 {stopping ? "Stopping…" : t("common.connect")}
               </Button>
