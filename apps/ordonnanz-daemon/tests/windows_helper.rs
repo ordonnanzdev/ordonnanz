@@ -2,6 +2,9 @@
 //! loop over the packet channel. Covers probe-gated activation, proxy/direct/reject flows
 //! and ledger fields, captured DNS, IPv6 blocking, clean disconnect restoration, and the
 //! crash fail-closed state plus the documented `ordonnanz-helper repair` recovery.
+//!
+//! Both cases mutate host routes, DNS and WFP filters, so they are ignored by default and
+//! run explicitly on an isolated Windows administrator VM with `-- --ignored`.
 #![cfg(target_os = "windows")]
 #![allow(clippy::expect_used)]
 #![allow(missing_docs)]
@@ -598,6 +601,7 @@ fn find_closed_flow(
 }
 
 #[test]
+#[ignore = "mutates host routes, DNS and WFP filters; run on an isolated Windows admin VM with -- --ignored"]
 fn windows_tun_session_carries_flows_observes_ledger_and_restores_host_state() {
     let _guard = SERIAL.lock().expect("serial test lock");
     let original_state = host_state();
@@ -842,6 +846,7 @@ fn windows_tun_session_carries_flows_observes_ledger_and_restores_host_state() {
 }
 
 #[test]
+#[ignore = "mutates host routes, DNS and WFP filters; run on an isolated Windows admin VM with -- --ignored"]
 fn windows_probe_failure_is_not_reported_active_and_restores_host_state() {
     let _guard = SERIAL.lock().expect("serial test lock");
     let original_state = host_state();

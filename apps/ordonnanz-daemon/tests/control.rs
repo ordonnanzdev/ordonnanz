@@ -4565,6 +4565,36 @@ fn served_daemon_serves_macos_network_extension_ipc_session_lifecycle() {
     drop(routed);
     assert_eq!(client.status().expect("status").state, "idle");
 
+    // A terminal error frame must release the one-session slot before it is sent, so a
+    // caller can reconnect immediately without observing a stale busy rejection.
+    for _ in 0..16 {
+        let mut rejected = std::os::unix::net::UnixStream::connect(&ne_socket).expect("connect");
+        rejected
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        rejected
+            .write_all(&encode_frame(MessageKind::Start, 1, b"missing").expect("frame"))
+            .expect("start missing");
+        let error = read_frame(&mut rejected);
+        assert_eq!(error.kind, MessageKind::Error);
+        drop(rejected);
+
+        let mut immediate = std::os::unix::net::UnixStream::connect(&ne_socket).expect("connect");
+        immediate
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        immediate
+            .write_all(&encode_frame(MessageKind::Status, 1, &[]).expect("status frame"))
+            .expect("status frame");
+        let error = read_frame(&mut immediate);
+        assert_eq!(error.kind, MessageKind::Error);
+        assert_eq!(
+            error.payload, b"expected Start frame before packets",
+            "immediate reconnect after a terminal error must acquire the released slot"
+        );
+        drop(immediate);
+    }
+
     // A valid profile sends Ack, activates the daemon session and stops cleanly on Stop.
     let mut good = std::os::unix::net::UnixStream::connect(&ne_socket).expect("connect ne");
     good.set_read_timeout(Some(Duration::from_secs(5)))

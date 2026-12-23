@@ -95,7 +95,8 @@ jobs:
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=python3 $GITHUB_WORKSPACE/.github/scripts/linux_test_runner.py" >> "$GITHUB_ENV"
 
       - name: Check
-        # The Windows tunnel tests change host routes and firewall rules.
+        # Hosted Windows runners cannot run the ignored host-mutating windows_helper tests;
+        # remaining Windows tests stay serialized.
         env:
           NEXTEST_TEST_THREADS: ${{ runner.os == 'Windows' && '1' || '3' }}
         run: cargo xtask check --strict

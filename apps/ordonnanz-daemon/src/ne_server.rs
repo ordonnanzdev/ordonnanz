@@ -58,25 +58,22 @@ pub fn spawn(socket_path: PathBuf, backend: Arc<ControlBackend>) -> Result<()> {
             };
             let backend = Arc::clone(&backend);
             let active = Arc::clone(&active);
-            if active
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
+            let Some(mut slot) = SessionSlot::acquire(&active) else {
                 let mut stream = stream;
                 if let Ok(frame) = encode_frame(MessageKind::Error, 0, b"tunnel already connected")
                 {
                     let _ = write_sync_frame(&mut stream, &frame);
                 }
                 continue;
-            }
+            };
             std::thread::spawn(move || {
                 // Keep the accepted socket alive through runtime teardown. Otherwise a
                 // rejected Start can reach EOF while the session slot is still occupied.
                 let result = stream
                     .try_clone()
                     .map_err(|error| format!("cannot duplicate NE IPC socket: {error}"))
-                    .and_then(|session| handle_connection(session, backend));
-                active.store(false, Ordering::SeqCst);
+                    .and_then(|session| handle_connection(session, backend, &mut slot));
+                slot.release();
                 drop(stream);
                 if let Err(error) = result {
                     eprintln!(
@@ -95,6 +92,37 @@ fn write_sync_frame(stream: &mut UnixStream, frame: &[u8]) -> io::Result<()> {
 
     stream.write_all(frame)?;
     stream.flush()
+}
+
+/// Owns the single active Network Extension session slot.
+struct SessionSlot {
+    active: Arc<AtomicBool>,
+    held: bool,
+}
+
+impl SessionSlot {
+    fn acquire(active: &Arc<AtomicBool>) -> Option<Self> {
+        active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+                held: true,
+            })
+    }
+
+    fn release(&mut self) {
+        if self.held {
+            self.held = false;
+            self.active.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 fn bind_ipc_listener(socket_path: &Path) -> Result<UnixListener> {
@@ -133,15 +161,23 @@ fn bind_ipc_listener(socket_path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-fn handle_connection(stream: UnixStream, backend: Arc<ControlBackend>) -> Result<(), String> {
+fn handle_connection(
+    stream: UnixStream,
+    backend: Arc<ControlBackend>,
+    slot: &mut SessionSlot,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start NE IPC runtime: {error}"))?;
-    runtime.block_on(serve_connection(stream, backend))
+    runtime.block_on(serve_connection(stream, backend, slot))
 }
 
-async fn serve_connection(stream: UnixStream, backend: Arc<ControlBackend>) -> Result<(), String> {
+async fn serve_connection(
+    stream: UnixStream,
+    backend: Arc<ControlBackend>,
+    slot: &mut SessionSlot,
+) -> Result<(), String> {
     stream
         .set_nonblocking(true)
         .map_err(|error| format!("cannot configure NE IPC socket: {error}"))?;
@@ -156,6 +192,9 @@ async fn serve_connection(stream: UnixStream, backend: Arc<ControlBackend>) -> R
         return Ok(());
     };
     if frame.kind != MessageKind::Start {
+        // Release before the terminal response so an immediate reconnect cannot race the
+        // handler thread's cleanup and receive a stale "tunnel already connected".
+        slot.release();
         let _ = write_frame_async(
             &mut stream,
             MessageKind::Error,
@@ -169,6 +208,7 @@ async fn serve_connection(stream: UnixStream, backend: Arc<ControlBackend>) -> R
         Ok(text) => {
             let trimmed = text.trim();
             if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                slot.release();
                 let _ = write_frame_async(
                     &mut stream,
                     MessageKind::Error,
@@ -181,6 +221,7 @@ async fn serve_connection(stream: UnixStream, backend: Arc<ControlBackend>) -> R
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         }
         Err(_) => {
+            slot.release();
             let _ = write_frame_async(
                 &mut stream,
                 MessageKind::Error,
@@ -200,6 +241,7 @@ async fn serve_connection(stream: UnixStream, backend: Arc<ControlBackend>) -> R
     let spec = match prepared {
         Ok(spec) => spec,
         Err(error) => {
+            slot.release();
             let message = ordonnanz_observe::redaction::redact(&error.message);
             let _ = write_frame_async(&mut stream, MessageKind::Error, 0, message.as_bytes()).await;
             return Ok(());
