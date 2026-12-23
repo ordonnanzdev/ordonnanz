@@ -825,9 +825,10 @@ impl State {
     }
 
     fn apply_firewall(&mut self, rules: &[String]) -> Response {
-        let servers = if rules.is_empty() {
+        let direct_only = rules.is_empty();
+        let servers = if direct_only {
             // Optimizer-only mode installs the fail-closed drop rule without a VPN
-            // transport permit; direct sockets stay on the physical interface.
+            // transport permit and allows direct sockets on the physical interface.
             Vec::new()
         } else {
             let Some(servers) = parse_permit_servers(rules) else {
@@ -835,6 +836,7 @@ impl State {
             };
             servers
         };
+        self.platform.set_allow_all_direct(direct_only);
         if !self.permit_servers.is_empty() && self.permit_servers != servers {
             return invalid(
                 "changing the transport permit set requires a new tunnel session".to_string(),

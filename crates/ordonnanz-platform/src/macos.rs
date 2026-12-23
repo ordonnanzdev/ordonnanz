@@ -1004,6 +1004,7 @@ pub struct MacosPlatform<R = SystemRunner> {
     holding_profile_switch: bool,
     persistent_kill_switch: bool,
     defer_direct_during_switch: bool,
+    allow_all_direct: bool,
 }
 
 impl MacosPlatform<SystemRunner> {
@@ -1037,6 +1038,7 @@ impl<R: CommandRunner> MacosPlatform<R> {
             holding_profile_switch: false,
             persistent_kill_switch: false,
             defer_direct_during_switch: false,
+            allow_all_direct: false,
         }
     }
 
@@ -1048,6 +1050,11 @@ impl<R: CommandRunner> MacosPlatform<R> {
     /// Set the physical interface used for the server permit route.
     pub fn set_physical_interface(&mut self, interface: &str) {
         self.physical_interface = Some(interface.to_string());
+    }
+
+    /// Permit all outbound traffic on the physical interface for Optimizer-only mode.
+    pub fn set_allow_all_direct(&mut self, enabled: bool) {
+        self.allow_all_direct = enabled;
     }
 
     /// Set or clear the physical default-route gateway used for the server permit route.
@@ -1461,6 +1468,13 @@ impl<R: CommandRunner> MacosPlatform<R> {
                 rules
             }
         };
+        if self.allow_all_direct
+            && let Some(physical) = &self.physical_interface
+        {
+            rules.push_str(&format!(
+                "pass out quick on {physical} all keep state (if-bound)\n"
+            ));
+        }
         if let Some(physical) = &self.physical_interface {
             use std::fmt::Write as _;
             for (uid, source_port, destination, udp) in &self.test_socket_permits {
@@ -2070,6 +2084,26 @@ mod tests {
             }
             Ok(String::new())
         }
+    }
+
+    #[test]
+    fn direct_only_pf_rules_allow_physical_interface_egress() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut platform = MacosPlatform::with_runner(RecordingRunner {
+            calls: Arc::clone(&calls),
+            services: "",
+        });
+        platform.set_interface("utun9");
+        platform.set_physical_interface("en0");
+        platform.set_allow_all_direct(true);
+        platform.replace_pf_anchor().expect("optimizer PF");
+        let calls = calls.lock().unwrap();
+        let rules = calls
+            .iter()
+            .find_map(|call| call.stdin.as_deref())
+            .expect("pf rules");
+        assert!(rules.contains("pass out on utun9 all keep state (if-bound)"));
+        assert!(rules.contains("pass out quick on en0 all keep state (if-bound)"));
     }
 
     #[test]
