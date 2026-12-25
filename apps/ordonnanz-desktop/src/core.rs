@@ -1706,7 +1706,7 @@ fn query_windows_command_line(process: windows::Win32::Foundation::HANDLE) -> Op
     // SAFETY: the kernel wrote a UNICODE_STRING at the aligned start of the buffer.
     let unicode = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<UNICODE_STRING>()) };
     let length = unicode.Length as usize;
-    if length == 0 || length % 2 != 0 || unicode.Buffer.0.is_null() {
+    if length == 0 || !length.is_multiple_of(2) || unicode.Buffer.0.is_null() {
         return None;
     }
     let base = buffer.as_ptr() as usize;

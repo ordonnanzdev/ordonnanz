@@ -2569,7 +2569,7 @@ mod authorization_tests {
     fn parses_proc_port_owners_with_addresses_and_identity() {
         let fixture = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 12345 2 00000000 100 0 0 10 0\n   1: 00000000000000000000000001000000:0035 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 999 2 00000000 100 0 0 10 0\n   2: 0100007F:0036 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 777 2 00000000 100 0 0 10 0\n";
         let owners =
-            parse_proc_port_owners(&fixture, PortTransport::Udp, 53, &|inode| match inode {
+            parse_proc_port_owners(fixture, PortTransport::Udp, 53, &|inode| match inode {
                 12345 => Some((501, "example-dns".to_string(), None)),
                 999 => Some((
                     502,
