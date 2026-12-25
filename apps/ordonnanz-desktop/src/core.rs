@@ -2631,6 +2631,7 @@ mod unix_tests {
             .expect("yes binary");
         fs::copy(source, &fake).expect("copy fake session host");
         let mut fake_child = Command::new(&fake)
+            .arg("--")
             .arg("serve")
             .arg("--socket")
             .arg(&socket)
@@ -2643,24 +2644,7 @@ mod unix_tests {
         while !daemon_pids_for_socket(&socket).contains(&fake_pid) {
             assert!(
                 Instant::now() < deadline,
-                "fake session host was not visible: pid={fake_pid} exited={:?} cmdline={:?} stat={:?} linux={:?} ps={:?}",
-                fake_child.try_wait(),
-                fs::read(format!("/proc/{fake_pid}/cmdline"))
-                    .ok()
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-                fs::read_to_string(format!("/proc/{fake_pid}/stat")).ok(),
-                linux_core_processes().map(|list| list
-                    .into_iter()
-                    .filter(|process| process.pid == fake_pid
-                        || process.command_line.contains("ordonnanz"))
-                    .map(|process| (process.pid, process.binary, process.command_line))
-                    .collect::<Vec<_>>()),
-                unix_ps_core_processes()
-                    .into_iter()
-                    .filter(|process| process.pid == fake_pid
-                        || process.command_line.contains("ordonnanz"))
-                    .map(|process| (process.pid, process.binary, process.command_line))
-                    .collect::<Vec<_>>()
+                "fake session host was not visible to process scan"
             );
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -2683,6 +2667,7 @@ mod unix_tests {
             .expect("yes binary");
         fs::copy(source, &fake).expect("copy fake daemon");
         let mut fake_child = Command::new(&fake)
+            .arg("--")
             .arg("serve")
             .arg("--socket")
             .arg(&socket)
@@ -2695,24 +2680,7 @@ mod unix_tests {
         while !daemon_pids_for_socket(&socket).contains(&fake_pid) {
             assert!(
                 Instant::now() < deadline,
-                "fake daemon was not visible: pid={fake_pid} exited={:?} cmdline={:?} stat={:?} linux={:?} ps={:?}",
-                fake_child.try_wait(),
-                fs::read(format!("/proc/{fake_pid}/cmdline"))
-                    .ok()
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-                fs::read_to_string(format!("/proc/{fake_pid}/stat")).ok(),
-                linux_core_processes().map(|list| list
-                    .into_iter()
-                    .filter(|process| process.pid == fake_pid
-                        || process.command_line.contains("ordonnanz"))
-                    .map(|process| (process.pid, process.binary, process.command_line))
-                    .collect::<Vec<_>>()),
-                unix_ps_core_processes()
-                    .into_iter()
-                    .filter(|process| process.pid == fake_pid
-                        || process.command_line.contains("ordonnanz"))
-                    .map(|process| (process.pid, process.binary, process.command_line))
-                    .collect::<Vec<_>>()
+                "fake daemon was not visible to process scan"
             );
             std::thread::sleep(POLL_INTERVAL);
         }
