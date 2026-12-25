@@ -594,13 +594,58 @@ export const routingProxyHealth = (config: JsonObject): RoutingProxyHealth => {
   };
 };
 
+export interface OptimizerDirectDomain {
+  host: string;
+  subdomains?: boolean;
+}
+
+const normalizedDirectHost = (value: string) => value.trim().toLowerCase().replace(/^\.+/, "");
+
+/** Add direct routing rules for domains saved separately by Optimizer, skipping covered hosts. */
+export const addOptimizerDirectRules = (
+  config: JsonObject,
+  domains: readonly OptimizerDirectDomain[] = [],
+): JsonObject => {
+  if (domains.length === 0) return config;
+  const next = normalizedRoutingConfig(config);
+  const route = asObject(next.route) ?? {};
+  const rules = asObjectArray(route.rules);
+  for (const domain of domains) {
+    const host = normalizedDirectHost(domain.host ?? "");
+    if (!host) continue;
+    const subdomains = Boolean(domain.subdomains);
+    const covered = rules.some((rule) => {
+      if (readString(rule.outbound) !== "direct") return false;
+      const exact = routingGroupList(rule.domain).map(normalizedDirectHost);
+      const suffixes = routingGroupList(rule.domain_suffix).map(normalizedDirectHost);
+      const suffixCovered = suffixes.some(
+        (suffix) => suffix !== "" && (host === suffix || host.endsWith("." + suffix)),
+      );
+      return suffixCovered || (!subdomains && exact.includes(host));
+    });
+    if (covered) continue;
+    rules.push(
+      subdomains
+        ? { domain_suffix: [host], outbound: "direct" }
+        : { domain: [host], outbound: "direct" },
+    );
+  }
+  route.rules = rules;
+  next.route = route;
+  return next;
+};
+
 /**
  * Restore a normal proxy fallback while preserving existing outbounds, custom rules and
  * bypass rules (for example Bypass Iran). Adds a `vless` proxy outbound only when none
  * exists, points rules that reference a missing outbound tag at the chosen proxy tag, and
- * makes that proxy the final fallback.
+ * makes that proxy the final fallback. Domains saved separately by Optimizer are added as
+ * direct rules so resetting routing does not drop them.
  */
-export const resetRoutingToDefault = (config: JsonObject): JsonObject => {
+export const resetRoutingToDefault = (
+  config: JsonObject,
+  optimizerDomains: readonly OptimizerDirectDomain[] = [],
+): JsonObject => {
   const next = normalizedRoutingConfig(config);
   const outbounds = routingOutbounds(next);
   const proxyTags = outbounds
@@ -635,5 +680,5 @@ export const resetRoutingToDefault = (config: JsonObject): JsonObject => {
   }
   route.rules = rules;
   next.route = route;
-  return next;
+  return addOptimizerDirectRules(next, optimizerDomains);
 };

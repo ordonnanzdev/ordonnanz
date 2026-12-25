@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { GameFlow } from "../daemonApi";
-import { Badge, Button, Panel, SelectField, TextField } from "../components/ui";
+import { ContextHelp, Badge, Button, Panel, SelectField, TextField } from "../components/ui";
 import { useI18n } from "../i18n";
 
 export function visibleFlows(flows: GameFlow[], protocol:string, query:string, order:string, source = "") {
@@ -89,7 +89,7 @@ export function GamingConnections({flows}: {flows:GameFlow[]}) {
     </>}
     {!!shown.length && <div ref={viewport} className="game-flow-scroll" role="region"
       aria-label="Connection list" tabIndex={0}>
-      <table aria-label="Live connections">
+      <table aria-label="Live connections" className="ui-table">
         <thead><tr>
           <th scope="col">Destination</th>
           <th scope="col">Exit</th>
@@ -131,7 +131,7 @@ export function GamingConnections({flows}: {flows:GameFlow[]}) {
         </tbody>
       </table>
     </div>}
-    {flows.some(f => f.source === "web") && <small>Web matches a browser connection to a service. GeoIP estimates can include unrelated sites on shared addresses. It may be a background request. Only identified apps use reserved slots.</small>}
+    {flows.some(f => f.source === "web") && <ContextHelp label="About web traffic identification"><small>Web matches a browser connection to a service. GeoIP estimates can include unrelated sites on shared addresses. It may be a background request. Only identified apps use reserved slots.</small></ContextHelp>}
     {!!shown.length && <small>{"First reply includes application delay. A DNS region can refer to an edge server."}</small>}
   </Panel>;
 }

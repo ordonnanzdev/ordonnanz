@@ -1,0 +1,16 @@
+{
+  "config_version": 1,
+  "outbounds": [
+    { "type": "vless", "tag": "proxy" }
+  ],
+  "route": {
+    "rules": [
+      {
+        "outbound": "proxy",
+        "domain_regex": ["[broken"],
+        "ip_cidr": ["10.0.0.0/99"]
+      }
+    ],
+    "final": "proxy"
+  }
+}

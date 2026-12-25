@@ -50,11 +50,11 @@
   --space-8: 40px;
   --space-9: 48px;
   --space-10: 64px;
-  --motion-base: 180ms;
+  --motion-base: 220ms;
   --motion-ease: cubic-bezier(.2,.8,.2,1);
-  --motion-fast: 120ms;
+  --motion-fast: 150ms;
   --motion-reduced: 0.01ms;
-  --motion-slow: 280ms;
+  --motion-slow: 320ms;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
   --font-ui: "Inter", "Vazirmatn", system-ui, sans-serif;
 }

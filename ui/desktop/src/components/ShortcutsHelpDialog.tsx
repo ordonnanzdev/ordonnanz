@@ -6,7 +6,7 @@ import {
   formatShortcut,
   shortcutDirectorySections,
 } from "../shortcuts";
-import { Button, Dialog, DialogActions } from "./ui";
+import { ContextHelp, Button, Dialog, DialogActions } from "./ui";
 
 export interface ShortcutsHelpDialogProps {
   open: boolean;
@@ -54,6 +54,7 @@ export const ShortcutsHelpDialog = ({
     <Dialog
       open={open}
       title="Keyboard shortcuts"
+      guidance="Shortcuts for the current page appear first. Search by page, action or key. Settings → Shortcuts also includes terminal dashboard bindings, including Vim-style j/k/h/l/g/G when enabled."
       size="wide"
       onClose={close}
       footer={<DialogActions dismiss={<Button onClick={close}>Close</Button>} actions={
@@ -63,10 +64,6 @@ export const ShortcutsHelpDialog = ({
         }}>Open shortcut settings</Button>
       } />}
     >
-      <p className="ui-field__hint">
-        Shortcuts for the current page appear first. Search across all pages by name, action or key.
-        Edit or clear bindings in Settings → Shortcuts.
-      </p>
       <div className="shortcut-help__search">
         <input
           className="ui-input shortcut-search"
@@ -76,10 +73,12 @@ export const ShortcutsHelpDialog = ({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
-        <span className="ui-field__hint" role="note">
-          Element shortcuts ({formatShortcut(elementHintBinding, platform)}) temporarily label
-          every visible control on the current page; press the shown key to use it.
-        </span>
+        <ContextHelp label="About element shortcuts">
+          <span className="ui-field__hint" role="note">
+            Element shortcuts ({formatShortcut(elementHintBinding, platform)}) temporarily label
+            every visible control on the current page; press the shown key to use it.
+          </span>
+        </ContextHelp>
       </div>
       {sections.length === 0 ? (
         <p className="ui-field__hint" role="status">
@@ -127,10 +126,6 @@ export const ShortcutsHelpDialog = ({
           ))}
         </div>
       )}
-      <p className="ui-field__hint" role="note">
-        The terminal dashboard (ordonnanz tui) uses its own shortcuts from the same settings page,
-        including Vim-style j/k/h/l/g/G navigation when enabled. Press Escape to close this help.
-      </p>
     </Dialog>
   );
 };

@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.IpPrefix
 import android.net.Network
 import android.net.VpnService
 import android.os.Build
@@ -25,6 +26,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.InetAddress
 import uniffi.ordonnanz_mobile.CoreException
 
 /** Android VpnService shell: establishes the TUN interface, hands its fd to Rust once. */
@@ -85,47 +88,63 @@ class OrdonnanzVpnService : VpnService() {
 
     private fun connectTunnel() {
         scope.launch {
-            val plan = VpnPlanFactory.default()
-            val builder = Builder()
-                .setSession(plan.sessionName)
-                .setMtu(plan.mtu)
-                .addAddress(plan.address, plan.prefixLength)
-            plan.routes.forEach { route -> builder.addRoute(route.address, route.prefixLength) }
-            plan.dnsServers.forEach { server -> builder.addDnsServer(server) }
-            if (plan.blocking) {
-                builder.setBlocking(true)
-            }
-            val descriptor: ParcelFileDescriptor? = try {
-                builder.establish()
-            } catch (error: RuntimeException) {
-                TunnelRuntime.controller.reportError(
-                    UiError("vpn_establish_failed", error.message ?: "Cannot establish TUN"),
-                )
-                null
-            }
-            if (descriptor == null) {
-                stopSelf()
-                return@launch
-            }
-            val fd = descriptor.detachFd()
-            try {
-                TunnelRuntime.controller.attachTunFd(fd)
-                if (!TunnelRuntime.controller.connect()) {
-                    TunnelRuntime.controller.detachTun()
-                    stopSelf()
+            val connected = withContext(Dispatchers.IO) {
+                val plan = VpnPlanFactory.default(Build.VERSION.SDK_INT)
+                val builder = Builder()
+                    .setSession(plan.sessionName)
+                    .setMtu(plan.mtu)
+                    .addAddress(plan.address, plan.prefixLength)
+                plan.routes.forEach { route -> builder.addRoute(route.address, route.prefixLength) }
+                if (
+                    plan.excludedRoutes.isNotEmpty() &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                ) {
+                    plan.excludedRoutes.forEach { route ->
+                        builder.excludeRoute(
+                            IpPrefix(InetAddress.getByName(route.address), route.prefixLength),
+                        )
+                    }
                 }
-            } catch (error: CoreException) {
-                TunnelRuntime.controller.reportError(error.toUiError())
-                TunnelRuntime.controller.detachTun()
-                stopSelf()
+                plan.dnsServers.forEach { server -> builder.addDnsServer(server) }
+                if (plan.blocking) {
+                    builder.setBlocking(true)
+                }
+                val descriptor: ParcelFileDescriptor? = try {
+                    builder.establish()
+                } catch (error: RuntimeException) {
+                    TunnelRuntime.controller.reportError(
+                        UiError("vpn_establish_failed", error.message ?: "Cannot establish TUN"),
+                    )
+                    null
+                }
+                if (descriptor == null) {
+                    return@withContext false
+                }
+                val fd = descriptor.detachFd()
+                try {
+                    TunnelRuntime.controller.attachTunFd(fd)
+                    if (!TunnelRuntime.controller.connect()) {
+                        TunnelRuntime.controller.detachTun()
+                        false
+                    } else {
+                        true
+                    }
+                } catch (error: CoreException) {
+                    TunnelRuntime.controller.reportError(error.toUiError())
+                    TunnelRuntime.controller.detachTun()
+                    false
+                }
             }
+            if (!connected) stopSelf()
         }
     }
 
     private fun disconnectAndStop() {
         scope.launch {
-            TunnelRuntime.controller.disconnect()
-            TunnelRuntime.controller.detachTun()
+            withContext(Dispatchers.IO) {
+                TunnelRuntime.controller.disconnect()
+                TunnelRuntime.controller.detachTun()
+            }
             ServiceCompat.stopForeground(this@OrdonnanzVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
         }

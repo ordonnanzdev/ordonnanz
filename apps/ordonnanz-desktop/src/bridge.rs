@@ -8,21 +8,34 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ordonnanz_control::daemon::{
     ApplyRequest, ApplyResponse, DaemonClient, DaemonClientError, DaemonError, DnsFlushResponse,
-    DnsStatusResponse, DownRequest, EventEntry, LogEntry, ProbeRequest, ProbeResponse, ProfileView,
-    RouteResolveResponse, RoutingLogEntry, SettingsResponse, StatusResponse, UpRequest,
+    DnsStatusResponse, DownRequest, EventEntry, LiveUpdateRequest, LogEntry, ProbeRequest,
+    ProbeResponse, ProfileView, RouteResolveResponse, RoutingLogEntry, SettingsResponse,
+    StatusResponse, UpRequest,
 };
+use ordonnanz_control::recovery::{HostRecoveryState, RecoveryBundle, RecoveryStatusResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::core::{CoreStart, CoreSupervisor};
 use crate::ne_host;
 
 /// Default request timeout for bridge operations.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+static RECOVERY_CHAIN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn new_recovery_chain_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let sequence = RECOVERY_CHAIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("desktop-{}-{nanos}-{sequence}", std::process::id())
+}
 
 /// Structured error returned to the webview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +88,20 @@ impl BridgeError {
     pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::transport("protocol", "EINTERNAL", message, 1)
     }
+}
+
+fn unavailable_core_error(socket: &std::path::Path, reason: &str) -> BridgeError {
+    let mut error = BridgeError::transport(
+        "unavailable",
+        "EUNAVAILABLE",
+        format!("{}: {reason}", socket.display()),
+        ordonnanz_control::daemon::EXIT_UNAVAILABLE,
+    );
+    error.hint = Some(
+        "The desktop host could not start its managed ordonnanzd core. Check the installation and permissions, then retry."
+            .to_string(),
+    );
+    error
 }
 
 impl From<DaemonClientError> for BridgeError {
@@ -264,6 +291,8 @@ pub enum BridgeCommand {
     },
     /// `GET /v1/events`.
     Events,
+    /// `GET /v1/recovery`.
+    Recovery,
     /// Bounded call to one allowlisted `/v1/` daemon control endpoint.
     Daemon {
         /// HTTP method: GET, POST, PUT, DELETE or PATCH.
@@ -302,6 +331,8 @@ pub enum BridgeResponse {
     Logs(Vec<LogEntry>),
     /// Events response.
     Events(Vec<EventEntry>),
+    /// Combined host and daemon Auto Recovery state.
+    Recovery(RecoveryBundle),
     /// Raw JSON response from a validated daemon `/v1/` endpoint.
     Daemon(Value),
 }
@@ -333,6 +364,7 @@ pub struct DesktopBridge {
     client: DaemonClient,
     timeout: Duration,
     ne_socket: Option<PathBuf>,
+    supervisor: Option<Arc<CoreSupervisor>>,
 }
 
 impl DesktopBridge {
@@ -344,6 +376,7 @@ impl DesktopBridge {
             client: DaemonClient::new(socket),
             timeout: DEFAULT_TIMEOUT,
             ne_socket: None,
+            supervisor: None,
         }
     }
 
@@ -355,7 +388,16 @@ impl DesktopBridge {
             client: DaemonClient::new(socket),
             timeout,
             ne_socket: None,
+            supervisor: None,
         }
+    }
+
+    /// Attach the core supervisor so an unavailable daemon is started or attached before a
+    /// bridge operation fails with `EUNAVAILABLE`.
+    #[must_use]
+    pub fn with_supervisor(mut self, supervisor: Arc<CoreSupervisor>) -> Self {
+        self.supervisor = Some(supervisor);
+        self
     }
 
     /// Build from `ORDONNANZ_DAEMON_SOCKET` (or the daemon's default runtime path) and
@@ -475,13 +517,29 @@ impl DesktopBridge {
     }
 
     /// Run one daemon operation off the UI thread with timeout and optional cancellation.
+    /// When a managed core is attached and the daemon endpoint is unavailable, ensure the
+    /// core is running, retry the operation once and surface the real startup failure.
     fn run_with<T, F>(&self, cancel: Option<&CancelFlag>, operation: F) -> Result<T, BridgeError>
     where
         T: Send + 'static,
-        F: FnOnce(DaemonClient) -> Result<T, DaemonClientError> + Send + 'static,
+        F: Fn(DaemonClient) -> Result<T, DaemonClientError> + Send + 'static,
     {
         let client = self.client.clone();
-        self.run_worker(cancel, move || operation(client).map_err(BridgeError::from))
+        let supervisor = self.supervisor.clone();
+        self.run_worker(cancel, move || {
+            match operation(client.clone()).map_err(BridgeError::from) {
+                Err(error) if error.code == "EUNAVAILABLE" => {
+                    let Some(supervisor) = supervisor.as_ref() else {
+                        return Err(error);
+                    };
+                    if let CoreStart::Unavailable(reason) = supervisor.ensure() {
+                        return Err(unavailable_core_error(client.socket(), &reason));
+                    }
+                    operation(client).map_err(BridgeError::from)
+                }
+                result => result,
+            }
+        })
     }
 
     fn start_network_extension(
@@ -565,7 +623,10 @@ impl DesktopBridge {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let request = DownRequest { force: Some(force) };
+        let request = DownRequest {
+            force: Some(force),
+            reconcile: None,
+        };
         let status = self.run_with(cancel, move |client| client.down(&request))?;
         if self.native_session_state()? != 0 {
             return Err(BridgeError::timeout());
@@ -632,6 +693,8 @@ impl DesktopBridge {
         let request = UpRequest {
             profile,
             wait: Some(false),
+            auto_recovery: Some(true),
+            recovery_chain: Some(new_recovery_chain_id()),
         };
         self.run_with(cancel, move |client| client.up(&request))
     }
@@ -663,7 +726,10 @@ impl DesktopBridge {
         if use_native {
             return self.stop_network_extension(force, cancel);
         }
-        let request = DownRequest { force: Some(force) };
+        let request = DownRequest {
+            force: Some(force),
+            reconcile: None,
+        };
         self.run_with(cancel, move |client| client.down(&request))
     }
 
@@ -735,7 +801,10 @@ impl DesktopBridge {
     }
 
     fn force_down_and_verify_idle(&self) -> Result<StatusResponse, BridgeError> {
-        let request = DownRequest { force: Some(true) };
+        let request = DownRequest {
+            force: Some(true),
+            reconcile: Some(true),
+        };
         self.run_with(None, move |client| client.down(&request))?;
         let status = self.status()?;
         if status.state != "idle" {
@@ -801,12 +870,20 @@ impl DesktopBridge {
             BridgeCommand::Events => self
                 .run_with(cancel, |client| client.events())
                 .map(BridgeResponse::Events),
+            BridgeCommand::Recovery => self
+                .run_with(cancel, |client| client.recovery_status())
+                .map(|status: RecoveryStatusResponse| {
+                    BridgeResponse::Recovery(RecoveryBundle {
+                        host: HostRecoveryState::default(),
+                        daemon: status.report,
+                    })
+                }),
             BridgeCommand::Daemon { method, path, body } => {
                 let method =
                     validate_bridge_request(&method, &path).map_err(BridgeError::invalid)?;
                 self.run_with(cancel, move |client| {
-                    let bytes = match body {
-                        Some(value) => serde_json::to_vec(&value).map_err(|error| {
+                    let bytes = match body.as_ref() {
+                        Some(value) => serde_json::to_vec(value).map_err(|error| {
                             DaemonClientError::Protocol(format!("cannot encode request: {error}"))
                         })?,
                         None if matches!(method.as_str(), "GET" | "DELETE") => Vec::new(),
@@ -888,6 +965,15 @@ impl DesktopBridge {
         self.down_with(force, None)
     }
 
+    /// `POST /v1/live-update`.
+    pub fn live_update(&self, action: &str, transaction: &str) -> Result<bool, BridgeError> {
+        let request = LiveUpdateRequest {
+            transaction: transaction.to_string(),
+            action: action.to_string(),
+        };
+        self.run_with(None, move |client| client.live_update(&request))
+    }
+
     /// `POST /v1/apply`.
     pub fn apply(&self, config: Value, dry_run: bool) -> Result<ApplyResponse, BridgeError> {
         let request = ApplyRequest { config, dry_run };
@@ -947,15 +1033,44 @@ impl DesktopBridge {
     pub fn events(&self) -> Result<Vec<EventEntry>, BridgeError> {
         self.run_with(None, |client| client.events())
     }
+
+    /// Combined host core supervisor and daemon Auto Recovery state.
+    pub fn recovery_bundle(
+        &self,
+        supervisor: &crate::core::CoreSupervisor,
+    ) -> Result<RecoveryBundle, BridgeError> {
+        let host = supervisor.host_recovery_state();
+        let daemon = match self.run_with(None, |client| client.recovery_status()) {
+            Ok(status) => status.report,
+            Err(error)
+                if matches!(error.kind.as_str(), "unavailable" | "timeout" | "cancelled") =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(RecoveryBundle { host, daemon })
+    }
 }
 
 /// Invoke a typed bridge command from Tauri.
 #[tauri::command]
 pub async fn bridge_execute(
     state: tauri::State<'_, DesktopBridge>,
+    supervisor: tauri::State<'_, Arc<crate::core::CoreSupervisor>>,
     command: BridgeCommand,
 ) -> Result<BridgeResponse, BridgeError> {
     let bridge = state.inner().clone();
+    if matches!(&command, BridgeCommand::Recovery) {
+        let supervisor = Arc::clone(supervisor.inner());
+        return tauri::async_runtime::spawn_blocking(move || {
+            bridge
+                .recovery_bundle(&supervisor)
+                .map(BridgeResponse::Recovery)
+        })
+        .await
+        .map_err(|error| BridgeError::internal(error.to_string()))?;
+    }
     tauri::async_runtime::spawn_blocking(move || bridge.execute(command, None))
         .await
         .map_err(|error| BridgeError::internal(error.to_string()))?
@@ -1118,6 +1233,19 @@ pub async fn daemon_events(
         .map_err(|error| BridgeError::internal(error.to_string()))?
 }
 
+/// Tauri command: combined host and daemon Auto Recovery state.
+#[tauri::command]
+pub async fn daemon_recovery(
+    state: tauri::State<'_, DesktopBridge>,
+    supervisor: tauri::State<'_, Arc<crate::core::CoreSupervisor>>,
+) -> Result<RecoveryBundle, BridgeError> {
+    let bridge = state.inner().clone();
+    let supervisor = Arc::clone(supervisor.inner());
+    tauri::async_runtime::spawn_blocking(move || bridge.recovery_bundle(&supervisor))
+        .await
+        .map_err(|error| BridgeError::internal(error.to_string()))?
+}
+
 // A daemon can have an outbound before the provider applies its routes.
 // -2 denotes a connection outside this host's native session.
 fn reconcile_native_session(status: &mut StatusResponse, native: i32) {
@@ -1163,7 +1291,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    struct MockBackend;
+    #[derive(Default)]
+    struct MockBackend {
+        up_requests: std::sync::Mutex<Vec<UpRequest>>,
+    }
 
     #[cfg(unix)]
     impl DaemonBackend for MockBackend {
@@ -1175,6 +1306,9 @@ mod tests {
             })
         }
         fn up(&self, request: UpRequest) -> Result<StatusResponse, DaemonError> {
+            if let Ok(mut requests) = self.up_requests.lock() {
+                requests.push(request.clone());
+            }
             if request.profile.as_deref() == Some("missing") {
                 return Err(DaemonError::not_found("profile `missing` does not exist"));
             }
@@ -1618,13 +1752,14 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn start_daemon(name: &str) -> PathBuf {
+    fn start_daemon(name: &str) -> (PathBuf, Arc<MockBackend>) {
         let path = temp_socket(name);
         let _ = std::fs::remove_file(&path);
-        let backend = Arc::new(MockBackend) as Arc<dyn DaemonBackend>;
+        let backend = Arc::new(MockBackend::default());
+        let daemon = Arc::clone(&backend) as Arc<dyn DaemonBackend>;
         let thread_path = path.clone();
         std::thread::spawn(move || {
-            let _ = serve_control_socket(&thread_path, backend);
+            let _ = serve_control_socket(&thread_path, daemon);
         });
         for _ in 0..100 {
             if path.exists() {
@@ -1632,13 +1767,13 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        path
+        (path, backend)
     }
 
     #[cfg(unix)]
     #[test]
     fn bridge_commands_cover_existing_daemon_endpoints_and_error_envelopes() {
-        let path = start_daemon("commands");
+        let (path, backend) = start_daemon("commands");
         let bridge = DesktopBridge::new(path);
         let status = bridge.status().expect("status");
         assert_eq!(status.state, "idle");
@@ -1649,6 +1784,19 @@ mod tests {
         assert_eq!(missing.code, "ENOENT");
         assert_eq!(missing.kind, "api");
         assert_eq!(missing.exit, 1);
+        let captured = backend.up_requests.lock().expect("captured up requests");
+        assert_eq!(captured.len(), 2);
+        for request in captured.iter() {
+            assert_eq!(request.auto_recovery, Some(true));
+            assert!(
+                request
+                    .recovery_chain
+                    .as_deref()
+                    .is_some_and(|chain| chain.starts_with("desktop-") && chain.len() > 8)
+            );
+        }
+        assert_ne!(captured[0].recovery_chain, captured[1].recovery_chain);
+        drop(captured);
         let route = bridge
             .resolve_route("example.com".to_string(), "tcp".to_string(), 443)
             .expect("route");
@@ -1730,6 +1878,27 @@ mod tests {
         assert_eq!(
             default_control_socket(None, None, None),
             PathBuf::from("/tmp/ordonnanz/run/control.sock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_daemon_reports_managed_core_start_failure() {
+        let path = temp_socket("managed-missing");
+        let _ = std::fs::remove_file(&path);
+        let missing = path.with_extension("missing-ordonnanzd");
+        let supervisor = Arc::new(crate::core::CoreSupervisor::new(
+            path.clone(),
+            Some(missing),
+        ));
+        let bridge = DesktopBridge::new(path).with_supervisor(supervisor);
+        let error = bridge.status().expect_err("unavailable");
+        assert_eq!(error.code, "EUNAVAILABLE");
+        assert!(error.message.contains("not found"));
+        assert!(
+            error
+                .hint
+                .is_some_and(|hint| hint.contains("managed ordonnanzd core"))
         );
     }
 

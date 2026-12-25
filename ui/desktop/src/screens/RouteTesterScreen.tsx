@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { networkApi, type RouteTraceResponse } from "../daemonApi";
 import { useI18n } from "../i18n";
+import { useDesktopLayout } from "../desktopLayout";
 import { Button, EmptyState, ErrorBanner, KeyValue, Panel, SelectField, StatusBadge, TextField } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
 import { createBackgroundTests } from "../backgroundTests";
@@ -37,6 +38,7 @@ export const RouteTesterScreen = ({
   initialError,
 }: RouteTesterScreenProps) => {
   const { t } = useI18n();
+  const { layout } = useDesktopLayout();
   const traceTest = routeTraces.useTests().get("route");
   const [target, setTarget] = useState(initialTarget ?? traceTest?.input.target ?? "");
   const [network, setNetwork] = useState(initialNetwork ?? traceTest?.input.network ?? "tcp");
@@ -64,7 +66,7 @@ export const RouteTesterScreen = ({
       <Panel
         title={t("nav.routeTester")}
         shortcut="route-tester.form"
-        description="Explain and trace how the active router would classify a domain or IP flow without sending traffic."
+        guidance="Explain and trace how the active router would classify a domain or IP flow without sending traffic."
         actions={!traceTest?.running && (trace || error) && <Button onClick={() => {
           routeTraces.clearFinished("route", { keepInput: true });
           setSeedTrace(undefined);
@@ -110,14 +112,14 @@ export const RouteTesterScreen = ({
       ) : !trace ? (
         <EmptyState
           title={error ? "Trace did not complete" : "No trace yet"}
-          description="Enter a destination and port to see the matched rule, stage, outbound and evaluated rules."
+          description={layout === "detailed" ? "Enter a destination and port to see the matched rule, stage, outbound and evaluated rules." : undefined}
         />
       ) : (
-        <>
+        <div className="route-tester-result-grid">
           <Panel
             title="Decision"
             shortcut="route-tester.decision"
-            description={<TruncatedText text={describeTraceDecision(trace)} maxChars={110} />}
+            description={describeTraceDecision(trace)}
           >
             <dl className="connection-metrics__grid">
               <KeyValue label="Target">
@@ -147,12 +149,12 @@ export const RouteTesterScreen = ({
               <KeyValue label="Rules checked"><span dir="ltr">{trace.rules_checked}</span></KeyValue>
             </dl>
           </Panel>
-          <Panel title="Evaluated rules" shortcut="route-tester.rules" description="Rules the router tested in evaluation order.">
+          <Panel title="Evaluated rules" shortcut="route-tester.rules" guidance="Rules the router tested in evaluation order.">
             {trace.matches.length === 0 ? (
               <p className="ui-field__hint">The final outbound answered without evaluating any rule.</p>
             ) : (
               <div className="log-table-wrap">
-                <table className="log-table">
+                <table className="ui-table log-table">
                   <caption className="ui-visually-hidden">Route trace matches</caption>
                   <thead>
                     <tr>
@@ -181,7 +183,7 @@ export const RouteTesterScreen = ({
               </div>
             )}
           </Panel>
-        </>
+        </div>
       )}
     </div>
   );

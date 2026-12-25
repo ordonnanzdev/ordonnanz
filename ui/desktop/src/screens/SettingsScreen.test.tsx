@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n";
+import { DesktopLayoutProvider } from "../desktopLayout";
 import { ThemeProvider } from "../theme";
 import type { SettingsDocument, SettingsResponse } from "../daemonApi";
 import {
@@ -116,12 +117,15 @@ describe("desktop settings screen", () => {
     expect(html).toContain("ChaCha20-Poly1305 with PBKDF2-HMAC-SHA256");
     expect(html).toContain("Closing the window hides the app in the tray and keeps it running");
     expect(html).toContain("Reconnect after a network interruption");
+    expect(html).toContain("Auto Recovery");
+    expect(html).toContain("Finds and fixes known local connection problems");
+    expect(html).toContain("Before closing an app or stopping a service that uses the DNS port");
     expect(html).toContain("Interface mode");
     expect(html).toMatch(/<option value="basic"[^>]*>Basic<\/option>/);
     expect(html).toMatch(/<option value="advanced"[^>]*>Advanced<\/option>/);
     expect(html).toContain("Reset all Connection tips");
-    expect(html).toContain("0 of 7 tips hidden on this page.");
-    expect(html).toContain("Backups include secrets only when you choose.");
+    expect(html).toContain("0 of 8 tips hidden on this page.");
+    expect(html).not.toContain("Backups include secrets only when you choose.");
     expect(html).toContain("Settings sections");
     expect(SETTINGS_SECTION_BUTTONS.map((section) => section.label)).toContain("macOS widgets & controls");
     expect(SETTINGS_SECTION_BUTTONS.map((section) => section.label)).toContain("Linux desktop");
@@ -171,6 +175,12 @@ describe("desktop settings screen", () => {
     const html = render();
     expect(html).toContain('role="tablist"');
     expect(html).toContain('aria-label="Settings sections"');
+    expect(html).toContain('aria-orientation="vertical"');
+    expect(html).toContain("ui-tabs--vertical");
+    expect(html).toContain("Interface");
+    expect(html).toContain("Security &amp; backup");
+    expect(html).toContain("Help &amp; setup");
+    expect(html).toContain('aria-label="Settings sections selector"');
     const tabs = [...html.matchAll(/<button[^>]*role="tab"/g)].map((match) => match[0]);
     const visibleSections = settingsSectionsForPlatform("macos");
     expect(tabs).toHaveLength(visibleSections.length);
@@ -219,9 +229,11 @@ describe("desktop settings screen", () => {
     expect(fallback).toMatch(/<button[^>]*role="tab"[^>]*aria-selected="true"[^>]*>Appearance<\/button>/);
   });
 
-  it("starts clean with Save disabled until a change is made", () => {
+  it("hides the Settings action footer when there are no unsaved changes", () => {
     const html = render();
-    expect(html).toContain('disabled=""><span>Save</span>');
+    expect(html).not.toContain('aria-label="Settings changes"');
+    expect(html).not.toContain('data-shortcut="settings.save"');
+    expect(html).not.toContain('data-shortcut="settings.reset"');
   });
 
   it("parses and rejects backup documents and formats bridge failures", () => {
@@ -310,7 +322,7 @@ describe("desktop settings screen", () => {
       expect(html).not.toContain("Widget and control profile");
       expect(html).not.toContain("Widget refresh interval");
       expect(html).not.toContain("samples traffic every second");
-      expect(html).toContain("0 of 6 tips hidden on this page.");
+      expect(html).toContain("0 of 7 tips hidden on this page.");
       expect(html).not.toContain("macOS Shield");
     }
     expect(settingsSectionsForPlatform("linux").map((section) => section.id)).not.toContain(
@@ -334,6 +346,33 @@ describe("desktop settings screen", () => {
     expect(BACKUP_SECTION_KEYS).toContain("native_surfaces");
     expect(BACKUP_SECTION_KEYS).toContain("shortcuts");
     expect(backupSectionsForPlatform("linux")).toContain("shortcuts");
+  });
+
+  it("lists optional discovery tips with individual reset actions when dismissed", () => {
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => key === "ordonnanz.desktop.dismissedTips"
+          ? JSON.stringify(["profiles:import-profile"])
+          : null,
+        setItem: () => undefined,
+      },
+      dispatchEvent: () => true,
+    });
+    const html = renderToStaticMarkup(
+      <ThemeProvider>
+        <I18nProvider>
+          <SettingsScreen initial={response} initialSection="settings-tips" />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    expect(html).toContain("Profiles");
+    expect(html).toContain("Import a profile");
+    expect(html).toContain("Hidden after choosing Don&#x27;t show again.");
+    expect(html).toContain("Show tip again");
+    expect(html).toContain("Reset all Profiles tips");
+    expect(html).toContain("Optimizer");
+    expect(html).toContain("View preferences");
+    expect(html).toContain("Available in context.");
   });
 
   it("shows individual restore actions only for dismissed security tips", () => {
@@ -513,5 +552,38 @@ describe("desktop settings screen", () => {
     );
     expect(html).toMatch(/<button[^>]*role="tab"[^>]*aria-selected="true"[^>]*>Appearance<\/button>/);
     expect(html).not.toContain("settings-native-surfaces");
+  });
+
+  it("shows the sidebar connection panel preference on by default and respects saved false", () => {
+    const switchByLabel = (html: string, label: string) => {
+      const labelMatch = html.match(new RegExp(`<label id="([^"]+)" class="ui-switch__label" for="[^"]+">${label}</label>`));
+      expect(labelMatch).not.toBeNull();
+      const labelId = labelMatch?.[1];
+      return [...html.matchAll(/<button\b[^>]*role="switch"[^>]*>/g)]
+        .map((match) => match[0])
+        .find((tag) => tag.includes(`aria-labelledby="${labelId}"`)) ?? "";
+    };
+    const renderWithLayout = () => renderToStaticMarkup(
+      <ThemeProvider>
+        <I18nProvider>
+          <DesktopLayoutProvider>
+            <SettingsScreen initial={response} />
+          </DesktopLayoutProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    const enabled = renderWithLayout();
+    expect(enabled).toContain("Sidebar connection panel");
+    expect(enabled).toContain("Show connection status, live session telemetry and a quick Connect or Disconnect action");
+    expect(switchByLabel(enabled, "Sidebar connection panel")).toContain('aria-checked="true"');
+
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => key === "ordonnanz.desktop.sidebarConnectionPanel" ? "false" : null,
+        setItem: () => undefined,
+      },
+    });
+    const disabled = renderWithLayout();
+    expect(switchByLabel(disabled, "Sidebar connection panel")).toContain('aria-checked="false"');
   });
 });

@@ -37,8 +37,8 @@ use tokio::task::JoinHandle;
 use crate::connector::{OutboundConfig, connect_outbound_udp, connect_pooled};
 use crate::datagrams::{DatagramHalves, DatagramTerminator};
 use crate::flows::{
-    AppFocus, ArrivalVariation, DownloadPace, FlowKey, FlowTable, FocusSignal, ReplyClass,
-    Transport,
+    AppFocus, AppRoutePolicy, ArrivalVariation, DownloadPace, FlowKey, FlowTable, FocusSignal,
+    ReplyClass, TrafficPriority, Transport,
 };
 #[cfg(test)]
 use crate::outbound::VlessOutboundConfig;
@@ -49,6 +49,8 @@ const CHANNEL_CHUNK: usize = 16 * 1024;
 const PUMP_CHUNK: usize = 8192;
 const CHANNEL_CAPACITY: usize = 32;
 const DEFAULT_TCP_BUFFER: usize = 64 * 1024;
+const BULK_TCP_BUFFER_MAX: usize = 512 * 1024;
+const MAX_BULK_FLOWS: usize = 32;
 
 /// Why a flow terminator refused a packet or configuration.
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +110,11 @@ pub struct FlowRouteInfo {
 pub trait FlowDialer: Send + Sync {
     /// Optional local DNS hint for scheduling. Never resolve a name on this path.
     fn cached_domain(&self, _ip: std::net::IpAddr) -> Option<String> {
+        None
+    }
+
+    /// Optional last observed name for download classification. Never resolves.
+    fn resolved_domain(&self, _ip: std::net::IpAddr) -> Option<String> {
         None
     }
 
@@ -186,6 +193,10 @@ impl ProfileDialer {
 impl FlowDialer for ProfileDialer {
     fn cached_domain(&self, ip: IpAddr) -> Option<String> {
         self.domains.as_ref()?.scheduling_hint(ip)
+    }
+
+    fn resolved_domain(&self, ip: IpAddr) -> Option<String> {
+        self.domains.as_ref()?.lookup(ip)
     }
 
     fn dial(
@@ -428,6 +439,14 @@ pub trait FlowObserver: Send + Sync {
     fn interactive_udp(&self, _id: u64) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         None
     }
+    /// Per-flow user-defined app route preference. `None` while attribution is pending.
+    fn app_route(&self, _id: u64) -> Option<tokio::sync::watch::Receiver<Option<AppRoutePolicy>>> {
+        None
+    }
+    /// User-controlled priority for detected traffic types in Other.
+    fn traffic_priority(&self) -> TrafficPriority {
+        TrafficPriority::default()
+    }
     /// Subscribe for route selection only while game mode is enabled.
     fn game_route(&self, id: u64) -> Option<tokio::sync::watch::Receiver<Option<bool>>> {
         self.gaming(id)
@@ -477,6 +496,7 @@ struct FlowEntry {
     pending_download: Option<(Vec<u8>, usize)>,
     gaming: Option<tokio::sync::watch::Receiver<Option<bool>>>,
     game_batch: bool,
+    bulk: bool,
     focus: Option<Arc<FocusSignal>>,
     focus_batch: AppFocus,
     pace: DownloadPace,
@@ -775,8 +795,13 @@ impl TcpTerminator {
     }
 
     fn create_listener(&mut self, key: &FlowKey, target: SocketAddr) -> Result<(), NetstackError> {
+        let host = self.dialer.resolved_domain(target.ip());
+        let bulk = host.as_deref().is_some_and(crate::traffic::bulk_host)
+            && self.flows.values().filter(|flow| flow.bulk).count() < MAX_BULK_FLOWS;
         let ring = if self.flows.len() >= self.config.max_flows {
             self.config.tcp_buffer.min(16 * 1024)
+        } else if bulk {
+            bulk_tcp_buffer(self.config.tcp_buffer)
         } else {
             self.config.tcp_buffer
         };
@@ -819,6 +844,7 @@ impl TcpTerminator {
                     .and_then(|o| o.app_focus(flow.id.as_u64())),
                 focus_batch: AppFocus::Standard,
                 game_batch: gaming.as_ref().is_some_and(|rx| *rx.borrow() == Some(true)),
+                bulk,
                 gaming,
                 pace: DownloadPace::default(),
                 upload_finished: false,
@@ -910,12 +936,29 @@ impl TcpTerminator {
             }
             if !flow.dial_started {
                 flow.dial_started = true;
+                let download_host = dialer
+                    .resolved_domain(key.destination.ip())
+                    .as_deref()
+                    .is_some_and(crate::traffic::download_host);
+                let bulk_host = dialer
+                    .resolved_domain(key.destination.ip())
+                    .as_deref()
+                    .is_some_and(crate::traffic::bulk_host);
                 flow.pace = DownloadPace::new(self.config.adaptive_jitter)
-                    .with_domain(dialer.cached_domain(key.destination.ip()));
-                let (upload_tx, upload_rx) = mpsc::channel(self.config.tcp_queue_chunks);
+                    .with_domain(dialer.cached_domain(key.destination.ip()))
+                    .with_download_host(download_host);
+                flow.bulk |= bulk_host;
+                let upload_depth = if flow.bulk {
+                    (self.config.tcp_queue_chunks.saturating_mul(2)).min(64)
+                } else {
+                    self.config.tcp_queue_chunks
+                };
+                let (upload_tx, upload_rx) = mpsc::channel(upload_depth);
                 let depth = self.config.tcp_queue_chunks;
                 let capacity = if self.config.stream_buffer_mib == 0 {
                     depth
+                } else if flow.bulk {
+                    4 * depth
                 } else if self.config.adaptive_jitter {
                     3 * depth
                 } else {
@@ -941,6 +984,7 @@ impl TcpTerminator {
                     DownloadQueue {
                         sender: download_tx,
                         base: depth,
+                        bulk: flow.bulk,
                         adaptive: self.config.adaptive_jitter,
                         upload_first: self.config.priority.order.upload_first(),
                         pool: self.download_pool.clone(),
@@ -1240,7 +1284,12 @@ async fn run_flow_loop_inner<D: TunDevice>(
             }
             continue;
         }
-        let mut replies = ReplyBatch::new(config.priority);
+        let traffic = observer
+            .as_ref()
+            .map_or(TrafficPriority::default(), |observer| {
+                observer.traffic_priority()
+            });
+        let mut replies = ReplyBatch::new(config.priority, traffic);
         let now = std::time::Instant::now();
         for packet in udp {
             replies.push(datagrams.reply_class(&packet, now), packet);
@@ -1263,6 +1312,9 @@ struct ReplyBatch {
     game_run: u8,
     order: [ReplyClass; 3],
     queues: [VecDeque<Vec<u8>>; 3],
+    downloads_first: VecDeque<Vec<u8>>,
+    download_run: u8,
+    traffic: TrafficPriority,
     normal: VecDeque<Vec<u8>>,
     policy: TunPriority,
     first_run: u8,
@@ -1274,12 +1326,12 @@ struct ReplyBatch {
 #[cfg(test)]
 impl Default for ReplyBatch {
     fn default() -> Self {
-        Self::new(TunPriority::default())
+        Self::new(TunPriority::default(), TrafficPriority::default())
     }
 }
 
 impl ReplyBatch {
-    fn new(policy: TunPriority) -> Self {
+    fn new(policy: TunPriority, traffic: TrafficPriority) -> Self {
         use ReplyClass::{Download, Playback, Upload};
         let order = match policy.order {
             PriorityOrder::PlaybackUploadDownload => [Playback, Upload, Download],
@@ -1296,6 +1348,9 @@ impl ReplyBatch {
             chat: VecDeque::new(),
             chat_served: false,
             game_run: 0,
+            downloads_first: VecDeque::new(),
+            download_run: 0,
+            traffic,
             normal: VecDeque::new(),
             policy,
             first_run: 0,
@@ -1312,15 +1367,36 @@ impl ReplyBatch {
         }
     }
 
-    fn push(&mut self, class: ReplyClass, packet: Vec<u8>) {
-        if class == ReplyClass::Gaming {
-            self.games.push_back(packet);
-        } else if class == ReplyClass::Interactive {
-            self.chat.push_back(packet);
-        } else if let Some(rank) = self.order.iter().position(|candidate| *candidate == class) {
+    fn push_rank(&mut self, packet: Vec<u8>, class: ReplyClass) {
+        if let Some(rank) = self.order.iter().position(|candidate| *candidate == class) {
             self.queues[rank].push_back(packet);
         } else {
             self.normal.push_back(packet);
+        }
+    }
+
+    fn push(&mut self, class: ReplyClass, packet: Vec<u8>) {
+        match class {
+            ReplyClass::Gaming => self.games.push_back(packet),
+            ReplyClass::Interactive => self.chat.push_back(packet),
+            ReplyClass::Download if self.traffic.downloads_over_apps && self.traffic.downloads => {
+                self.downloads_first.push_back(packet);
+            }
+            ReplyClass::Download if self.traffic.downloads => {
+                self.push_rank(packet, ReplyClass::Download);
+            }
+            ReplyClass::Download => self.normal.push_back(packet),
+            ReplyClass::Video if self.traffic.video => {
+                self.push_rank(packet, ReplyClass::Playback);
+            }
+            ReplyClass::Video => self.normal.push_back(packet),
+            ReplyClass::Media if self.traffic.media => {
+                self.push_rank(packet, ReplyClass::Playback);
+            }
+            ReplyClass::Media => self.normal.push_back(packet),
+            ReplyClass::Playback => self.push_rank(packet, ReplyClass::Playback),
+            ReplyClass::Upload => self.push_rank(packet, ReplyClass::Upload),
+            ReplyClass::Normal => self.normal.push_back(packet),
         }
     }
 
@@ -1352,6 +1428,48 @@ impl ReplyBatch {
         self.second_run = 0;
         2
     }
+}
+
+#[test]
+fn downloads_above_apps_take_first_turns_and_apps_still_progress() {
+    let traffic = TrafficPriority {
+        downloads: true,
+        downloads_over_apps: true,
+        ..TrafficPriority::default()
+    };
+    let mut batch = ReplyBatch::new(TunPriority::default(), traffic);
+    for i in 0..8 {
+        batch.push(ReplyClass::Download, vec![i]);
+    }
+    batch.push(ReplyClass::Gaming, vec![10]);
+    batch.push(ReplyClass::Interactive, vec![11]);
+    let sent: Vec<u8> = batch.flatten().collect();
+    assert_eq!(sent, [0, 1, 2, 3, 10, 11, 4, 5, 6, 7]);
+}
+
+#[test]
+fn traffic_type_switches_demote_detected_classes() {
+    let off = TrafficPriority {
+        downloads: false,
+        downloads_over_apps: false,
+        video: false,
+        media: false,
+    };
+    let mut batch = ReplyBatch::new(TunPriority::default(), off);
+    batch.push(ReplyClass::Download, vec![1]);
+    batch.push(ReplyClass::Video, vec![2]);
+    batch.push(ReplyClass::Media, vec![3]);
+    batch.push(ReplyClass::Normal, vec![4]);
+    assert_eq!(batch.flatten().collect::<Vec<_>>(), [1, 2, 3, 4]);
+    let mut batch = ReplyBatch::new(TunPriority::default(), TrafficPriority::default());
+    batch.push(ReplyClass::Download, vec![1]);
+    batch.push(ReplyClass::Video, vec![2]);
+    batch.push(ReplyClass::Media, vec![3]);
+    batch.push(ReplyClass::Normal, vec![4]);
+    let sent: Vec<u8> = batch.flatten().collect();
+    assert_eq!(&sent[..2], [2, 3]);
+    assert!(sent.contains(&1) && sent.contains(&4));
+    assert!(sent.iter().position(|id| *id == 1) < sent.iter().position(|id| *id == 4));
 }
 
 #[test]
@@ -1388,6 +1506,14 @@ impl Iterator for ReplyBatch {
     type Item = Vec<u8>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // Downloads selected above apps get up to four first turns in each
+        // round while prioritized apps keep their bounded turns.
+        if self.traffic.downloads_over_apps && self.traffic.downloads && self.download_run < 4 {
+            if let Some(packet) = self.downloads_first.pop_front() {
+                self.download_run += 1;
+                return Some(packet);
+            }
+        }
         // Each round reserves up to three game replies, one chat reply and
         // one turn of the existing scheduler. Skip empty lanes immediately.
         if !self.games.is_empty() && self.game_run < 3 {
@@ -1400,7 +1526,13 @@ impl Iterator for ReplyBatch {
         }
         self.game_run = 0;
         self.chat_served = false;
-        if self.normal.is_empty() && self.queues.iter().all(VecDeque::is_empty) {
+        self.download_run = 0;
+        let queues_empty = self.queues.iter().all(VecDeque::is_empty);
+        if self.normal.is_empty() && queues_empty {
+            if let Some(packet) = self.downloads_first.pop_front() {
+                self.download_run = 1;
+                return Some(packet);
+            }
             if !self.games.is_empty() {
                 self.game_run = 1;
                 return self.games.pop_front();
@@ -1409,8 +1541,7 @@ impl Iterator for ReplyBatch {
             return self.chat.pop_front();
         }
         if !self.normal.is_empty()
-            && (self.priority_run >= self.policy.normal_interval
-                || self.queues.iter().all(VecDeque::is_empty))
+            && (self.priority_run >= self.policy.normal_interval || queues_empty)
         {
             self.priority_run = 0;
             return self.normal.pop_front();
@@ -1466,9 +1597,17 @@ impl DownloadBurst {
 struct DownloadQueue {
     upload_first: bool,
     base: usize,
+    bulk: bool,
     adaptive: bool,
     sender: mpsc::Sender<DownloadMsg>,
     pool: Arc<Semaphore>,
+}
+
+/// Recognized downloads get a larger per-flow ring so one transfer can use
+/// available bandwidth. The count is bounded by `MAX_BULK_FLOWS`.
+fn bulk_tcp_buffer(base: usize) -> usize {
+    base.saturating_mul(4)
+        .clamp(128 * 1024, BULK_TCP_BUFFER_MAX)
 }
 
 impl DownloadQueue {
@@ -1542,15 +1681,26 @@ async fn run_outbound(
     let (mut reader, mut writer) = tokio::io::split(outbound);
     let upload = pump_upload(&mut writer, &mut upload_rx, reply_ready.as_deref());
     let download = async {
-        let mut buffer = crate::splice::AdaptiveReadBuffer::new(PUMP_CHUNK);
+        let chunk = if downloads.bulk {
+            2 * PUMP_CHUNK
+        } else {
+            PUMP_CHUNK
+        };
+        let mut buffer = crate::splice::AdaptiveReadBuffer::new(chunk);
         let mut burst = DownloadBurst::default();
         let mut hint = crate::traffic::ResponseHint::default();
         let mut received = 0u64;
         let mut consecutive_reads = 0;
         let mut limit = 0;
         loop {
-            let deadline = burst.deadline(tokio::time::Instant::now());
-            let extra = if deadline.is_some() {
+            let deadline = if downloads.bulk {
+                None
+            } else {
+                burst.deadline(tokio::time::Instant::now())
+            };
+            let extra = if downloads.bulk {
+                downloads.base.saturating_mul(3)
+            } else if deadline.is_some() {
                 burst.extra_slots(downloads.base)
             } else {
                 0
@@ -2302,11 +2452,14 @@ mod tests {
                 (PriorityStrength::Strong, [0, 0, 0, 0, 1, 0]),
             ] {
                 for interval in [1, 2, 4] {
-                    let mut batch = ReplyBatch::new(TunPriority {
-                        order,
-                        strength,
-                        normal_interval: interval,
-                    });
+                    let mut batch = ReplyBatch::new(
+                        TunPriority {
+                            order,
+                            strength,
+                            normal_interval: interval,
+                        },
+                        TrafficPriority::default(),
+                    );
                     for seq in 0..32 {
                         for (id, class) in ranks.into_iter().chain([Normal]).enumerate() {
                             batch.push(class, vec![id as u8, seq]);
@@ -2471,6 +2624,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(4);
         let queue = DownloadQueue {
             base: 2,
+            bulk: false,
             adaptive: false,
             upload_first: true,
             sender,
@@ -2672,6 +2826,7 @@ mod tests {
             uploads,
             DownloadQueue {
                 base: 2,
+                bulk: false,
                 adaptive: true,
                 upload_first: true,
                 sender,
@@ -2737,6 +2892,7 @@ mod tests {
             uploads,
             DownloadQueue {
                 base: downloads.max_capacity() / 2,
+                bulk: false,
                 adaptive: false,
                 upload_first: true,
                 sender: downloads,
@@ -2796,6 +2952,7 @@ mod tests {
             uploads,
             DownloadQueue {
                 base: downloads.max_capacity() / 2,
+                bulk: false,
                 adaptive: false,
                 upload_first,
                 sender: downloads,
@@ -3168,6 +3325,14 @@ mod tests {
             flow.download_rx.as_ref().expect("download").max_capacity(),
             12
         );
+    }
+
+    #[test]
+    fn recognized_download_ring_is_bounded_and_never_smaller_than_default() {
+        assert_eq!(bulk_tcp_buffer(16 * 1024), 128 * 1024);
+        assert_eq!(bulk_tcp_buffer(64 * 1024), 256 * 1024);
+        assert_eq!(bulk_tcp_buffer(256 * 1024), 512 * 1024);
+        assert_eq!(bulk_tcp_buffer(usize::MAX), 512 * 1024);
     }
 
     #[test]

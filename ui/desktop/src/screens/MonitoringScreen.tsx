@@ -8,6 +8,7 @@ import {
   type SystemMonitoringResponse,
 } from "../daemonApi";
 import { useI18n } from "../i18n";
+import { useDesktopLayout } from "../desktopLayout";
 import {
   Badge,
   Button,
@@ -95,15 +96,15 @@ const LocationTable = ({
   formatBytes: (bytes: number) => string;
 }) => (
   <div className="log-table-wrap">
-    <table className="routing-table">
+    <table className="ui-table routing-table">
       <caption className="ui-visually-hidden">Managed storage locations and sizes</caption>
       <thead>
         <tr>
           <th scope="col">Category</th>
           <th scope="col">Location</th>
           <th scope="col">Path</th>
-          <th scope="col">Size</th>
-          <th scope="col">Files</th>
+          <th scope="col" data-align="end">Size</th>
+          <th scope="col" data-align="end">Files</th>
           <th scope="col">State</th>
           <th scope="col">Note</th>
         </tr>
@@ -114,8 +115,8 @@ const LocationTable = ({
             <td><Badge tone="info">{storageCategoryLabel(location.category)}</Badge></td>
             <td><TruncatedText text={location.label} maxChars={44} /></td>
             <td dir="ltr"><TruncatedText text={location.path} maxChars={64} dir="ltr" /></td>
-            <td dir="ltr">{formatBytes(location.bytes)}</td>
-            <td dir="ltr">{location.files}</td>
+            <td dir="ltr" data-align="end">{formatBytes(location.bytes)}</td>
+            <td dir="ltr" data-align="end">{location.files}</td>
             <td>
               <StatusBadge status={location.exists ? "present" : "absent"} tone={location.exists ? "success" : "neutral"} />
             </td>
@@ -135,15 +136,15 @@ const FileTable = ({
   formatBytes: (bytes: number) => string;
 }) => (
   <div className="log-table-wrap">
-    <table className="routing-table">
+    <table className="ui-table routing-table">
       <caption className="ui-visually-hidden">Configuration files with sizes and paths</caption>
       <thead>
         <tr>
           <th scope="col">Kind</th>
           <th scope="col">Name</th>
           <th scope="col">Path</th>
-          <th scope="col">Size</th>
-          <th scope="col">Modified</th>
+          <th scope="col" data-align="end">Size</th>
+          <th scope="col" data-align="end">Modified</th>
         </tr>
       </thead>
       <tbody>
@@ -152,8 +153,8 @@ const FileTable = ({
             <td><Badge tone="accent">{storageCategoryLabel(file.category)}</Badge></td>
             <td dir="ltr"><TruncatedText text={file.name} maxChars={40} dir="ltr" /></td>
             <td dir="ltr"><TruncatedText text={file.path} maxChars={72} dir="ltr" /></td>
-            <td dir="ltr">{formatBytes(file.bytes)}</td>
-            <td dir="ltr">{file.modified_at === null ? "—" : formatMapTime(file.modified_at)}</td>
+            <td dir="ltr" data-align="end">{formatBytes(file.bytes)}</td>
+            <td dir="ltr" data-align="end">{file.modified_at === null ? "—" : formatMapTime(file.modified_at)}</td>
           </tr>
         ))}
       </tbody>
@@ -169,19 +170,19 @@ const ProcessTable = ({
   formatBytes: (bytes: number) => string;
 }) => (
   <div className="log-table-wrap">
-    <table className="routing-table">
+    <table className="ui-table routing-table">
       <caption className="ui-visually-hidden">Running ordonnanz component processes and resource usage</caption>
       <thead>
         <tr>
           <th scope="col">Component</th>
           <th scope="col">PID / PPID</th>
           <th scope="col">State</th>
-          <th scope="col">CPU</th>
-          <th scope="col">RAM</th>
-          <th scope="col">Virtual</th>
-          <th scope="col">Disk read / write</th>
-          <th scope="col">GPU</th>
-          <th scope="col">Process uptime</th>
+          <th scope="col" data-align="end">CPU</th>
+          <th scope="col" data-align="end">RAM</th>
+          <th scope="col" data-align="end">Virtual</th>
+          <th scope="col" data-align="end">Disk read / write</th>
+          <th scope="col" data-align="end">GPU</th>
+          <th scope="col" data-align="end">Process uptime</th>
           <th scope="col">Executable and storage path</th>
         </tr>
       </thead>
@@ -198,20 +199,20 @@ const ProcessTable = ({
             </td>
             <td dir="ltr">{process.pid} / {process.ppid}</td>
             <td dir="ltr"><TruncatedText text={process.state || "—"} maxChars={12} dir="ltr" /></td>
-            <td dir="ltr">{formatPercent(process.cpu_percent)}</td>
-            <td dir="ltr">{formatBytes(process.memory_bytes)}</td>
-            <td dir="ltr">
+            <td dir="ltr" data-align="end">{formatPercent(process.cpu_percent)}</td>
+            <td dir="ltr" data-align="end">{formatBytes(process.memory_bytes)}</td>
+            <td dir="ltr" data-align="end">
               {process.virtual_memory_bytes === null ? "—" : formatBytes(process.virtual_memory_bytes)}
             </td>
-            <td dir="ltr">
+            <td dir="ltr" data-align="end">
               {process.disk_read_bytes === null && process.disk_write_bytes === null
                 ? "—"
                 : `${process.disk_read_bytes === null ? "—" : formatBytes(process.disk_read_bytes)} / ${
                     process.disk_write_bytes === null ? "—" : formatBytes(process.disk_write_bytes)
                   }`}
             </td>
-            <td dir="ltr">{process.gpu_percent === null ? "—" : formatPercent(process.gpu_percent)}</td>
-            <td dir="ltr">{formatUptime(process.uptime_secs)}</td>
+            <td dir="ltr" data-align="end">{process.gpu_percent === null ? "—" : formatPercent(process.gpu_percent)}</td>
+            <td dir="ltr" data-align="end">{formatUptime(process.uptime_secs)}</td>
             <td dir="ltr">
               <TruncatedText text={process.executable} maxChars={72} dir="ltr" />
               <div className="ui-field__hint" dir="ltr">
@@ -235,6 +236,8 @@ export interface MonitoringScreenProps {
 
 export const MonitoringScreen = ({ initialData, initialError }: MonitoringScreenProps) => {
   const { t, formatBytes } = useI18n();
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const [data, setData] = useState<SystemMonitoringResponse | null>(initialData ?? null);
   const [loading, setLoading] = useState(!initialData && !initialError);
   const [busy, setBusy] = useState(false);
@@ -294,7 +297,7 @@ export const MonitoringScreen = ({ initialData, initialError }: MonitoringScreen
     return (
       <div className="routing-system-screen">
         {error && <ErrorBanner message={error} action={<Button size="sm" shortcut="monitoring.retry" onClick={() => refresh()}>Retry</Button>} />}
-        <Panel title="System monitoring" description="Storage, configuration files and per-component resource usage.">
+        <Panel title="System monitoring" guidance="Storage, configuration files and per-component resource usage.">
           <EmptyState
             title="Monitoring unavailable"
             description="The daemon could not collect the storage or process snapshot. Retry after checking the daemon state and OS tools."
@@ -314,7 +317,7 @@ export const MonitoringScreen = ({ initialData, initialError }: MonitoringScreen
       <Panel
         title="System monitoring"
         shortcut="monitoring.summary"
-        description="Live storage footprint, configuration file locations and per-component CPU, memory, disk and GPU measurements."
+        guidance="Live storage footprint, configuration file locations and per-component CPU, memory, disk and GPU measurements."
         actions={
           <>
             <StatusBadge status={platformName(data.platform)} />
@@ -348,7 +351,7 @@ export const MonitoringScreen = ({ initialData, initialError }: MonitoringScreen
             <p className="ui-field__hint">Collector notes (unavailable counters are reported honestly):</p>
             <ul>
               {data.notes.map((note, index) => (
-                <li key={index}><TruncatedText text={note} maxChars={140} /></li>
+                <li key={index}>{note}</li>
               ))}
             </ul>
           </div>
@@ -358,30 +361,15 @@ export const MonitoringScreen = ({ initialData, initialError }: MonitoringScreen
       <Panel
         title="Storage and configuration files"
         shortcut="monitoring.storage"
-        description={`Profiles: ${data.storage.profiles_dir} · State: ${data.storage.state_dir}`}
+        description={compact ? undefined : `Profiles: ${data.storage.profiles_dir} · State: ${data.storage.state_dir}`}
+        guidance={<span dir="ltr">Profiles: {data.storage.profiles_dir} · State: {data.storage.state_dir}. Files are read-only measurements reported by the daemon.</span>}
       >
         <LocationTable locations={data.storage.locations} formatBytes={formatBytes} />
-        <div className="routing-system-notes">
-          <p className="ui-field__hint">
-            <TruncatedText
-              text={`Profile storage: ${data.storage.profiles_dir}`}
-              maxChars={140}
-              dir="ltr"
-            />
-          </p>
-          <p className="ui-field__hint">
-            <TruncatedText
-              text={`Daemon state: ${data.storage.state_dir}`}
-              maxChars={140}
-              dir="ltr"
-            />
-          </p>
-        </div>
         <p><strong>Configuration files ({data.storage.files.length})</strong></p>
         {data.storage.files.length === 0 ? (
           <EmptyState
             title="No configuration files found"
-            description="No profile or state configuration files exist in the managed directories yet."
+            description={compact ? undefined : "No profile or state configuration files exist in the managed directories yet."}
           />
         ) : (
           <FileTable files={data.storage.files} formatBytes={formatBytes} />
@@ -391,26 +379,19 @@ export const MonitoringScreen = ({ initialData, initialError }: MonitoringScreen
       <Panel
         title="Component processes"
         shortcut="monitoring.processes"
-        description="Each running ordonnanz daemon, desktop host and helper process with exact executable paths and measured resource counters."
+        guidance="Core uptime (daemon) and app uptime (desktop host) are tracked separately because the background core can keep running after the desktop app closes. Each process row shows its own uptime. If the OS process table is unavailable, the list may be empty."
       >
         {data.processes.length === 0 ? (
           <EmptyState
             title="No component processes found"
-            description="The OS process table did not report a running ordonnanz component. The daemon itself may not be included if ps is unavailable."
+            description={compact ? undefined : "The OS process table did not report a running ordonnanz component. The daemon itself may not be included if ps is unavailable."}
           />
         ) : (
-          <>
-            <ProcessTable processes={data.processes} formatBytes={formatBytes} />
-            <p className="ui-field__hint" role="note">
-              Core uptime (daemon) and app uptime (desktop host) are tracked separately because
-              the background core can keep running after the desktop app closes. Each process
-              row shows its own process uptime.
-            </p>
-          </>
+          <ProcessTable processes={data.processes} formatBytes={formatBytes} />
         )}
       </Panel>
 
-      <Panel title="GPU devices" shortcut="monitoring.gpu" description="GPU utilization and memory measured through available system tools.">
+      <Panel title="GPU devices" shortcut="monitoring.gpu" guidance="GPU utilization and memory measured through available system tools.">
         {data.gpus.length === 0 ? (
           <EmptyState
             title="No GPU measurements available"
@@ -418,14 +399,14 @@ export const MonitoringScreen = ({ initialData, initialError }: MonitoringScreen
           />
         ) : (
           <div className="log-table-wrap">
-            <table className="routing-table">
+            <table className="ui-table routing-table">
               <caption className="ui-visually-hidden">GPU devices and measured utilization</caption>
               <thead>
                 <tr>
                   <th scope="col">Device</th>
-                  <th scope="col">Utilization</th>
-                  <th scope="col">Memory used</th>
-                  <th scope="col">Memory total</th>
+                  <th scope="col" data-align="end">Utilization</th>
+                  <th scope="col" data-align="end">Memory used</th>
+                  <th scope="col" data-align="end">Memory total</th>
                   <th scope="col">Source</th>
                 </tr>
               </thead>
@@ -433,9 +414,9 @@ export const MonitoringScreen = ({ initialData, initialError }: MonitoringScreen
                 {data.gpus.map((gpu, index) => (
                   <tr key={`${gpu.name}-${index}`}>
                     <td><TruncatedText text={gpu.name} maxChars={48} /></td>
-                    <td dir="ltr">{gpu.utilization_percent === null ? "—" : formatPercent(gpu.utilization_percent)}</td>
-                    <td dir="ltr">{gpu.memory_used_bytes === null ? "—" : formatBytes(gpu.memory_used_bytes)}</td>
-                    <td dir="ltr">{gpu.memory_total_bytes === null ? "—" : formatBytes(gpu.memory_total_bytes)}</td>
+                    <td dir="ltr" data-align="end">{gpu.utilization_percent === null ? "—" : formatPercent(gpu.utilization_percent)}</td>
+                    <td dir="ltr" data-align="end">{gpu.memory_used_bytes === null ? "—" : formatBytes(gpu.memory_used_bytes)}</td>
+                    <td dir="ltr" data-align="end">{gpu.memory_total_bytes === null ? "—" : formatBytes(gpu.memory_total_bytes)}</td>
                     <td dir="ltr">{gpu.source}</td>
                   </tr>
                 ))}

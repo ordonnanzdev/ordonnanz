@@ -3,7 +3,7 @@ import { coreInstallStatus, type CoreInstallStatus } from "../bridge/client";
 import { settingsApi } from "../daemonApi";
 import { confirmQuit, registerQuitTip } from "../lifecycle";
 import { dismissTip, readDismissedTips } from "../tips";
-import { Button, Dialog, DialogActions, ErrorBanner, Switch } from "./ui";
+import { DialogPresence, Button, ContextHelp, Dialog, DialogActions, ErrorBanner, Switch } from "./ui";
 
 const quitTipId = "core:background-on-quit";
 
@@ -39,11 +39,15 @@ export function QuitTipDialog({
       {details.backgroundEnabled === undefined && (
         <p>Ordonnanz could not read the background core setting. Open Core to check it before quitting.</p>
       )}
-      {details.terminal?.installed === false ? (
-        <p>The standalone core tools are missing from the managed install folder. To use them from Terminal, go to <strong>Core → Install &amp; PATH</strong> and choose <strong>Install core</strong>.</p>
-      ) : details.terminal?.path_configured === false ? (
-        <p>The installed core tools need to be added to your shell’s PATH. Open <strong>Core → Install &amp; PATH</strong> to configure Terminal access.</p>
-      ) : null}
+      {(details.terminal?.installed === false || details.terminal?.path_configured === false) && (
+        <ContextHelp label="About Terminal access">
+          {details.terminal.installed === false ? (
+            <p>The standalone core tools are missing from the managed install folder. To use them from Terminal, go to <strong>Core → Install &amp; PATH</strong> and choose <strong>Install core</strong>.</p>
+          ) : (
+            <p>The installed core tools need to be added to your shell’s PATH. Open <strong>Core → Install &amp; PATH</strong> to configure Terminal access.</p>
+          )}
+        </ContextHelp>
+      )}
       <Switch label="Don’t show again" checked={remember} onChange={setRemember} disabled={busy} />
       {error && <ErrorBanner message={error} />}
     </Dialog>
@@ -125,8 +129,8 @@ export function QuitTip() {
     }
   };
 
-  return details && (
-    <QuitTipDialog details={details} busy={busy} error={error} remember={remember} setRemember={setRemember}
-      onCancel={cancel} onQuit={(enable) => { void quit(enable); }} />
-  );
+  return <DialogPresence present={details !== null}>
+    {details && <QuitTipDialog details={details} busy={busy} error={error} remember={remember} setRemember={setRemember}
+      onCancel={cancel} onQuit={(enable) => { void quit(enable); }} />}
+  </DialogPresence>;
 }

@@ -515,9 +515,6 @@ fn build_router(
                 "route rule {index} uses an inbound filter, which the daemon router does not support"
             );
         }
-        if !rule.domain_regex.is_empty() {
-            bail!("route rule {index} uses domain_regex, which the daemon router does not support");
-        }
         if (!rule.geosite.is_empty() || !rule.geoip.is_empty()) && catalog.is_none() {
             bail!("route rule {index} uses geosite/geoip, which needs a rule-set catalog");
         }
@@ -533,6 +530,7 @@ fn build_router(
                 domains: rule.domain.clone(),
                 domain_suffixes: rule.domain_suffix.clone(),
                 domain_keywords: rule.domain_keyword.clone(),
+                domain_regexes: rule.domain_regex.clone(),
                 cidrs: rule.ip_cidr.clone(),
                 geosites: rule.geosite.clone(),
                 geoips: rule.geoip.clone(),
@@ -1142,6 +1140,23 @@ mod tests {
                 "proxy"
             );
         }
+    }
+
+    #[test]
+    fn domain_regex_rules_compile_in_the_profile_router() {
+        let mut config = goal_config();
+        config.route.rules.push(ordonnanz_config::RouteRule {
+            outbound: Some(DIRECT_OUTBOUND.to_string()),
+            domain_regex: vec!["^[a-z][a-z0-9_-]*$".to_string()],
+            ..ordonnanz_config::RouteRule::default()
+        });
+        let profile = build_profile(&config, None).expect("regex compiles");
+        let decision = profile.router.decide(&ordonnanz_route::Query::domain(
+            "router",
+            443,
+            ordonnanz_route::Network::Tcp,
+        ));
+        assert_eq!(decision.outbound, DIRECT_OUTBOUND);
     }
 
     #[test]

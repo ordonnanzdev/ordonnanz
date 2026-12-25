@@ -7,13 +7,14 @@
 .flow-swatch--configured { background: var(--primary); }
 .flow-swatch--inactive { background: var(--text-muted); opacity: .6; }
 .flow-swatch--danger { background: var(--danger); }
-.flow-canvas__controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.flow-canvas__controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); margin-inline-start: auto; }
 .flow-canvas__control { min-inline-size: 32px; min-block-size: 32px; padding: 0 var(--space-2); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface-raised); color: var(--text); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
 .flow-canvas__control:hover { border-color: var(--primary); }
 .flow-canvas__control:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .flow-canvas__control--text { padding-inline: var(--space-3); }
 .flow-canvas__zoom { min-inline-size: 42px; text-align: center; font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-.flow-canvas__viewport { position: relative; overflow: hidden; border: 1.5px solid var(--border-strong); border-radius: var(--radius-md); background-color: var(--surface); background-image: radial-gradient(circle at 1px 1px, var(--border) 1px, transparent 0); background-size: 20px 20px; block-size: clamp(470px, 60vh, 700px); cursor: grab; touch-action: none; min-inline-size: 0; }
+.flow-canvas__viewport { position: relative; overflow: hidden; border: 1.5px solid var(--border-strong); border-radius: var(--radius-md); background-color: var(--surface); background-image: radial-gradient(circle at 1px 1px, var(--border) 1px, transparent 0); background-size: 20px 20px; block-size: clamp(340px, 42vh, 420px); cursor: grab; touch-action: none; min-inline-size: 0; }
+[data-layout="detailed"] .flow-canvas__viewport { block-size: clamp(390px, 44vh, 460px); }
 .flow-canvas__viewport:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .flow-canvas__viewport--dragging { cursor: grabbing; }
 .flow-canvas__plane { position: absolute; inset-block-start: 0; inset-inline-start: 0; transform-origin: 0 0; }
@@ -82,7 +83,7 @@
 .flow-canvas__table-chips span { padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius-pill); font-size: 10px; }
 .flow-canvas__table ul { margin: 0; padding-inline-start: var(--space-4); }
 @media (max-width: 640px) {
-  .flow-canvas__viewport { block-size: 400px; }
+  .flow-canvas__viewport { block-size: 320px; }
   .flow-canvas__detail { flex-direction: column; }
 }
 @media (prefers-reduced-motion: reduce) {

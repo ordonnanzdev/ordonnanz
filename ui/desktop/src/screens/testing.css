@@ -7,6 +7,9 @@
 .testing-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--space-3); align-items: start; }
 .testing-url-field { margin-block-start: var(--space-3); }
 .testing-layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr); gap: var(--space-4); align-items: start; }
+.testing-layout > .ui-panel { min-inline-size: 0; }
+.testing-layout--with-result { grid-template-columns: minmax(0, 1.25fr) minmax(300px, 1fr); }
+.testing-layout:has(> :only-child) { grid-template-columns: minmax(0, 1fr); }
 .testing-services { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-3); margin: 0; }
 @media (max-width: 860px) { .testing-layout { grid-template-columns: minmax(0, 1fr); } }
 @container (max-width: 48rem) { .testing-layout { grid-template-columns: minmax(0, 1fr); } }

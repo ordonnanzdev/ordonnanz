@@ -1,14 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { Icon } from "./Icon";
 import { useTooltip } from "./Tooltip";
 import { Button, IconButton } from "./ui";
-
-const copyIcon = (
-  <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24"
-    fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-    <rect x="8" y="8" width="12" height="12" rx="2" />
-    <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
-  </svg>
-);
 
 async function writeClipboard(text: string) {
   if (navigator.clipboard?.writeText) {
@@ -57,7 +50,7 @@ export function CopyButton({ label, getText, hint = label, iconOnly = false, dis
       setFeedback({ message: "Could not copy" });
     }
   };
-  const buttonProps = { ...triggerProps, ref: anchor, disabled, onClick: copy, icon: copyIcon };
+  const buttonProps = { ...triggerProps, ref: anchor, disabled, onClick: copy, icon: <Icon name="copy" size={16} /> };
   return (
     <>
       {iconOnly

@@ -1,13 +1,18 @@
 import { NotificationCenter } from "./components/NotificationCenter";
 import { QuitTip } from "./components/QuitTip";
-import { useEffect, useMemo, useState } from "react";
+import { RecoveryConfirmGate } from "./components/RecoveryConfirmDialog";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { readOnReopen, shouldPoll } from "./polling";
 import { AppShell } from "./components/AppShell";
+import { ConnectionActionsProvider } from "./connectionActions";
+import { CoreStatusProvider, createCoreStatusStore, type CoreStatusSnapshot } from "./coreStatus";
+import { ProfilesDirectoryProvider } from "./profilesDirectory";
+import { FeatureDiscovery } from "./components/FeatureDiscovery";
 import { ReleaseUpdateProvider } from "./components/ReleaseUpdate";
 import { TruncatedText } from "./components/TruncatedText";
 import { ShortcutsHelpDialog } from "./components/ShortcutsHelpDialog";
 import { StatusBadge } from "./components/ui";
-import type { StatusResponse } from "./bridge/types";
+import type { ProfileView, StatusResponse } from "./bridge/types";
 import { settingsApi, statusApi, type ShortcutsSettings } from "./daemonApi";
 import {
   ShortcutsProvider,
@@ -68,6 +73,9 @@ export const ScreenContent = ({
   onboardingState,
   onStartOnboarding,
   onSkipOnboarding,
+  requestedProfile,
+  openProfilesImport,
+  onProfilesImportHandled,
 }: {
   screen: ScreenId;
   onNavigate: (screen: ScreenId) => void;
@@ -81,17 +89,21 @@ export const ScreenContent = ({
   onboardingState?: OnboardingState;
   onStartOnboarding?: () => void;
   onSkipOnboarding?: () => void;
+  requestedProfile?: { name: string; nonce: number } | null;
+  openProfilesImport?: number;
+  onProfilesImportHandled?: () => void;
 }) => {
   switch (screen) {
     case "connection":
       return (
         <ConnectionScreen
+          requestedProfile={requestedProfile}
           onOpenPermissions={() => onNavigate("onboarding")}
           onNavigate={onNavigate}
         />
       );
     case "profiles":
-      return <ProfilesScreen />;
+      return <ProfilesScreen openImportRequest={openProfilesImport} onImportRequestHandled={onProfilesImportHandled} />;
     case "logs":
       return <LogsScreen />;
     case "gaming": return <GamingScreen />;
@@ -149,11 +161,18 @@ export const App = () => {
   const [routingTab, setRoutingTab] = useState<RoutingTab>(() => initialLocation().routingTab ?? "rules");
   const [coreStatus, setCoreStatus] = useState<StatusResponse | null>(null);
   const [coreUnavailable, setCoreUnavailable] = useState(false);
+  const [coreStatusStore] = useState(() => createCoreStatusStore());
+  const applyConnectionSnapshot = useCallback((snapshot: CoreStatusSnapshot) => {
+    setCoreStatus(snapshot.status);
+    setCoreUnavailable(snapshot.unavailable);
+  }, []);
   const [shortcutsSettings, setShortcutsSettings] = useState<ShortcutsSettings>(() =>
     defaultShortcutSettings(),
   );
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<string | undefined>(undefined);
+  const [profileSelectionRequest, setProfileSelectionRequest] = useState<{ name: string; nonce: number } | null>(null);
+  const [profilesImportRequest, setProfilesImportRequest] = useState(0);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingState, setOnboardingState] = useState<OnboardingState>(() =>
     readOnboardingState(),
@@ -172,6 +191,19 @@ export const App = () => {
     }),
     [shortcutsSettings, bindings, shortcutHelpOpen],
   );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const sync = () => {
+      document.documentElement.dataset.windowHidden = document.visibilityState === "hidden" ? "true" : "false";
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      delete document.documentElement.dataset.windowHidden;
+    };
+  }, []);
 
   useEffect(() => {
     if (readOnboardingState() === "pending") setOnboardingOpen(true);
@@ -220,13 +252,16 @@ export const App = () => {
         .status()
         .then((status) => {
           if (!alive) return;
+          coreStatusStore.setSnapshot({ status, unavailable: false });
           setCoreStatus((previous) =>
             statusHeaderChanged(previous, status) ? status : previous,
           );
           setCoreUnavailable(false);
         })
         .catch(() => {
-          if (alive) setCoreUnavailable(true);
+          if (!alive) return;
+          coreStatusStore.setSnapshot({ status: null, unavailable: true });
+          setCoreUnavailable(true);
         })
         .finally(() => { polling = false; });
     };
@@ -247,13 +282,16 @@ export const App = () => {
     };
   }, []);
 
-  const navigate = (next: ScreenId, options?: { settingsSection?: string }) => {
+  const navigate = (next: ScreenId, options?: { settingsSection?: string; routingTab?: RoutingTab }) => {
     setConnectionsQuery("");
     setSettingsSection(next === "settings" ? options?.settingsSection : undefined);
     setScreen(next);
     if (next === "route-tester") setNetworkTestTab("connection");
-    if (next === "routing") setRoutingTab("rules");
-    const hash = next === "route-tester" ? networkTestHash("connection") : "#" + next;
+    const nextRoutingTab = options?.routingTab ?? "rules";
+    if (next === "routing") setRoutingTab(nextRoutingTab);
+    const hash = next === "route-tester" ? networkTestHash("connection")
+      : next === "routing" ? routingHash(nextRoutingTab)
+      : "#" + next;
     if (typeof window !== "undefined" && window.location.hash !== hash) {
       window.location.hash = hash;
     }
@@ -284,6 +322,19 @@ export const App = () => {
     }
   };
 
+  const selectProfileFromSidebar = (profile: ProfileView) => {
+    setProfileSelectionRequest((previous) => ({
+      name: profile.name,
+      nonce: (previous?.nonce ?? 0) + 1,
+    }));
+    navigate("connection");
+  };
+
+  const openProfilesImport = () => {
+    setProfilesImportRequest((nonce) => nonce + 1);
+    navigate("profiles");
+  };
+
   const toggleConnectionFromShortcut = async () => {
     try {
       const status = await statusApi.status();
@@ -292,8 +343,10 @@ export const App = () => {
       const next = connected ? await statusApi.down(false) : await statusApi.up();
       setCoreStatus(next);
       setCoreUnavailable(false);
+      coreStatusStore.setSnapshot({ status: next, unavailable: false });
     } catch {
       setCoreUnavailable(true);
+      coreStatusStore.setSnapshot({ status: null, unavailable: true });
     }
   };
 
@@ -379,7 +432,11 @@ export const App = () => {
 
   const skipOnboarding = () => finishOnboarding("skipped");
 
-  const shellState = coreUnavailable ? "unavailable" : coreStatus?.state ?? "idle";
+  const shellState = coreUnavailable
+    ? "unavailable"
+    : coreStatus?.reconnect_pending
+      ? "reconnecting"
+      : coreStatus?.state ?? "idle";
   const statusSlot = (
     <div className="core-status" role="status" aria-live="polite">
       <StatusBadge status={shellState} />
@@ -401,24 +458,58 @@ export const App = () => {
     <UiModeProvider>
       <ConnectionTestsProvider>
         <ShortcutsProvider value={shortcutContext}>
-          <AppShell active={screen} onNavigate={navigate} statusSlot={statusSlot} actions={<NotificationCenter />}>
-            <ReleaseUpdateProvider>
-              <ScreenContent
-                screen={screen}
-                onNavigate={navigate}
-                networkTestTab={networkTestTab}
-                onNetworkTestTabChange={openTestTab}
-                routingTab={routingTab}
-                onRoutingTabChange={openRoutingTab}
-                connectionsQuery={connectionsQuery}
-                onOpenConnections={openConnections}
-                settingsSection={settingsSection}
-                onboardingState={onboardingState}
-                onStartOnboarding={() => setOnboardingOpen(true)}
-                onSkipOnboarding={skipOnboarding}
-              />
-            </ReleaseUpdateProvider>
-          </AppShell>
+          <CoreStatusProvider store={coreStatusStore}>
+            <ProfilesDirectoryProvider refreshKey={`${screen}:${routingTab}`}>
+              <ConnectionActionsProvider
+                store={coreStatusStore}
+                requestedProfile={profileSelectionRequest}
+                navigationKey={`${screen}:${routingTab}`}
+                onStatusSnapshot={applyConnectionSnapshot}
+              >
+                <AppShell
+                  active={screen}
+                  routingTab={routingTab}
+                  onNavigate={(next, tab) => navigate(next, { routingTab: tab })}
+                  statusSlot={statusSlot}
+                  actions={<NotificationCenter />}
+                  activeProfile={coreUnavailable ? null : coreStatus?.profile ?? null}
+                  onSelectProfile={selectProfileFromSidebar}
+                  onOpenProfilesImport={openProfilesImport}
+                >
+                  <ReleaseUpdateProvider>
+                    {!onboardingOpen && (
+                      <FeatureDiscovery
+                        screen={screen}
+                        connectionReady={!coreUnavailable && coreStatus !== null && (shellState === "idle" || shellState === "active")}
+                        onNavigate={navigate}
+                        onOpenProfilesImport={openProfilesImport}
+                      />
+                    )}
+                    <div className="screen-view" key={screen}>
+                      <ScreenContent
+                        screen={screen}
+                        onNavigate={navigate}
+                        networkTestTab={networkTestTab}
+                        onNetworkTestTabChange={openTestTab}
+                        routingTab={routingTab}
+                        onRoutingTabChange={openRoutingTab}
+                        connectionsQuery={connectionsQuery}
+                        onOpenConnections={openConnections}
+                        settingsSection={settingsSection}
+                        onboardingState={onboardingState}
+                        onStartOnboarding={() => setOnboardingOpen(true)}
+                        onSkipOnboarding={skipOnboarding}
+                        requestedProfile={profileSelectionRequest}
+                        openProfilesImport={profilesImportRequest}
+                        onProfilesImportHandled={() => setProfilesImportRequest(0)}
+                      />
+                    </div>
+                  </ReleaseUpdateProvider>
+                </AppShell>
+              </ConnectionActionsProvider>
+            </ProfilesDirectoryProvider>
+            <RecoveryConfirmGate />
+          </CoreStatusProvider>
           <ShortcutsHelpDialog
             open={shortcutHelpOpen}
             bindings={bindings}
@@ -433,6 +524,7 @@ export const App = () => {
             open={onboardingOpen}
             onClose={finishOnboarding}
             onNavigate={navigate}
+            onOpenProfileImport={openProfilesImport}
           />
           <QuitTip />
         </ShortcutsProvider>

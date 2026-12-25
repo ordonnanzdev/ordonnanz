@@ -19,6 +19,8 @@ use std::cell::Cell;
 use std::io::Read as _;
 #[cfg(unix)]
 use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 
 /// Resolve the canonical control endpoint from explicit environment values.
 ///
@@ -254,6 +256,52 @@ impl io::Write for ControlStream {
     }
 }
 
+#[cfg(unix)]
+fn bind_unix_listener(
+    endpoint: &Path,
+) -> Result<(std::fs::File, std::os::unix::net::UnixListener), DaemonServerError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    if let Some(parent) = endpoint.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(DaemonServerError::Io)?;
+    }
+    // Serialize endpoint replacement across processes so two daemons cannot each bind
+    // after removing the other's live socket. The lock is released when `serve` returns
+    // or the process exits, including a crash.
+    let mut lock_name = endpoint.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(PathBuf::from(lock_name))
+        .map_err(DaemonServerError::Io)?;
+    // SAFETY: `lock` owns a valid open descriptor and `flock` takes no pointers.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        return Err(if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            DaemonServerError::AlreadyRunning(endpoint.to_path_buf())
+        } else {
+            DaemonServerError::Io(error)
+        });
+    }
+    if endpoint.exists() {
+        if UnixStream::connect(endpoint).is_ok() {
+            return Err(DaemonServerError::AlreadyRunning(endpoint.to_path_buf()));
+        }
+        let _ = std::fs::remove_file(endpoint);
+    }
+    let listener = UnixListener::bind(endpoint).map_err(DaemonServerError::Io)?;
+    std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))
+        .map_err(DaemonServerError::Io)?;
+    Ok((lock, listener))
+}
+
 /// Bind the local endpoint, accept clients forever and pass each authorized stream to
 /// `on_client`.
 ///
@@ -266,22 +314,7 @@ pub fn serve<F>(endpoint: &Path, on_client: F) -> Result<(), DaemonServerError>
 where
     F: Fn(ControlStream) + Send + Sync + 'static,
 {
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::os::unix::net::{UnixListener, UnixStream};
-
-    if let Some(parent) = endpoint.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    if endpoint.exists() {
-        if UnixStream::connect(endpoint).is_ok() {
-            return Err(DaemonServerError::AlreadyRunning(endpoint.to_path_buf()));
-        }
-        let _ = std::fs::remove_file(endpoint);
-    }
-    let listener = UnixListener::bind(endpoint)?;
-    std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))?;
+    let (_lock, listener) = bind_unix_listener(endpoint)?;
     for incoming in listener.incoming() {
         let stream = match incoming {
             Ok(stream) => stream,
@@ -793,6 +826,27 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_endpoint_lock_refuses_a_duplicate_and_recovers_stale_sockets() {
+        let directory = std::env::temp_dir().join(format!("oc-{}-lock", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let endpoint = directory.join("control.sock");
+        let (first_lock, first_listener) = bind_unix_listener(&endpoint).expect("first listener");
+        let duplicate = bind_unix_listener(&endpoint).expect_err("duplicate refused");
+        assert!(matches!(duplicate, DaemonServerError::AlreadyRunning(_)));
+        drop(first_listener);
+        // The stale socket path remains, but releasing the lock allows a new listener.
+        assert!(endpoint.exists());
+        drop(first_lock);
+        let (second_lock, second_listener) =
+            bind_unix_listener(&endpoint).expect("stale socket recovered");
+        assert!(endpoint.exists());
+        drop(second_listener);
+        drop(second_lock);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 
     #[test]
     fn unix_endpoint_prefers_runtime_and_falls_back_to_state() {

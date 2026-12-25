@@ -568,11 +568,15 @@ export const isShortcutEditableTarget = (target: unknown): boolean => {
   if (element.isContentEditable) return true;
   if (typeof element.closest === "function") {
     try {
-      if (
-        element.closest(
-          'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"], [role="combobox"], [data-shortcut-capture]',
-        )
-      ) {
+      const editable = element.closest(
+        'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"], [role="combobox"], [data-shortcut-capture]',
+      ) as { matches?: (selector: string) => boolean } | null;
+      if (editable) {
+        // The narrow section picker is navigation, not text entry: keep page
+        // shortcuts available after a shortcut moves focus to that selector.
+        if (typeof editable.matches === "function" && editable.matches("select[data-ui-tab-picker]")) {
+          return false;
+        }
         return true;
       }
     } catch {

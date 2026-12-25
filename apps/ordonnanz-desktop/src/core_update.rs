@@ -7,11 +7,13 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ordonnanz_control::daemon::StatusResponse;
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 
 use crate::bridge::{BridgeError, DesktopBridge};
 use crate::core::{CoreStart, CoreSupervisor};
@@ -71,6 +73,8 @@ pub struct CoreUpdateStatus {
 pub struct CoreUpdateOutcome {
     /// Whether anything was installed or restarted.
     pub updated: bool,
+    /// Whether the core was promoted live without disconnecting the active session.
+    pub live_updated: bool,
     /// Whether a connection was active or starting before the update.
     pub was_connected: bool,
     /// Whether the previous connection was reconnected after the update.
@@ -245,6 +249,88 @@ fn wait_for_idle(bridge: &DesktopBridge, timeout: Duration) -> Result<(), Bridge
     }
 }
 
+fn wait_for_reconnect(
+    bridge: &DesktopBridge,
+    timeout: Duration,
+) -> Result<Option<String>, BridgeError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match bridge.status() {
+            Ok(status) if status.state == "active" => return Ok(None),
+            Ok(status) if status.state == "error" => {
+                let reason = status
+                    .last_exit_reason
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or_else(|| "The connection attempt failed.".to_string());
+                return Ok(Some(reason));
+            }
+            Ok(_) => {}
+            Err(error) if matches!(error.kind.as_str(), "unavailable" | "timeout") => {}
+            Err(error) => return Err(error),
+        }
+        if Instant::now() >= deadline {
+            return Ok(Some(
+                "The connection is still starting. Check Connection status.".to_string(),
+            ));
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn new_transaction() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+enum LiveCoreUpdate {
+    Updated,
+    Unavailable,
+}
+
+/// Try the daemon's live-update handoff before falling back to a disconnect and restart.
+fn try_live_core_update(
+    bridge: &DesktopBridge,
+    target: &CoreBuild,
+    installed_core_present: bool,
+) -> Result<LiveCoreUpdate, BridgeError> {
+    let transaction = new_transaction();
+    match bridge.live_update("prepare", &transaction) {
+        Ok(true) => {}
+        Ok(false) => return Ok(LiveCoreUpdate::Unavailable),
+        Err(error) if error.code == "EINVAL" => return Ok(LiveCoreUpdate::Unavailable),
+        Err(_) => {
+            let _ = bridge.live_update("abort", &transaction);
+            return Ok(LiveCoreUpdate::Unavailable);
+        }
+    }
+    if installed_core_present {
+        if let Err(message) = core_install::install() {
+            let _ = bridge.live_update("abort", &transaction);
+            return Err(BridgeError::transport("api", "ECORE", message, 1));
+        }
+    }
+    match bridge.live_update(&target.version, &transaction) {
+        Ok(true) => Ok(LiveCoreUpdate::Updated),
+        Ok(false) | Err(_) => {
+            let _ = bridge.live_update("abort", &transaction);
+            Ok(LiveCoreUpdate::Unavailable)
+        }
+    }
+}
+
 fn apply_update(
     bridge: &DesktopBridge,
     supervisor: &Arc<CoreSupervisor>,
@@ -309,9 +395,29 @@ fn apply_update(
     if !running_stale && !installed_stale {
         return Ok(CoreUpdateOutcome {
             updated: false,
+            live_updated: false,
             was_connected,
             reconnected: false,
             installed_core_updated: false,
+            reconnect_error: None,
+        });
+    }
+    if was_connected
+        && initial
+            .as_ref()
+            .is_some_and(|status| status.state == "active")
+        && matches!(
+            try_live_core_update(bridge, &target, installed_core_present)?,
+            LiveCoreUpdate::Updated
+        )
+    {
+        let _ = supervisor.cleanup_orphaned_core_processes();
+        return Ok(CoreUpdateOutcome {
+            updated: true,
+            live_updated: true,
+            was_connected: true,
+            reconnected: false,
+            installed_core_updated: installed_core_present,
             reconnect_error: None,
         });
     }
@@ -361,20 +467,18 @@ fn apply_update(
     let mut reconnect_error = None;
     if was_connected {
         match bridge.up(profile) {
-            Ok(status) if matches!(status.state.as_str(), "active" | "starting") => {
-                reconnected = true;
-            }
-            Ok(status) => {
-                reconnect_error = Some(format!(
-                    "Reconnect did not complete: the core reported {}.",
-                    status.state
-                ));
-            }
+            Ok(_) => match wait_for_reconnect(bridge, STOP_TIMEOUT) {
+                Ok(None) => reconnected = true,
+                Ok(Some(reason)) => reconnect_error = Some(reason),
+                Err(error) => reconnect_error = Some(error.message),
+            },
             Err(error) => reconnect_error = Some(error.message),
         }
     }
+    let _ = supervisor.cleanup_orphaned_core_processes();
     Ok(CoreUpdateOutcome {
         updated: true,
+        live_updated: false,
         was_connected,
         reconnected,
         installed_core_updated: installed_core_present,
@@ -424,6 +528,15 @@ mod tests {
             version: version.to_string(),
             bytes,
         }
+    }
+
+    #[test]
+    fn live_update_transactions_are_unique_32_hex_digits() {
+        let first = new_transaction();
+        let second = new_transaction();
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first, second);
     }
 
     #[test]

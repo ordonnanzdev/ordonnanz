@@ -1,6 +1,6 @@
 import { notify } from "../notifications";
-import { useEffect, useMemo, useState } from "react";
-import { TruncatedText } from "../components/TruncatedText";
+import { useEffect, useId, useMemo, useState } from "react";
+import { SecretInput } from "../components/SecretInput";
 import { SECURITY_SETTINGS_CHANGED, SECURITY_TIPS, SecurityPolicyField } from "../postQuantum";
 import { useI18n } from "../i18n";
 import {
@@ -35,15 +35,20 @@ import {
   writeOnboardingState,
   type OnboardingState,
 } from "../onboarding";
-import { tipPagesForPlatform, readDismissedTips, resetPageTips } from "../tips";
+import { TIPS_CHANGED_EVENT, tipPagesForPlatform, readDismissedTips, resetPageTips, resetTip } from "../tips";
 import { useUiMode, type UiMode } from "../uiMode";
+import { useDesktopLayout } from "../desktopLayout";
 import { THEME_PACKS, ACCENTS, applyThemePackSelection } from "../themeRuntime";
 import { useTheme } from "../theme";
 import {
+  Badge,
+  ContextHelp,
+  ContextHelpPopover,
   Button,
   Dialog,
   DialogActions,
   ErrorBanner,
+  Field,
   LiveRegion,
   Panel,
   Tabs,
@@ -53,6 +58,13 @@ import {
   TextAreaField,
   TextField,
 } from "../components/ui";
+
+const dockVisibilityHelp = "Use the menu bar icon to reopen ordonnanz. Hiding the Dock icon also removes the app from Command-Tab. Turn on Close to tray to keep running when you close the window.";
+const previousVersionHelp = "The installer keeps one archive outside Applications. Deleting it leaves your current app, profiles and connection unchanged.";
+const backupSecretsHint = "Turn on to include subscription secrets such as HWID and custom parameters in the backup.";
+const backupSecretsHelp = "Secrets are included only when you turn this option on. A plain backup with secrets is readable by anyone who has the file; encrypt it with a passphrase or keep it private. When this option is off, secrets are left out of the backup and restoring keeps your current local secrets.";
+const onboardingChecks = "Onboarding checks your local ordonnanz service, explains which connection modes work on this computer and offers optional display preferences. It only reads local capabilities and never sends data anywhere. Skipping stops it from opening automatically when the app starts; you can run it again from here at any time.";
+const widgetControlsHelp = "Widgets and Control Center controls toggle the same connection as the app. Changes apply after Save; macOS may take a few seconds to refresh the widget or control. Control Center and menu bar controls require macOS 26 or later.";
 
 export const describeFailure = (error: unknown): string => {
   if (error && typeof error === "object" && "detail" in error) {
@@ -108,6 +120,20 @@ export const SETTINGS_SECTION_BUTTONS = [
   { id: "settings-tips", label: "Tips" },
   { id: "settings-onboarding", label: "Onboarding" },
 ] as const;
+
+const SETTINGS_TAB_META: Record<string, { group: string }> = {
+  "settings-appearance": { group: "Interface" },
+  "settings-shortcuts": { group: "Interface" },
+  "settings-window": { group: "Interface" },
+  "settings-language": { group: "Interface" },
+  "settings-native-surfaces": { group: "Interface" },
+  "settings-linux": { group: "Interface" },
+  "settings-connection-protection": { group: "Security & backup" },
+  "settings-security": { group: "Security & backup" },
+  "settings-backup": { group: "Security & backup" },
+  "settings-tips": { group: "Help & setup" },
+  "settings-onboarding": { group: "Help & setup" },
+};
 
 /** Settings sections available on the host platform. */
 export const settingsSectionsForPlatform = (
@@ -232,6 +258,16 @@ export const SettingsScreen = ({
   const { t, setLanguage, setDirectionPreference } = useI18n();
   const { setPreferences } = useTheme();
   const { mode: uiMode, setMode: setUiMode } = useUiMode();
+  const {
+    layout,
+    setLayout,
+    switchLabels,
+    setSwitchLabels,
+    sidebarConnectionPanel,
+    setSidebarConnectionPanel,
+  } = useDesktopLayout();
+  const compact = layout === "compact";
+  const dockHelpId = useId();
   const { setShortcuts } = useShortcuts();
   const platform = currentPlatform();
   const sections = settingsSectionsForPlatform(platform);
@@ -249,6 +285,8 @@ export const SettingsScreen = ({
   const [confirmReset, setConfirmReset] = useState(false);
   const [previousVersion, setPreviousVersion] = useState<boolean | null>(null);
   const [confirmRemoval, setConfirmRemoval] = useState(false);
+  const previousVersionStatus = previousVersion === null ? "Archive status unknown"
+    : previousVersion ? "Archive available" : "No saved version";
   useEffect(() => {
     if (platform !== "macos") return;
     let active = true;
@@ -295,6 +333,12 @@ export const SettingsScreen = ({
   useEffect(() => {
     if (onboardingStateProp) setLocalOnboardingState(onboardingStateProp);
   }, [onboardingStateProp]);
+
+  useEffect(() => {
+    const syncDismissed = () => setDismissedTips(readDismissedTips());
+    window.addEventListener(TIPS_CHANGED_EVENT, syncDismissed);
+    return () => window.removeEventListener(TIPS_CHANGED_EVENT, syncDismissed);
+  }, []);
 
   useEffect(() => {
     if (
@@ -486,6 +530,11 @@ export const SettingsScreen = ({
     notify(`All ${label} tips will be shown again.`);
   };
 
+  const resetSingleTip = (tipId: string, title: string) => {
+    setDismissedTips((previous) => resetTip(previous, tipId));
+    notify(`${title} tip will be shown again on its page.`);
+  };
+
   const skipOnboarding = () => {
     writeOnboardingState("skipped");
     setLocalOnboardingState("skipped");
@@ -505,6 +554,16 @@ export const SettingsScreen = ({
       : onboardingState === "skipped"
         ? "It will not open automatically when the app starts. You can start it again from here."
         : "It opens automatically when the app starts until you finish or skip it.";
+  const onboardingActions = (
+    <div className="settings-backup-actions">
+      <Button variant="ghost" shortcut="settings.onboarding-skip" onClick={skipOnboarding}>
+        Skip onboarding
+      </Button>
+      <Button variant="primary" shortcut="settings.onboarding-start" onClick={() => onStartOnboarding?.()}>
+        {onboardingState === "pending" ? "Start onboarding now" : "Run onboarding again"}
+      </Button>
+    </div>
+  );
 
   const exportBackup = async () => {
     setBackupBusy(true);
@@ -572,6 +631,40 @@ export const SettingsScreen = ({
     }
   };
 
+  const displayControls = (
+    <div className="settings-fields">
+      <SelectField
+        label="Desktop layout"
+        value={layout}
+        hint={layout === "compact" ? "Applies immediately on this desktop."
+          : "Compact puts everyday pages at the top of the sidebar. Detailed uses the original layout. Your choice applies immediately on this desktop."}
+        onChange={(event) => setLayout(event.target.value === "detailed" ? "detailed" : "compact")}
+      >
+        <option value="compact">Compact</option>
+        <option value="detailed">Detailed</option>
+      </SelectField>
+      <SelectField
+        label="Switch state labels"
+        value={switchLabels}
+        hint="Show On or Off next to every switch. Applies immediately on this desktop."
+        onChange={(event) => {
+          const value = event.target.value;
+          setSwitchLabels(value === "left" || value === "right" ? value : "hidden");
+        }}
+      >
+        <option value="hidden">Hidden</option>
+        <option value="left">Left of switch</option>
+        <option value="right">Right of switch</option>
+      </SelectField>
+      <Switch
+        checked={sidebarConnectionPanel}
+        onChange={setSidebarConnectionPanel}
+        label="Sidebar connection panel"
+        hint="Show connection status, live session telemetry and a quick Connect or Disconnect action below Import profile when you leave Connection. On by default; applies immediately on this desktop."
+      />
+    </div>
+  );
+
   if (loading) {
     return (
       <Panel title={t("settings.title")}>
@@ -583,14 +676,23 @@ export const SettingsScreen = ({
     return (
       <Panel title={t("settings.title")}>
         {error && <ErrorBanner message={error} />}
+        {displayControls}
       </Panel>
     );
   }
 
   const appearance = draft.appearance;
+  const killSwitchModeSupported = ["tun", "tun+system-proxy", "tun+local-proxy"].includes(draft.connection.mode);
+  const killSwitchChanged = Boolean(draft.connection.kill_switch) !== Boolean(saved?.connection.kill_switch);
+  const protectionNotice = !killSwitchSupported ? "Kill switch requires a compatible TUN helper."
+    : !draft.connection.kill_switch && !killSwitchModeSupported ? "Select a helper-based TUN mode in Core to enable the kill switch."
+      : killSwitchChanged ? "Disconnect before saving kill switch changes." : null;
   const shortcutsDraft = draft.shortcuts ?? defaultShortcutSettings();
   const effectiveBindings = resolveShortcutBindings(shortcutsDraft, platform);
   const shortcutConflicts = findShortcutConflicts(effectiveBindings, platform);
+  const changesPending = dirty || saving;
+  const settingsError = error && <ErrorBanner message={error}
+    action={<Button size="sm" onClick={() => setError(null)}>Dismiss</Button>} />;
   const filteredShortcutSections = shortcutDirectorySections(undefined, platform)
     .map((section) => ({
       ...section,
@@ -614,7 +716,7 @@ export const SettingsScreen = ({
       <li key={action.id} className="shortcut-settings-row">
         <div className="shortcut-settings-row__text">
           <strong>{action.label}</strong>
-          <p className="ui-field__hint">{action.description}</p>
+          {layout === "detailed" && <p className="ui-field__hint">{action.description}</p>}
         </div>
         <div className="shortcut-settings-row__controls">
           <ShortcutRecorder
@@ -651,30 +753,8 @@ export const SettingsScreen = ({
 
   return (
     <div className="settings-screen">
-      {error && <ErrorBanner message={error} action={<Button size="sm" onClick={() => setError(null)}>Dismiss</Button>} />}
+      {!changesPending && settingsError}
       <LiveRegion message={saving ? "Saving changes…" : dirty ? "Unsaved changes" : ""} />
-      <div className="settings-toolbar">
-        <p className="ui-field__hint">
-          <TruncatedText
-            text="Changes are validated by the daemon before they become active. Backups include secrets only when you choose."
-            maxChars={120}
-          />
-        </p>
-        <div className="settings-toolbar__actions">
-          <Button shortcut="settings.reset" onClick={() => setConfirmReset(true)} disabled={saving}>
-            {t("common.reset")}
-          </Button>
-          <Button
-            variant="primary"
-            shortcut="settings.save"
-            loading={saving}
-            disabled={!dirty || saving || shortcutConflicts.length > 0}
-            onClick={save}
-          >
-            {t("common.save")}
-          </Button>
-        </div>
-      </div>
 
       <div className="settings-tabs">
         <Tabs
@@ -682,13 +762,24 @@ export const SettingsScreen = ({
           active={activeSection}
           onChange={setActiveSection}
           keepMounted
+          orientation="vertical"
           tabs={[
             {
               id: "settings-appearance",
               label: "Appearance",
               shortcut: "settings.tab.appearance",
               content: (
-                <Panel id="settings-appearance" title={t("settings.appearance")} description="Theme pack, appearance mode and visual runtime.">
+                <Panel id="settings-appearance" title={t("settings.appearance")}
+                  guidance="Desktop layout, theme and display preferences.">
+          {displayControls}
+          {compact && <div className="ui-help-row">
+            <strong>{t("settings.themePack")}</strong>
+            <ContextHelp label="Compare theme packs">
+              <ul>
+                {THEME_PACKS.map((pack) => <li key={pack.id}><strong>{pack.label}</strong> {pack.description}</li>)}
+              </ul>
+            </ContextHelp>
+          </div>}
           <div className="theme-pack-grid" role="radiogroup" aria-label={t("settings.themePack")}>
             {THEME_PACKS.map((pack) => (
               <button
@@ -700,7 +791,7 @@ export const SettingsScreen = ({
                 onClick={() => update((next) => { next.appearance = applyThemePackSelection(next.appearance, pack.id); })}
               >
                 <span className="theme-card__name">{pack.label}</span>
-                <span className="theme-card__description">{pack.description}</span>
+                {layout === "detailed" && <span className="theme-card__description">{pack.description}</span>}
               </button>
             ))}
           </div>
@@ -758,27 +849,33 @@ export const SettingsScreen = ({
               <option value="serif">Serif</option>
               <option value="mono">Monospace</option>
             </SelectField>
-            <SelectField
-              label="Interface mode"
-              shortcut="settings.interface-mode"
-              value={uiMode}
-              onChange={(event) => {
-                const next: UiMode = event.target.value === "advanced" ? "advanced" : "basic";
-                setUiMode(next);
-                notify(next === "advanced" ? "Interface mode: Advanced." : "Interface mode: Basic.");
-              }}
-              hint="Basic keeps Connection and Profiles simpler with double-click profile editing; Advanced adds technical metrics, diagnostics, paths and export actions. Saved locally for this desktop."
-            >
-              <option value="basic">Basic</option>
-              <option value="advanced">Advanced</option>
-            </SelectField>
           </div>
-          <Switch
-            checked={appearance.transparency}
-            onChange={(checked) => update((next) => { next.appearance.transparency = checked; })}
-            label={t("settings.transparency")}
-            hint="Frost uses translucent surfaces with an opaque fallback when transparency is reduced."
-                  />
+          <div className="settings-preference-grid">
+            <section className="settings-preference-card" aria-label="Interface mode">
+              <SelectField
+                label="Interface mode"
+                shortcut="settings.interface-mode"
+                value={uiMode}
+                onChange={(event) => {
+                  const next: UiMode = event.target.value === "advanced" ? "advanced" : "basic";
+                  setUiMode(next);
+                  notify(next === "advanced" ? "Interface mode: Advanced." : "Interface mode: Basic.");
+                }}
+                hint="Basic keeps Connection and Profiles simpler with double-click profile editing; Advanced adds technical metrics, diagnostics, paths and export actions. Saved locally for this desktop."
+              >
+                <option value="basic">Basic</option>
+                <option value="advanced">Advanced</option>
+              </SelectField>
+            </section>
+            <section className="settings-preference-card" aria-label={t("settings.transparency")}>
+              <Switch
+                checked={appearance.transparency}
+                onChange={(checked) => update((next) => { next.appearance.transparency = checked; })}
+                label={t("settings.transparency")}
+                hint="Frost uses translucent surfaces with an opaque fallback when transparency is reduced."
+              />
+            </section>
+          </div>
                 </Panel>
               ),
             },
@@ -790,7 +887,7 @@ export const SettingsScreen = ({
                 <Panel
                   id="settings-shortcuts"
                   title="Keyboard shortcuts"
-                  description="Work without a mouse: switch screens, connect, and control the terminal dashboard."
+                  guidance="Defaults follow your operating system. Select a key button and press the new combination. Press Backspace or Delete to clear the shortcut, or Escape to cancel. Work without a mouse: switch screens, connect, and control the terminal dashboard. Save to apply."
                 >
           <div className="settings-fields">
             <Switch
@@ -812,16 +909,6 @@ export const SettingsScreen = ({
               hint="In ordonnanz tui: j/k move the selection, h/l switch tabs, and g/G jump to the first or last tab."
             />
           </div>
-          <p className="ui-field__hint" role="note">
-            Defaults follow your operating system: Command (⌘) on macOS, Ctrl on Windows and
-            Linux; reset all restores those defaults. Click a key button and press the new
-            combination to change it. While recording, press Backspace or Delete to clear the
-            shortcut and Escape to cancel. Vim-style keys apply to the terminal dashboard
-            when enabled and are ignored while typing in a text field elsewhere; the terminal
-            dashboard arrows always move the selection and Left/Right arrows switch tabs. The
-            desktop shortcut layer does not run while you are typing in a text field. Changes
-            apply after you press Save, and this section is included in settings backups.
-          </p>
           {shortcutConflicts.length > 0 && (
             <div className="ui-error-banner" role="alert">
               <div>
@@ -862,28 +949,30 @@ export const SettingsScreen = ({
                     className="settings-shortcuts-section"
                     aria-labelledby={`settings-shortcuts-${section.id}`}
                   >
-                    <div>
+                    <div className={compact ? "ui-help-row" : undefined}>
                       <h3 id={`settings-shortcuts-${section.id}`}>{section.title}</h3>
                       {section.kind === "page" && (
-                        <p className="ui-field__hint">
-                          Shortcuts for this page: numbers jump to sections or tabs, letters use
-                          primary controls, and Element shortcuts ({formatShortcut(
-                            effectiveBindings["desktop.element-hints"] ?? "",
-                            platform,
-                          )}) labels every visible control.
-                        </p>
+                        <ContextHelp label={`About ${section.title} shortcuts`}>
+                          <p className="ui-field__hint">
+                            Shortcuts for this page: numbers jump to sections or tabs, letters use
+                            primary controls, and Element shortcuts ({formatShortcut(
+                              effectiveBindings["desktop.element-hints"] ?? "",
+                              platform,
+                            )}) labels every visible control.
+                          </p>
+                        </ContextHelp>
                       )}
                       {section.kind === "global" && (
-                        <p className="ui-field__hint">
+                        <ContextHelp label={`About ${section.title}`}><p className="ui-field__hint">
                           Defaults follow your OS (Command on macOS, Ctrl on Windows/Linux); keys
                           are ignored while typing in a field.
-                        </p>
+                        </p></ContextHelp>
                       )}
                       {section.kind === "terminal" && (
-                        <p className="ui-field__hint">
+                        <ContextHelp label={`About ${section.title}`}><p className="ui-field__hint">
                           Keys that work in the terminal dashboard launched with ordonnanz tui. Vim
                           keys can be turned on or off; Ctrl+C always quits.
-                        </p>
+                        </p></ContextHelp>
                       )}
                     </div>
                     {section.groups.map((group) => (
@@ -915,7 +1004,8 @@ export const SettingsScreen = ({
                 <Panel
                   id="settings-window"
                   title={t("settings.windowTray")}
-                  description="Window, tray, and connection recovery preferences."
+                  guidance={compact ? "Manage background core behavior and reconnect on app launch on the Core page."
+                    : "Window, tray, and connection recovery preferences."}
                 >
           <div className="settings-fields">
             <Switch
@@ -931,22 +1021,32 @@ export const SettingsScreen = ({
               hint="Start without showing the window; open it later from the tray/menu-bar icon."
             />
             {platform === "macos" && (
-              <SelectField
-                label="Show in Dock"
-                value={draft.window.dock_visibility ?? "always"}
-                onChange={(event) => {
-                  const mode = event.target.value;
-                  update((next) => {
-                    if (mode === "when_visible" || mode === "never") next.window.dock_visibility = mode;
-                    else delete next.window.dock_visibility;
-                  });
-                }}
-                hint="Use the menu bar icon to reopen ordonnanz. Hiding the Dock icon also removes the app from Command-Tab. Turn on Close to tray to keep running when you close the window."
-              >
-                <option value="always">Always</option>
-                <option value="when_visible">Only when the window is visible</option>
-                <option value="never">Never</option>
-              </SelectField>
+              <div className="settings-dock">
+                <div className="settings-dock__row">
+                  <SelectField
+                    label="Show in Dock"
+                    aria-describedby={dockHelpId}
+                    value={draft.window.dock_visibility ?? "always"}
+                    onChange={(event) => {
+                      const mode = event.target.value;
+                      update((next) => {
+                        if (mode === "when_visible" || mode === "never") next.window.dock_visibility = mode;
+                        else delete next.window.dock_visibility;
+                      });
+                    }}
+                  >
+                    <option value="always">Always</option>
+                    <option value="when_visible">Only when the window is visible</option>
+                    <option value="never">Never</option>
+                  </SelectField>
+                  <p id={dockHelpId} className="ui-field__hint settings-dock__description">{dockVisibilityHelp}</p>
+                  <div className="settings-dock__help">
+                    <ContextHelpPopover label="Show in Dock">
+                      <p className="ui-field__hint">{dockVisibilityHelp}</p>
+                    </ContextHelpPopover>
+                  </div>
+                </div>
+              </div>
             )}
             <Switch
               checked={draft.connection.reconnect_on_network_change ?? true}
@@ -956,16 +1056,27 @@ export const SettingsScreen = ({
               label="Reconnect after a network interruption"
               hint="With a helper-based TUN connection, the core waits for your network to return and reconnects the selected profile. Disconnect stops retries."
             />
+            <Switch
+              checked={draft.connection.auto_recovery ?? true}
+              onChange={(checked) => update((next) => {
+                next.connection.auto_recovery = checked;
+              })}
+              label="Auto Recovery"
+              hint="Finds and fixes known local connection problems and retries automatically. Before closing an app or stopping a service that uses the DNS port, Ordonnanz shows which one is holding it and explains the impact, including on network discovery; a stopped service is restored after disconnect."
+            />
           </div>
-          <p className="ui-field__hint" role="note">
+          {!compact && <p className="ui-field__hint" role="note">
             You can manage background core behavior and reconnect on app launch on the Core page.
-          </p>
+          </p>}
           {platform === "macos" && (
-            <div className="settings-fields">
-              <strong>Previous Mac version</strong>
+            <div className={compact ? "settings-previous-version" : "settings-fields"}>
+              {compact ? <div className="ui-help-row">
+                <strong>Previous Mac version</strong>
+                <ContextHelp label="Previous Mac version"><p>{previousVersionHelp}</p></ContextHelp>
+              </div> : <strong>Previous Mac version</strong>}
               <p className="ui-field__hint">
-                {previousVersion === false ? "No previous version is stored." :
-                  "The installer keeps one archive outside Applications. Deleting it leaves your current app, profiles and connection unchanged."}
+                {compact ? previousVersionStatus
+                  : previousVersion === false ? "No previous version is stored." : previousVersionHelp}
               </p>
               {previousVersion !== false && (
                 <div className="settings-backup-actions">
@@ -988,7 +1099,7 @@ export const SettingsScreen = ({
               label: "Language",
               shortcut: "settings.tab.language",
               content: (
-                <Panel id="settings-language" title={t("settings.language")} description="Interface language and layout direction.">
+                <Panel id="settings-language" title={t("settings.language")} guidance="Interface language and layout direction.">
           <div className="settings-fields">
             <SelectField
               label={t("settings.language")}
@@ -1020,7 +1131,8 @@ export const SettingsScreen = ({
                 <Panel
                   id="settings-native-surfaces"
                   title="macOS widgets & controls"
-                  description="Choose what desktop widgets and Control Center controls connect to and how they behave."
+                  guidance={compact ? widgetControlsHelp
+                    : "Choose what desktop widgets and Control Center controls connect to and how they behave."}
                 >
           <div className="settings-fields">
             <SelectField
@@ -1088,11 +1200,7 @@ export const SettingsScreen = ({
             label="Show profile name on widget"
             hint="When off, the widget shows only the connection status."
           />
-          <p className="ui-field__hint">
-            Widgets and Control Center controls toggle the same connection as the app. Changes
-            apply after Save; macOS may take a few seconds to refresh the widget or control.
-            Control Center and menu bar controls require macOS 26 or later.
-          </p>
+          {!compact && <p className="ui-field__hint">{widgetControlsHelp}</p>}
                 </Panel>
               ),
             },
@@ -1101,32 +1209,32 @@ export const SettingsScreen = ({
               label: "Connection protection",
               content: (
                 <Panel id="settings-connection-protection" title="Connection protection"
-                  description="Protect the system’s internet connection when the VPN is unavailable.">
+                  guidance="Protect the system’s internet connection when the VPN is unavailable.">
                   <Switch
                     checked={draft.connection.private_direct ?? true}
                     onChange={(checked) => update((next) => {
-                      next.connection.private_direct = checked;
+                      if (checked && saved?.connection.private_direct === undefined) delete next.connection.private_direct;
+                      else next.connection.private_direct = checked;
                     })}
                     disabled={saving}
-                    showState
                     label="Route private networks directly"
-                    hint="Reach local devices and private hostnames outside the VPN. Turn this off to use your own routing rules. Save and reconnect to apply."
+                    hint="Reach local devices and private hostnames outside the VPN. The firewall guard also permits built-in private IPv4/IPv6 networks automatically, so on-link LAN devices such as a router panel stay reachable. Turn this off to use your own routing rules. Save and reconnect to apply."
                   />
                   <Switch
                     checked={draft.connection.kill_switch ?? false}
                     onChange={(checked) => update((next) => {
-                      next.connection.kill_switch = checked;
+                      if (!checked && saved?.connection.kill_switch === undefined) delete next.connection.kill_switch;
+                      else next.connection.kill_switch = checked;
                     })}
-                    disabled={saving || !killSwitchSupported || (!draft.connection.kill_switch && !["tun", "tun+system-proxy", "tun+local-proxy"].includes(draft.connection.mode))}
-                    showState
+                    disabled={saving || !killSwitchSupported || (!draft.connection.kill_switch && !killSwitchModeSupported)}
                     label="Kill switch"
                     hint="Blocks direct internet when the VPN is unavailable or disconnected. Turn it off and save to restore normal access while disconnected."
                   />
-                  <p className="ui-field__hint">
+                  {compact ? protectionNotice && <p className="ui-field__hint" role="note">{protectionNotice}</p> : <p className="ui-field__hint">
                     {killSwitchSupported
                       ? "Use a helper-based TUN connection. Disconnect before changing protection, then select Save."
                       : "The running Core needs a compatible TUN helper for this control. Check Core and Permissions."}
-                  </p>
+                  </p>}
                 </Panel>
               ),
             },
@@ -1138,7 +1246,7 @@ export const SettingsScreen = ({
                 <Panel
                   id="settings-linux"
                   title={t("settings.linuxDesktop")}
-                  description="Linux connection protection and desktop compatibility."
+                  guidance="Linux connection protection and desktop compatibility."
                 >
                   <Switch
                     checked={draft.connection.linux_networkmanager_connectivity_workaround}
@@ -1162,7 +1270,7 @@ export const SettingsScreen = ({
                 <Panel
                   id="settings-backup"
                   title={t("settings.backup")}
-                  description="Portable settings backup with selected sections, optional secret inclusion and optional passphrase encryption."
+                  guidance="Portable settings backup with selected sections, optional secret inclusion and optional passphrase encryption."
                 >
           <fieldset className="settings-backup-sections">
             <legend>Settings sections to include</legend>
@@ -1183,14 +1291,11 @@ export const SettingsScreen = ({
             checked={includeBackupSecrets}
             onChange={(checked) => setIncludeBackupSecrets(checked)}
             label="Include secrets in backup"
-            hint="Turn on to include subscription secrets such as HWID and custom parameters in the backup."
+            hint={compact ? `${backupSecretsHint} ${backupSecretsHelp}` : backupSecretsHint}
           />
-          <p className="ui-field__hint" role="note">
-            Secrets are included only when you turn this option on. A plain backup with secrets
-            is readable by anyone who has the file; encrypt it with a passphrase or keep it
-            private. When this option is off, secrets are left out of the backup and restoring
-            keeps your current local secrets.
-          </p>
+          {compact ? includeBackupSecrets && !encryptBackup && (
+            <p className="ui-field__hint" role="note">Anyone with this unencrypted backup can read its secrets.</p>
+          ) : <p className="ui-field__hint" role="note">{backupSecretsHelp}</p>}
           <Switch
             checked={encryptBackup}
             onChange={(checked) => {
@@ -1203,49 +1308,64 @@ export const SettingsScreen = ({
           />
           {encryptBackup && (
             <div className="settings-backup-passphrases">
-              <TextField
-                label="Backup passphrase"
-                type="password"
-                autoComplete="new-password"
-                ltr
-                value={backupPassphrase}
-                onChange={(event) => setBackupPassphrase(event.target.value)}
-                hint="At least 8 characters; required to restore the encrypted backup."
-              />
-              <TextField
-                label="Confirm backup passphrase"
-                type="password"
-                autoComplete="new-password"
-                ltr
-                value={backupConfirmPassphrase}
-                onChange={(event) => setBackupConfirmPassphrase(event.target.value)}
-                hint="Enter the same passphrase again."
-              />
+              <div className="ui-field">
+                <label className="ui-field__label" htmlFor="backup-passphrase">Backup passphrase</label>
+                <SecretInput
+                  id="backup-passphrase"
+                  label="Backup passphrase"
+                  value={backupPassphrase}
+                  onChange={setBackupPassphrase}
+                  dir="ltr"
+                  describedBy="backup-passphrase-hint"
+                />
+                <p id="backup-passphrase-hint" className="ui-field__hint">
+                  {compact ? "At least 8 characters." : "At least 8 characters; required to restore the encrypted backup. Shown only locally, masked by default."}
+                </p>
+              </div>
+              <div className="ui-field">
+                <label className="ui-field__label" htmlFor="backup-passphrase-confirm">Confirm backup passphrase</label>
+                <SecretInput
+                  id="backup-passphrase-confirm"
+                  label="Confirm backup passphrase"
+                  value={backupConfirmPassphrase}
+                  onChange={setBackupConfirmPassphrase}
+                  dir="ltr"
+                  describedBy={compact ? undefined : "backup-passphrase-confirm-hint"}
+                />
+                {!compact && <p id="backup-passphrase-confirm-hint" className="ui-field__hint">
+                  Enter the same passphrase again.
+                </p>}
+              </div>
             </div>
           )}
-          <div className="settings-backup-actions">
-            <Button shortcut="settings.backup-export" loading={backupBusy} onClick={exportBackup}>Export backup</Button>
-            <Button shortcut="settings.backup-restore" variant="primary" loading={backupBusy} disabled={!backupText.trim()} onClick={restoreBackup}>
-              Restore backup
-            </Button>
+          <div className="settings-backup-document ui-action-surface">
+            <Field label="Restore passphrase (encrypted backups)" htmlFor="restore-passphrase"
+              hint={compact ? "Enter the passphrase used to encrypt this backup. The app never stores or logs it."
+                : "Required when the pasted backup has schema_version 2; never stored or logged."}>
+              <SecretInput
+                id="restore-passphrase"
+                label="Restore passphrase"
+                value={restorePassphrase}
+                onChange={setRestorePassphrase}
+                dir="ltr"
+                describedBy={compact ? undefined : "restore-passphrase-hint"}
+              />
+            </Field>
+            <TextAreaField
+              label="Backup JSON"
+              ltr
+              rows={8}
+              value={backupText}
+              onChange={(event) => setBackupText(event.target.value)}
+              hint="Schema 1 (plain) and schema 2 (encrypted) are validated atomically; only included sections are restored, and secrets not included in the backup keep your current local values."
+            />
+            <div className="ui-actions-end ui-action-footer" role="group" aria-label="Backup JSON actions">
+              <Button shortcut="settings.backup-export" loading={backupBusy} onClick={exportBackup}>Export backup</Button>
+              <Button shortcut="settings.backup-restore" variant="primary" loading={backupBusy} disabled={!backupText.trim()} onClick={restoreBackup}>
+                Restore backup
+              </Button>
+            </div>
           </div>
-          <TextField
-            label="Restore passphrase (encrypted backups)"
-            type="password"
-            autoComplete="current-password"
-            ltr
-            value={restorePassphrase}
-            onChange={(event) => setRestorePassphrase(event.target.value)}
-            hint="Required when the pasted backup has schema_version 2; never stored or logged."
-          />
-          <TextAreaField
-            label="Backup JSON"
-            ltr
-            rows={8}
-            value={backupText}
-            onChange={(event) => setBackupText(event.target.value)}
-            hint="Schema 1 (plain) and schema 2 (encrypted) are validated atomically; only included sections are restored, and secrets not included in the backup keep your current local values."
-                  />
                 </Panel>
               ),
             },
@@ -1279,7 +1399,7 @@ export const SettingsScreen = ({
                 <Panel
                   id="settings-tips"
                   title="Tips"
-                  description="Restore individual security tips or reset the other tips for a page."
+                  guidance="Restore individual security tips or reset the other tips for a page."
                 >
           {SECURITY_TIPS.filter((tip) => saved?.security?.dismissed_tips.includes(tip.id)).map((tip) => (
             <div className="settings-tip-page" key={tip.id}>
@@ -1299,6 +1419,7 @@ export const SettingsScreen = ({
           ))}
           {tipPages.map((page) => {
             const dismissedCount = page.tips.filter((tip) => dismissedTips.includes(tip.id)).length;
+            const optionalTips = page.tips.filter((tip) => tip.optional);
             return (
               <div key={page.id} className="settings-tip-page">
                 <div>
@@ -1314,6 +1435,31 @@ export const SettingsScreen = ({
                 >
                   Reset all {page.label} tips
                 </Button>
+                {optionalTips.length > 0 && (
+                  <ul className="settings-tip-optional-list">
+                    {optionalTips.map((tip) => {
+                      const hidden = dismissedTips.includes(tip.id);
+                      return (
+                        <li key={tip.id} className="settings-tip-optional">
+                          <div>
+                            <strong>{tip.title}</strong>
+                            <p className="ui-field__hint">
+                              {hidden ? "Hidden after choosing Don't show again." : "Available in context."}
+                            </p>
+                          </div>
+                          <div className="settings-tip-optional__actions">
+                            <Badge tone={hidden ? "neutral" : "success"}>{hidden ? "Hidden" : "Available"}</Badge>
+                            {hidden && (
+                              <Button size="sm" onClick={() => resetSingleTip(tip.id, tip.title)}>
+                                Show tip again
+                              </Button>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </div>
             );
           })}
@@ -1328,43 +1474,53 @@ export const SettingsScreen = ({
                 <Panel
                   id="settings-onboarding"
                   title="Guided onboarding"
-                  description="Step-by-step setup for the local service, connection modes and first connection. Run it again or skip the automatic prompt."
+                  guidance={compact ? `${onboardingStatusDetail} ${onboardingChecks}`
+                    : "Step-by-step setup for the local service, connection modes and first connection. Run it again or skip the automatic prompt."}
                 >
-                  <div className="settings-onboarding-status">
-                    <div>
+                  {compact ? (
+                    <div className="settings-onboarding-compact ui-action-surface">
                       <strong>{onboardingStatusTitle}</strong>
-                      <p className="ui-field__hint">{onboardingStatusDetail}</p>
+                      {onboardingActions}
                     </div>
-                    <StatusBadge status={onboardingState} />
-                  </div>
-                  <p className="ui-field__hint" role="note">
-                    Onboarding checks your local ordonnanz service, explains which connection
-                    modes work on this computer and helps you choose one. It only reads local
-                    capabilities and never sends data anywhere. Skipping stops it from opening
-                    automatically when the app starts; you can run it again from here at any time.
-                  </p>
-                  <div className="settings-backup-actions">
-                    <Button
-                      variant="ghost"
-                      shortcut="settings.onboarding-skip"
-                      onClick={skipOnboarding}
-                    >
-                      Skip onboarding
-                    </Button>
-                    <Button
-                      variant="primary"
-                      shortcut="settings.onboarding-start"
-                      onClick={() => onStartOnboarding?.()}
-                    >
-                      {onboardingState === "pending" ? "Start onboarding now" : "Run onboarding again"}
-                    </Button>
-                  </div>
+                  ) : <>
+                    <div className="settings-onboarding-status">
+                      <div>
+                        <strong>{onboardingStatusTitle}</strong>
+                        <p className="ui-field__hint">{onboardingStatusDetail}</p>
+                      </div>
+                      <StatusBadge status={onboardingState} />
+                    </div>
+                    <ContextHelp label="What onboarding checks"><p className="ui-field__hint" role="note">{onboardingChecks}</p></ContextHelp>
+                    {onboardingActions}
+                  </>}
                 </Panel>
               ),
             },
-          ].filter((tab) => sections.some((section) => section.id === tab.id))}
+          ].filter((tab) => sections.some((section) => section.id === tab.id))
+            .map((tab) => ({ ...tab, ...(SETTINGS_TAB_META[tab.id] ?? {}) }))}
         />
       </div>
+
+      {changesPending && (
+        <footer className="ui-toolbar settings-save-bar ui-action-surface" aria-label="Settings changes">
+          {settingsError}
+          <strong>{saving ? "Saving changes…" : "Unsaved changes"}</strong>
+          <div className="ui-actions-end">
+            <Button shortcut="settings.reset" onClick={() => setConfirmReset(true)} disabled={saving}>
+              {t("common.reset")}
+            </Button>
+            <Button
+              variant="primary"
+              shortcut="settings.save"
+              loading={saving}
+              disabled={!dirty || saving || shortcutConflicts.length > 0}
+              onClick={save}
+            >
+              {t("common.save")}
+            </Button>
+          </div>
+        </footer>
+      )}
 
       <Dialog
         open={confirmReset}

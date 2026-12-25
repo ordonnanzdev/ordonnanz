@@ -8,10 +8,12 @@ import dev.ordonnanz.mobile.core.toUiError
 import dev.ordonnanz.mobile.model.DefaultProfile
 import dev.ordonnanz.mobile.model.TunnelUiState
 import dev.ordonnanz.mobile.model.UiError
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import uniffi.ordonnanz_mobile.CoreConfig
 import uniffi.ordonnanz_mobile.CoreEvent
 import uniffi.ordonnanz_mobile.CoreException
@@ -34,6 +36,7 @@ class TunnelController(
         }
     }
 
+    @Synchronized
     private fun ensureCore(): CoreFacade {
         core?.let { return it }
         val current = _state.value
@@ -61,11 +64,11 @@ class TunnelController(
         }
         _state.update { it.copy(busy = true, error = null) }
         try {
-            val imported = importProfileLink(trimmed)
+            val imported = withContext(Dispatchers.IO) { importProfileLink(trimmed) }
             val config = buildConfig(imported.profileJson, imported.tag)
             val active = core
             if (active != null) {
-                active.applyConfig(config)
+                withContext(Dispatchers.IO) { active.applyConfig(config) }
             }
             _state.update {
                 it.copy(
@@ -84,7 +87,7 @@ class TunnelController(
     suspend fun connect(): Boolean {
         _state.update { it.copy(busy = true, error = null) }
         return try {
-            ensureCore().start()
+            withContext(Dispatchers.IO) { ensureCore().start() }
             _state.update { it.copy(busy = false) }
             true
         } catch (error: CoreException) {
@@ -95,7 +98,7 @@ class TunnelController(
 
     suspend fun disconnect() {
         try {
-            core?.stop()
+            withContext(Dispatchers.IO) { core?.stop() }
         } catch (error: CoreException) {
             _state.update { it.copy(error = error.toUiError()) }
         } finally {
@@ -105,7 +108,7 @@ class TunnelController(
 
     suspend fun probeLeaks() {
         try {
-            ensureCore().probeLeaks()
+            withContext(Dispatchers.IO) { ensureCore().probeLeaks() }
         } catch (error: CoreException) {
             _state.update { it.copy(error = error.toUiError()) }
         }

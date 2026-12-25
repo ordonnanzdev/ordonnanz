@@ -1,9 +1,11 @@
-import { useMemo, useRef, type KeyboardEvent } from "react";
+import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { DiagnosticView } from "../daemonApi";
 import { TruncatedText } from "./TruncatedText";
 import { Badge, Button } from "./ui";
 
 export const lineCount = (text: string): number => text.split("\n").length;
+
+export const maskJsoncSecrets = (text: string): string => text.replace(/[^\s]/g, "•");
 
 export interface IndentResult {
   value: string;
@@ -43,6 +45,8 @@ export interface JsoncEditorProps {
   onCheck?: () => void;
   busy?: boolean;
   readOnly?: boolean;
+  /** Mask raw JSONC secrets by default until the user explicitly reveals them. */
+  secret?: boolean;
 }
 
 export const JsoncEditor = ({
@@ -57,12 +61,15 @@ export const JsoncEditor = ({
   onCheck,
   busy = false,
   readOnly = false,
+  secret = false,
 }: JsoncEditorProps) => {
+  const [revealed, setRevealed] = useState(false);
+  const masked = secret && !revealed;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lines = useMemo(() => Array.from({ length: lineCount(value) }, (_, index) => index + 1), [value]);
   const counts = diagnosticCounts(diagnostics);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== "Tab" || readOnly) return;
+    if (event.key !== "Tab" || readOnly || masked) return;
     event.preventDefault();
     const target = event.currentTarget;
     const result = insertIndent(value, target.selectionStart, target.selectionEnd);
@@ -86,13 +93,22 @@ export const JsoncEditor = ({
               {counts.errors} error(s), {counts.warnings} warning(s)
             </span>
           )}
+          {secret && (
+            <Button
+              size="sm"
+              aria-pressed={revealed}
+              onClick={() => setRevealed((current) => !current)}
+            >
+              {revealed ? "Hide JSONC secrets" : "Show JSONC secrets"}
+            </Button>
+          )}
           {onFormat && (
-            <Button size="sm" disabled={busy || readOnly} onClick={onFormat}>
+            <Button size="sm" disabled={busy || readOnly || masked} onClick={onFormat}>
               Format JSONC
             </Button>
           )}
           {onCheck && (
-            <Button size="sm" disabled={busy || readOnly} onClick={onCheck}>
+            <Button size="sm" disabled={busy || readOnly || masked} onClick={onCheck}>
               Check
             </Button>
           )}
@@ -115,15 +131,24 @@ export const JsoncEditor = ({
           autoCapitalize="off"
           autoCorrect="off"
           rows={rows}
-          readOnly={readOnly}
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
+          readOnly={readOnly || masked}
+          value={masked ? maskJsoncSecrets(value) : value}
+          onChange={(event) => {
+            if (!masked) onChange(event.target.value);
+          }}
           onKeyDown={onKeyDown}
         />
       </div>
-      {footer && (
+      {(footer || secret) && (
         <p id="jsonc-editor-footer" className="ui-field__hint">
-          <TruncatedText text={footer} maxChars={140} />
+          <TruncatedText
+            text={
+              secret
+                ? `${footer ? `${footer} ` : ""}Raw JSONC is masked by default; use Show JSONC secrets to reveal and edit it locally.`
+                : footer ?? ""
+            }
+            maxChars={220}
+          />
         </p>
       )}
       {diagnostics.length > 0 && (

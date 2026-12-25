@@ -85,6 +85,7 @@ export function ProfileTestsDialog({ profiles, defaultUrl, stayOpen = false, onC
 
   return (
     <Dialog open title={profiles.length === 1 ? `Test profile · ${profiles[0]}` : `Test ${profiles.length} profiles`}
+      guidance="Tests run in the background without switching your connection. Follow progress and results in Profiles. Test all includes URL and TCP ping, TCP and UDP speed, and DNS."
       size="wide" onClose={onClose}
       footer={<DialogActions dismiss={<Button onClick={onClose}>Close</Button>}
         actions={running && startedHere ? <Button disabled={cancelling} onClick={cancelProfileTests}>Cancel tests</Button>
@@ -92,9 +93,6 @@ export function ProfileTestsDialog({ profiles, defaultUrl, stayOpen = false, onC
           <Button key={mode} variant={mode === "all" ? "primary" : "secondary"} disabled={running || !canRun}
             onClick={() => run(mode)}>{testLabels[mode]}</Button>
         ))} />}>
-      <p className="ui-field__hint">
-        Tests run in the background without switching your connection. Follow progress and results in Profiles. Test all includes URL and TCP ping, TCP and UDP speed, and DNS.
-      </p>
       {running && <p role="status">{startedHere ? "Running profile tests…" : "Profile tests are already running. Follow progress in Profiles."}</p>}
       {error && <ErrorBanner message={error} />}
       {!connection && !error && <p role="status">Checking the current connection…</p>}

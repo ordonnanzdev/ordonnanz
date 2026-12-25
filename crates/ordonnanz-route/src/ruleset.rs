@@ -7,8 +7,10 @@
 //! - `geoip.<tag>.txt` in CIDR format, one prefix per line;
 //! - `<tag>.txt` is treated as a domain list.
 //!
-//! Invariants: an entry the catalog cannot compile (`regexp:`, `include:`) is an error with
-//! the file and line, not a silently ignored line; a tag is matched case-insensitively.
+//! Invariants: an entry the catalog cannot compile (`regexp:` text entries, `include:`) is an
+//! error with the file and line, not a silently ignored line; a tag is matched case-insensitively.
+//! Binary SRS, Xray geosite protobuf and source-JSON expression entries compile into
+//! [`DomainPatterns`].
 
 use std::collections::HashMap;
 use std::fs;
@@ -20,6 +22,19 @@ use serde::Deserialize;
 /// Bounded domain expressions compiled when the binary catalog entry loads.
 #[derive(Debug, Clone)]
 pub struct DomainPatterns(pub(crate) regex::RegexSet);
+
+impl DomainPatterns {
+    pub(crate) fn compile(patterns: Vec<String>) -> Result<Self, regex::Error> {
+        regex::RegexSetBuilder::new(patterns)
+            .size_limit(8 * 1024 * 1024)
+            .build()
+            .map(Self)
+    }
+
+    pub(crate) fn patterns(&self) -> &[String] {
+        self.0.patterns()
+    }
+}
 
 impl PartialEq for DomainPatterns {
     fn eq(&self, other: &Self) -> bool {
@@ -38,7 +53,7 @@ pub struct RuleSet {
     pub suffixes: Vec<String>,
     /// Substrings.
     pub keywords: Vec<String>,
-    /// Domain expressions from binary SRS rules.
+    /// Domain expressions from binary SRS, Xray geosite or source-JSON rules.
     pub patterns: Option<DomainPatterns>,
     /// CIDRs.
     pub cidrs: Vec<IpNet>,
@@ -109,6 +124,14 @@ pub enum RuleSetError {
         /// The line as written.
         entry: String,
     },
+    /// A domain expression could not compile.
+    #[error("{origin}: invalid domain regular expression: {reason}")]
+    InvalidPattern {
+        /// File and line, or the tag.
+        origin: String,
+        /// Compiler message.
+        reason: String,
+    },
     /// A sidecar metadata file is malformed.
     #[error("{origin}: invalid rule-set metadata: {reason}")]
     InvalidMetadata {
@@ -177,6 +200,39 @@ impl RuleSetCatalog {
         self.clear_verified_metadata(&tag);
         let set = self.sets.entry(tag).or_default();
         parse_domain_list(set, text, origin)
+    }
+
+    /// Add or replace domain expressions under `tag`, merging existing expressions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuleSetError::InvalidPattern`] when an expression is invalid or the
+    /// compiled set exceeds the size limit.
+    pub fn insert_domain_patterns(
+        &mut self,
+        tag: &str,
+        patterns: &[String],
+        origin: &str,
+    ) -> Result<(), RuleSetError> {
+        if patterns.is_empty() {
+            return Ok(());
+        }
+        let tag = normalize(tag);
+        let mut combined = self
+            .sets
+            .get(&tag)
+            .and_then(|set| set.patterns.as_ref())
+            .map(|set| set.patterns().to_vec())
+            .unwrap_or_default();
+        combined.extend(patterns.iter().cloned());
+        let compiled =
+            DomainPatterns::compile(combined).map_err(|error| RuleSetError::InvalidPattern {
+                origin: origin.to_string(),
+                reason: error.to_string(),
+            })?;
+        self.clear_verified_metadata(&tag);
+        self.sets.entry(tag).or_default().patterns = Some(compiled);
+        Ok(())
     }
 
     /// Add or replace a set parsed from CIDR text.

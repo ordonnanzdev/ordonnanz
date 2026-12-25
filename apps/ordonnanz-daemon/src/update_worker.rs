@@ -293,10 +293,20 @@ pub(crate) fn datagrams(socket: FlowStream) -> DatagramHalves {
 use crate::tun_routing::RoutedFlowDialer;
 use ordonnanz_client_core::handoff::FlowHandoff;
 
+/// Record the promoted worker version with the size of the executable it was launched from.
+fn promoted_identity_for(version: &str, executable: &Path) -> (String, u64) {
+    let bytes = std::fs::metadata(executable)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    (version.to_string(), bytes)
+}
+
 struct UpdateState {
     generation: u64,
     version: String,
     pending: Option<(u64, Arc<FlowHandoff>, String)>,
+    /// Version and executable size of the worker generation promoted in this session.
+    promoted: Option<(String, u64)>,
 }
 
 /// The outer selector preserves pre-update flows. The inner one drains temporary flows
@@ -314,6 +324,14 @@ pub(crate) struct Coordinator {
 }
 
 impl Coordinator {
+    /// Version and executable size of the promoted live-update worker, when one is serving.
+    pub(crate) fn promoted_identity(&self) -> Option<(String, u64)> {
+        self.state
+            .try_lock()
+            .ok()
+            .and_then(|state| state.promoted.clone())
+    }
+
     pub(crate) fn new(
         outer: Arc<FlowHandoff>,
         original: Arc<RoutedFlowDialer>,
@@ -333,6 +351,7 @@ impl Coordinator {
                 generation: 0,
                 version,
                 pending: None,
+                promoted: None,
             }),
             #[cfg(test)]
             promoted: std::sync::OnceLock::new(),
@@ -367,33 +386,11 @@ impl Coordinator {
         if self.outer.rollback(*id).is_err() {
             return false;
         }
-        self.drain_previous(*id);
+        // The failed generation may still have open flows. Its leases retain that
+        // worker, while clearing the rollback bookkeeping allows a later handoff.
+        self.outer.commit_retired();
         *pending = None;
         true
-    }
-
-    // Rollback and promotion both leave a generation serving existing connections.
-    // Never let an earlier timer discard a later installer's rollback target.
-    fn drain_previous(self: &Arc<Self>, id: u64) {
-        if !matches!(self.outer.retire_drained(), Ok(None)) {
-            return;
-        }
-        let owner = Arc::downgrade(self);
-        self.runtime.spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let Some(owner) = owner.upgrade() else { break };
-                let Ok(state) = owner.state.try_lock() else {
-                    continue;
-                };
-                if state.generation != id
-                    || state.pending.is_some()
-                    || !matches!(owner.outer.retire_drained(), Ok(None))
-                {
-                    break;
-                }
-            }
-        });
     }
 
     /// Run from a synchronous control thread outside the tunnel runtime.
@@ -405,6 +402,7 @@ impl Coordinator {
             generation,
             version: installed,
             pending,
+            promoted,
         } = &mut *state;
         if pending
             .as_ref()
@@ -471,9 +469,12 @@ impl Coordinator {
                 #[cfg(test)]
                 let _ = self.promoted.set(Arc::downgrade(&worker));
                 let inner = inner.clone();
-                self.drain_previous(*generation);
+                // Open connections keep their old workers through leases. Committing
+                // releases the bookkeeping so a later live update is not blocked by them.
+                self.outer.commit_retired();
                 let executable = self.executable.clone();
                 installed.clone_from(&version);
+                *promoted = Some(promoted_identity_for(&version, &self.executable));
                 let outbound = self.outbound.clone();
                 let canary = self.canary;
                 tokio::spawn(async move {
@@ -522,6 +523,16 @@ mod tests {
         let mut bytes = [0; 32];
         stream.read_exact(&mut bytes).await.unwrap();
         assert_eq!(bytes, [id; 32]);
+    }
+
+    #[test]
+    fn promoted_identity_records_version_and_executable_size() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let executable = directory.path().join("core");
+        std::fs::write(&executable, b"updated worker binary").expect("write fixture");
+        let (version, bytes) = promoted_identity_for("0.2.0", &executable);
+        assert_eq!(version, "0.2.0");
+        assert_eq!(bytes, b"updated worker binary".len() as u64);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

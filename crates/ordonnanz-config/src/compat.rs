@@ -337,6 +337,28 @@ pub fn import_singbox(bytes: &[u8]) -> Result<CanonicalConfig, CompatError> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| endpoints.first().map(|endpoint| endpoint.tag.clone()));
+    if let Some(route) = value.get("route").and_then(Value::as_object) {
+        if route
+            .get("rules")
+            .and_then(Value::as_array)
+            .is_some_and(|rules| !rules.is_empty())
+        {
+            losses.push(loss(
+                LossSeverity::Rejected,
+                "$.route.rules",
+                "route rules are not imported; only route.final is preserved",
+            ));
+        }
+        for key in route.keys() {
+            if !matches!(key.as_str(), "final" | "rules") {
+                losses.push(loss(
+                    LossSeverity::Ignored,
+                    format!("$.route.{key}"),
+                    "route option is not imported",
+                ));
+            }
+        }
+    }
     Ok(CanonicalConfig {
         meta: SourceMeta {
             format: FormatId::SingBox,
@@ -805,6 +827,25 @@ mod tests {
                 .any(|loss| loss.pointer == "$.outbounds[0].tls.insecure"
                     && loss.severity == LossSeverity::Lossy)
         );
+    }
+
+    #[test]
+    fn singbox_route_rules_are_reported_instead_of_silently_dropped() {
+        let mut value: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/compat/singbox.json"))
+                .expect("fixture JSON");
+        value["route"]["rules"] = serde_json::json!([
+            {"domain_suffix": ["example.test"], "outbound": "proxy"}
+        ]);
+        value["route"]["rule_set"] = serde_json::json!([]);
+        let config = import_singbox(&serde_json::to_vec(&value).unwrap()).expect("imports");
+        assert!(config.route.rules.is_empty());
+        assert!(config.losses.iter().any(|loss| {
+            loss.pointer == "$.route.rules" && loss.severity == LossSeverity::Rejected
+        }));
+        assert!(config.losses.iter().any(|loss| {
+            loss.pointer == "$.route.rule_set" && loss.severity == LossSeverity::Ignored
+        }));
     }
 
     #[test]

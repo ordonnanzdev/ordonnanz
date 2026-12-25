@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   networkApi,
   type AppUsageView,
@@ -13,7 +13,8 @@ import {
   type TrafficUsageResponse,
 } from "../daemonApi";
 import { useI18n } from "../i18n";
-import { Badge, Button, EmptyState, ErrorBanner, KeyValue, Panel, SelectField, TextField } from "../components/ui";
+import { useDesktopLayout } from "../desktopLayout";
+import { DialogPresence, Badge, Button, ContextHelp, Dialog, EmptyState, ErrorBanner, KeyValue, Panel, SelectField, TextField, Toolbar } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
 import { describeFailure } from "./SettingsScreen";
 import { shouldPoll } from "../polling";
@@ -253,11 +254,77 @@ const FlowRows = ({
   includeReason: boolean;
 }) => {
   const { formatBytes, formatDuration } = useI18n();
+  const { layout } = useDesktopLayout();
+  const [selected, setSelected] = useState<ConnectionView | null>(null);
+  const caption = includeReason ? "Recent closed and blocked flows" : "Live connections (active flows)";
+  const flowTraffic = (flow: ConnectionView) =>
+    `↑ ${formatBytes(flow.bytes_up)} · ↓ ${formatBytes(flow.bytes_down)}`;
+  if (layout === "compact") {
+    return (
+      <>
+        <div className="log-table-wrap">
+          <table className="ui-table log-table connections-table--compact">
+            <caption className="ui-visually-hidden">{caption}</caption>
+            <thead>
+              <tr><th scope="col">Destination</th><th scope="col">Route</th><th scope="col" data-align="end">Traffic</th></tr>
+            </thead>
+            <tbody>
+              {flows.map((flow) => (
+                <tr key={flow.id}>
+                  <td>
+                    <button className="connection-flow-link" type="button" aria-haspopup="dialog"
+                      aria-label={`Details for flow ${flow.id}: ${flow.domain || flow.destination || "unknown destination"}`}
+                      onClick={() => setSelected(flow)}>
+                      <bdi>{flow.domain || flow.destination || "Unknown destination"}</bdi>
+                    </button>
+                    {(flow.app || flow.transport) && (
+                      <span className="connection-flow-meta connection-flow-subtitle" dir="auto">
+                        {flow.app && <bdi>{appDisplayName(flow.app)}</bdi>}
+                        {flow.app && flow.transport && " · "}
+                        {flow.transport?.toUpperCase()}
+                      </span>
+                    )}
+                  </td>
+                  <td><Badge tone={decisionTone(flow)}>{decisionLabel(flow)}</Badge></td>
+                  <td data-align="end"><bdi>{flowTraffic(flow)}</bdi></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <DialogPresence present={selected !== null}>
+          {selected && (
+            <Dialog open title={`Flow #${selected.id}`} onClose={() => setSelected(null)}>
+              <dl className="connections-flow-details">
+                <KeyValue label="App"><bdi>{appDisplayName(selected.app)}</bdi></KeyValue>
+                <KeyValue label="Attribution">
+                  {attributionStatusLabel(selected.attribution ?? (selected.app ? "resolved" : "unknown"))}
+                </KeyValue>
+                {selected.app?.pid != null && <KeyValue label="PID"><bdi>{selected.app.pid}</bdi></KeyValue>}
+                <KeyValue label="Ingress">{ingressLabel(selected.ingress)}</KeyValue>
+                <KeyValue label="Transport"><bdi>{selected.transport || "Not reported"}</bdi></KeyValue>
+                <KeyValue label="Source"><bdi>{selected.source || "Not reported"}</bdi></KeyValue>
+                <KeyValue label="Destination"><bdi>{selected.destination || "Not reported"}</bdi></KeyValue>
+                {selected.domain && <KeyValue label="Domain"><bdi>{selected.domain}</bdi></KeyValue>}
+                <KeyValue label="Decision">{decisionLabel(selected)}</KeyValue>
+                <KeyValue label="Outbound"><bdi>{selected.outbound || "Not reported"}</bdi></KeyValue>
+                <KeyValue label="Rule"><bdi>{ruleLabel(selected)}</bdi></KeyValue>
+                {selected.stage && <KeyValue label="Stage">{selected.stage}</KeyValue>}
+                <KeyValue label="Traffic"><bdi>{flowTraffic(selected)}</bdi></KeyValue>
+                <KeyValue label="Age"><bdi>{formatDuration(flowAgeSeconds(selected, nowSeconds))}</bdi></KeyValue>
+                {includeReason && <KeyValue label="Close reason">{closeReasonLabel(selected)}</KeyValue>}
+              </dl>
+            </Dialog>
+          )}
+        </DialogPresence>
+      </>
+    );
+  }
   return (
     <div className="log-table-wrap">
-      <table className="log-table connections-table connections-table--flows">
+      <table className="ui-table log-table connections-table connections-table--flows">
         <caption className="ui-visually-hidden">
-          {includeReason ? "Recent closed and blocked flows" : "Live connections (active flows)"}
+          {caption}
         </caption>
         <thead>
           <tr>
@@ -269,8 +336,8 @@ const FlowRows = ({
             <th scope="col">Destination / domain</th>
             <th scope="col">Decision / outbound</th>
             <th scope="col">Rule / stage</th>
-            <th scope="col">Traffic</th>
-            <th scope="col">Age</th>
+            <th scope="col" data-align="end">Traffic</th>
+            <th scope="col" data-align="end">Age</th>
             {includeReason && <th scope="col">Closed / reason</th>}
           </tr>
         </thead>
@@ -330,12 +397,12 @@ const FlowRows = ({
                     ) : null}
                   </div>
                 </td>
-                <td dir="ltr">
+                <td dir="ltr" data-align="end">
                   <span className="connection-flow-bytes">
-                    {"↑ "}{formatBytes(connection.bytes_up)}{" · ↓ "}{formatBytes(connection.bytes_down)}
+                    {flowTraffic(connection)}
                   </span>
                 </td>
-                <td dir="ltr">{formatDuration(flowAgeSeconds(connection, nowSeconds))}</td>
+                <td dir="ltr" data-align="end">{formatDuration(flowAgeSeconds(connection, nowSeconds))}</td>
                 {includeReason && (
                   <td>
                     <span className="connection-flow-meta" dir="auto">{closeReasonLabel(connection)}</span>
@@ -352,66 +419,81 @@ const FlowRows = ({
 
 const AppUsageTable = ({ apps }: { apps: AppUsageView[] }) => {
   const { formatBytes, formatNumber } = useI18n();
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   return (
     <div className="log-table-wrap">
-      <table className="log-table connections-table connections-table--apps">
+      <table className={`ui-table log-table connections-table ${compact ? "connections-table--compact" : "connections-table--apps"}`}>
         <caption className="ui-visually-hidden">Applications this session</caption>
         <thead>
           <tr>
             <th scope="col">Application</th>
-            <th scope="col">Executable / PID</th>
-            <th scope="col">Attribution</th>
-            <th scope="col">Active flows</th>
-            <th scope="col">Session flows</th>
-            <th scope="col">Uploaded (session)</th>
-            <th scope="col">Downloaded (session)</th>
+            {compact ? <>
+              <th scope="col" data-align="end">Active / session</th>
+              <th scope="col" data-align="end">Traffic</th>
+            </> : <>
+              <th scope="col">Executable / PID</th>
+              <th scope="col">Attribution</th>
+              <th scope="col" data-align="end">Active flows</th>
+              <th scope="col" data-align="end">Session flows</th>
+              <th scope="col" data-align="end">Uploaded (session)</th>
+              <th scope="col" data-align="end">Downloaded (session)</th>
+            </>}
           </tr>
         </thead>
         <tbody>
           {apps.map((entry, index) => {
             const app = entry.app ?? null;
+            const name = appDisplayName(app);
+            const executable = (
+              <div className="connection-flow-app">
+                {app?.executable_path ? (
+                  <TruncatedText text={app.executable_path} maxChars={48} dir="ltr" />
+                ) : <span className="connection-flow-meta" dir="auto">Path unavailable</span>}
+                {(app?.pid || app?.bundle_id) ? (
+                  <span className="connection-flow-meta" dir="ltr">
+                    {app?.pid ? "PID " + String(app.pid) : ""}
+                    {app?.pid && app?.bundle_id ? " · " : ""}
+                    {app?.bundle_id ?? ""}
+                  </span>
+                ) : null}
+              </div>
+            );
+            const attribution = (
+              <div className="connection-flow-app">
+                <Badge tone={attributionStatusTone(entry.attribution)}>{attributionStatusLabel(entry.attribution)}</Badge>
+                <span className="connection-flow-meta" dir="auto">{attributionExplanation(entry.attribution)}</span>
+              </div>
+            );
             return (
               <tr key={(app?.name ?? "unknown") + "-" + String(index)}>
+                {compact ? <>
+                  <td>
+                    <div className="ui-help-row">
+                      <strong><bdi>{name}</bdi></strong>
+                      <ContextHelp label={`About ${name} attribution`}>{executable}{attribution}</ContextHelp>
+                    </div>
+                  </td>
+                  <td data-align="end"><bdi>{formatNumber(entry.active_flows)} / {formatNumber(entry.session_flows)}</bdi></td>
+                  <td data-align="end"><bdi>↑ {formatBytes(entry.bytes_up)} · ↓ {formatBytes(entry.bytes_down)}</bdi></td>
+                </> : <>
                 <td>
                   <div className="connection-flow-app">
                     <strong>
-                      <TruncatedText text={appDisplayName(app)} maxChars={30} />
+                      <TruncatedText text={name} maxChars={30} />
                     </strong>
                     {app?.name ? null : (
                       <span className="connection-flow-meta" dir="auto">No proven process identity</span>
                     )}
                   </div>
                 </td>
-                <td className="ui-code" dir="ltr">
-                  <div className="connection-flow-app">
-                    {app?.executable_path ? (
-                      <TruncatedText text={app.executable_path} maxChars={48} dir="ltr" />
-                    ) : (
-                      <span className="connection-flow-meta" dir="auto">Path unavailable</span>
-                    )}
-                    {(app?.pid || app?.bundle_id) ? (
-                      <span className="connection-flow-meta" dir="ltr">
-                        {app?.pid ? "PID " + String(app.pid) : ""}
-                        {app?.pid && app?.bundle_id ? " · " : ""}
-                        {app?.bundle_id ?? ""}
-                      </span>
-                    ) : null}
-                  </div>
-                </td>
-                <td>
-                  <div className="connection-flow-app">
-                    <Badge tone={attributionStatusTone(entry.attribution)}>
-                      {attributionStatusLabel(entry.attribution)}
-                    </Badge>
-                    <span className="connection-flow-meta" dir="auto">
-                      {attributionExplanation(entry.attribution)}
-                    </span>
-                  </div>
-                </td>
-                <td dir="ltr">{formatNumber(entry.active_flows)}</td>
-                <td dir="ltr">{formatNumber(entry.session_flows)}</td>
-                <td dir="ltr">{formatBytes(entry.bytes_up)}</td>
-                <td dir="ltr">{formatBytes(entry.bytes_down)}</td>
+                <td className="ui-code" dir="ltr">{executable}</td>
+                <td>{attribution}</td>
+                <td dir="ltr" data-align="end">{formatNumber(entry.active_flows)}</td>
+                <td dir="ltr" data-align="end">{formatNumber(entry.session_flows)}</td>
+                <td dir="ltr" data-align="end">{formatBytes(entry.bytes_up)}</td>
+                <td dir="ltr" data-align="end">{formatBytes(entry.bytes_down)}</td>
+                </>}
               </tr>
             );
           })}
@@ -434,6 +516,8 @@ export const ConnectionsScreen = ({
   initialOutcome = "all",
 }: ConnectionsScreenProps) => {
   const { t, formatBytes, formatNumber } = useI18n();
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const [traffic, setTraffic] = useState<TrafficSnapshot | null>(initialTraffic ?? null);
   const [connectionsResponse, setConnectionsResponse] = useState<ConnectionsResponse | null>(
     initialConnections ?? null,
@@ -515,6 +599,7 @@ export const ConnectionsScreen = ({
   const connections = connectionsResponse?.connections ?? [];
   const recent = connectionsResponse?.recent ?? [];
   const summary: ConnectionsSummary | null = connectionsResponse?.summary ?? null;
+  const showSessionOutcomes = !compact || summary !== null;
   const apps = connectionsResponse?.apps;
   const generation = connectionsResponse?.generation ?? 0;
   const hasRecentField = Array.isArray(connectionsResponse?.recent);
@@ -551,24 +636,247 @@ export const ConnectionsScreen = ({
       ? monthChoice
       : usage?.current_month ?? usage?.months[0]?.month ?? "";
   const activeMonth = usage?.months.find((month) => month.month === selectedMonth) ?? null;
+  const trafficRows = [
+    { scope: "Session", upLabel: "Uploaded (session)", downLabel: "Downloaded (session)",
+      up: formatBytes(traffic?.session_bytes_up ?? 0), down: formatBytes(traffic?.session_bytes_down ?? 0) },
+    { scope: "Lifetime", upLabel: "Lifetime uploaded", downLabel: "Lifetime downloaded",
+      up: formatBytes(usage?.lifetime_bytes_up ?? traffic?.bytes_up ?? 0),
+      down: formatBytes(usage?.lifetime_bytes_down ?? traffic?.bytes_down ?? 0) },
+    { scope: "Live rate", upLabel: "Up rate (live)", downLabel: "Down rate (live)",
+      up: `${formatBytes(rates.upBps)}/s`, down: `${formatBytes(rates.downBps)}/s` },
+  ];
 
   if (loading) {
     return <Panel title={t("nav.connections")}><p role="status">Loading traffic and connections…</p></Panel>;
   }
 
+  const outcomesPanel = (
+    <Panel
+      title="Outcome summary"
+      shortcut="connections.outcomes"
+      guidance={compact && !summary
+        ? "Counts are from live flows. This daemon does not report session totals by decision."
+        : "Live active counts and session totals split by routing decision."}
+    >
+      {!compact && !summary && (
+        <p className="ui-field__hint" role="status" dir="auto">
+          This daemon build does not report session outcome summaries; active counts are derived from the live flow list.
+        </p>
+      )}
+      <table className="ui-table connections-outcomes">
+        <caption className="ui-visually-hidden">Routing outcomes</caption>
+        <thead>
+          <tr>
+            <th scope="col">Decision</th>
+            <th scope="col" data-align="end">Active now</th>
+            {showSessionOutcomes && <>
+              <th scope="col" data-align="end">Session flows</th>
+              <th scope="col" data-align="end">{compact ? "Session traffic" : "Session bytes"}</th>
+            </>}
+          </tr>
+        </thead>
+        <tbody>
+          {OUTCOME_ORDER.map((key) => {
+            const { label, explanation } = OUTCOME_COPY[key];
+            const sessionCount = summary ? summary.session[key] : null;
+            const bytes = sessionBytesForOutcome(summary?.session_bytes, key);
+            return (
+              <tr key={key}>
+                <th scope="row">
+                  <div className="connections-outcomes__label">
+                    <span>{label}</span>
+                    <ContextHelp label={`About ${label} traffic`}>
+                      <span className="connections-outcomes__note" dir="auto">{explanation}</span>
+                    </ContextHelp>
+                  </div>
+                </th>
+                <td data-align="end"><bdi>{formatNumber(activeCounts[key])}</bdi></td>
+                {showSessionOutcomes && <><td data-align="end">
+                  {sessionCount === null ? "Not reported" : <bdi>{formatNumber(sessionCount)}</bdi>}
+                </td>
+                <td data-align="end">
+                  {key === "pending" ? (compact ? <span aria-label="Included in Unknown">—</span> : "Included in Unknown")
+                    : bytes === null ? "Not reported" : (
+                    <span className="connections-outcomes__bytes" dir="ltr">
+                      <span><span className="ui-visually-hidden">Uploaded </span><span aria-hidden="true">↑ </span>{formatBytes(bytes.up)}</span>
+                      <span><span className="ui-visually-hidden">Downloaded </span><span aria-hidden="true">↓ </span>{formatBytes(bytes.down)}</span>
+                    </span>
+                  )}
+                </td></>}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </Panel>
+  );
+
+  const trafficPanel = (
+    <Panel
+      title="Traffic"
+      shortcut="connections.traffic"
+      guidance={compact
+        ? `Session totals reset on a new connection. Lifetime totals persist across sessions. Runtime generation: ${formatNumber(generation)}.`
+        : "Live rates plus session-scoped and lifetime byte totals."}
+      tone="raised"
+    >
+      {compact ? (
+        <table className="ui-table connections-traffic-compact">
+          <caption className="ui-visually-hidden">Traffic totals and rates</caption>
+          <thead><tr><th scope="col">Scope</th><th scope="col" data-align="end">Sent</th><th scope="col" data-align="end">Received</th></tr></thead>
+          <tbody>{trafficRows.map(({ scope, up, down }) => (
+            <tr key={scope}>
+              <th scope="row">{scope}</th><td data-align="end"><bdi>{up}</bdi></td><td data-align="end"><bdi>{down}</bdi></td>
+            </tr>
+          ))}</tbody>
+        </table>
+      ) : <dl className="connection-metrics__grid">
+        {trafficRows.map(({ scope, upLabel, downLabel, up, down }) => (
+          <Fragment key={scope}>
+            <KeyValue label={upLabel}><span dir="ltr">{up}</span></KeyValue>
+            <KeyValue label={downLabel}><span dir="ltr">{down}</span></KeyValue>
+          </Fragment>
+        ))}
+        <KeyValue label="Active flows (live)">
+          <span dir="ltr">{formatNumber(activeFlowCount)}</span>
+        </KeyValue>
+        <KeyValue label="Runtime generation">
+          <span dir="ltr">{formatNumber(generation)}</span>
+        </KeyValue>
+      </dl>}
+    </Panel>
+  );
+
+  const monthlyPanel = (
+    <Panel
+      title="Monthly usage"
+      shortcut="connections.monthly"
+      guidance={<span dir="auto">Traffic consumed per UTC calendar month and the profile/config that carried it.</span>}
+      actions={
+        usage && usage.months.length > 0 ? (
+          <SelectField
+            label="Month"
+            shortcut="connections.month"
+            dir="ltr"
+            value={selectedMonth}
+            onChange={(event) => setMonthChoice(event.target.value)}
+          >
+            {usage.months.map((month) => (
+              <option key={month.month} value={month.month} dir="ltr">
+                {month.month + (month.month === usage.current_month ? " (current)" : "")}
+              </option>
+            ))}
+          </SelectField>
+        ) : undefined
+      }
+    >
+      {!usage || usage.months.length === 0 ? (
+        <EmptyState
+          title="No monthly traffic yet"
+          description={compact ? undefined : "Connect a profile and route traffic to start recording monthly usage by configuration."}
+        />
+      ) : (
+        <>
+          <dl className="connection-metrics__grid">
+            <KeyValue label="Month uploaded">
+              <span dir="ltr">{formatBytes(activeMonth?.bytes_up ?? 0)}</span>
+            </KeyValue>
+            <KeyValue label="Month downloaded">
+              <span dir="ltr">{formatBytes(activeMonth?.bytes_down ?? 0)}</span>
+            </KeyValue>
+            <KeyValue label="Month total">
+              <span dir="ltr">
+                {formatBytes((activeMonth?.bytes_up ?? 0) + (activeMonth?.bytes_down ?? 0))}
+              </span>
+            </KeyValue>
+          </dl>
+          {activeMonth && activeMonth.profiles.length > 0 ? (
+            <div className="log-table-wrap">
+              <table className="ui-table log-table">
+                <caption className="ui-visually-hidden">Traffic usage by profile for the selected month</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Profile / config</th>
+                    <th scope="col" data-align="end">Uploaded</th>
+                    <th scope="col" data-align="end">Downloaded</th>
+                    <th scope="col" data-align="end">Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeMonth.profiles.map((entry) => (
+                    <tr key={entry.profile}>
+                      <td dir="ltr">
+                        <TruncatedText text={entry.profile} maxChars={48} dir="ltr" />
+                      </td>
+                      <td dir="ltr" data-align="end">{formatBytes(entry.bytes_up)}</td>
+                      <td dir="ltr" data-align="end">{formatBytes(entry.bytes_down)}</td>
+                      <td dir="ltr" data-align="end">{formatBytes(entry.bytes_up + entry.bytes_down)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <EmptyState
+              title="No profile usage recorded for this month"
+              description={compact ? undefined : "Traffic recorded this month was not attributed to a profile."}
+            />
+          )}
+        </>
+      )}
+    </Panel>
+  );
+
+  const appsPanel = (
+    <Panel
+      title="Applications this session"
+      shortcut="connections.apps"
+      guidance={compact && !hasAppsField
+        ? "The daemon does not report per-app traffic. Update the daemon to see this breakdown."
+        : "Best-effort app identity and session traffic per app, highest usage first."}
+      tone="raised"
+    >
+      {!hasAppsField ? (
+        <EmptyState
+          title={compact ? "App usage unavailable" : "Per-app usage is not reported by this daemon"}
+          description={compact ? undefined : "Update the daemon to see bounded per-app session usage and attribution states."}
+        />
+      ) : apps && apps.length > 0 ? (
+        <AppUsageTable apps={apps} />
+      ) : (
+        <EmptyState
+          title="No per-app usage yet"
+          description={compact ? undefined : "Connect a profile and route traffic to see which apps are sending and receiving data. Unidentified sockets stay Unknown app."}
+        />
+      )}
+    </Panel>
+  );
+
   return (
     <div className="connections-screen">
       {error && <ErrorBanner message={(stale ? "Data may be stale: " : "") + error} />}
       <Panel
-        title={t("nav.connections")}
+        title={compact ? undefined : t("nav.connections")}
+        className={compact ? "connections-compact-main" : undefined}
         shortcut="connections.main"
-        description={<span dir="auto">Live flows, outcome counts, per-app usage and traffic reported by the daemon.</span>}
-        actions={
-          <>
-            <Button shortcut="connections.refresh" onClick={() => { void refresh().catch((failure) => setError(describeFailure(failure))); }}>
+        guidance={compact ? undefined : <span dir="auto">
+          <strong>What these numbers mean:</strong> active counts and rates are live right now.
+          Session counts and bytes reset when a new connection session starts. Lifetime totals
+          persist across sessions. Blocked attempts are rejected before any data is forwarded, so
+          their bytes stay zero. App attribution is best-effort and stays Unknown app when the
+          operating system cannot prove which process owns a socket.
+        </span>}
+      >
+        <Toolbar
+          className="connections-update-bar ui-action-surface"
+          label="Connection updates"
+          actions={<>
+            <Button size={compact ? "sm" : "md"} shortcut="connections.refresh"
+              onClick={() => { void refresh().catch((failure) => setError(describeFailure(failure))); }}>
               {t("common.refresh")}
             </Button>
             <Button
+              size={compact ? "sm" : "md"}
               shortcut="connections.pause"
               variant={paused ? "primary" : "secondary"}
               aria-pressed={paused}
@@ -576,206 +884,22 @@ export const ConnectionsScreen = ({
             >
               {paused ? "Resume" : "Pause"}
             </Button>
-          </>
-        }
-      >
-        <p className="connections-scope-note" role="note" dir="auto">
-          <strong>What these numbers mean:</strong> active counts and rates are live right now.
-          Session counts and bytes reset when a new connection session starts. Lifetime totals
-          persist across sessions. Blocked attempts are rejected before any data is forwarded, so
-          their bytes stay zero. App attribution is best-effort: when the operating system cannot
-          prove which process owns a socket, the row stays <strong>Unknown app</strong> instead of
-          guessing.
-        </p>
-        {paused && (
-          <p className="ui-field__hint connections-paused-note" role="status" dir="auto">
-            Updates paused; totals are frozen until resumed or refreshed.
+          </>}
+        >
+          <p className="ui-field__hint connections-update-bar__status" role="status" dir="auto">
+            {paused ? "Updates paused; totals are frozen until resumed or refreshed." : "Live updates"}
           </p>
-        )}
+        </Toolbar>
         <div className="connections-content">
-          <Panel
-            title="Outcome summary"
-            shortcut="connections.outcomes"
-            description={<span dir="auto">Live active counts and session totals split by routing decision.</span>}
-          >
-            {!summary && (
-              <p className="ui-field__hint" role="status" dir="auto">
-                This daemon build does not report session outcome summaries; active counts are derived from the live flow list.
-              </p>
-            )}
-            <table className="connections-outcomes">
-              <caption className="ui-visually-hidden">Routing outcomes</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Decision</th>
-                  <th scope="col">Active now</th>
-                  <th scope="col">Session flows</th>
-                  <th scope="col">Session bytes</th>
-                </tr>
-              </thead>
-              <tbody>
-                {OUTCOME_ORDER.map((key) => {
-                  const { label, explanation } = OUTCOME_COPY[key];
-                  const sessionCount = summary ? summary.session[key] : null;
-                  const bytes = sessionBytesForOutcome(summary?.session_bytes, key);
-                  return (
-                    <tr key={key}>
-                      <th scope="row">
-                        {label}
-                        <span className="connections-outcomes__note" dir="auto">{explanation}</span>
-                      </th>
-                      <td><bdi>{formatNumber(activeCounts[key])}</bdi></td>
-                      <td>
-                        {sessionCount === null ? "Not reported" : <bdi>{formatNumber(sessionCount)}</bdi>}
-                      </td>
-                      <td>
-                        {key === "pending" ? "Included in Unknown" : bytes === null ? "Not reported" : (
-                          <span className="connections-outcomes__bytes" dir="ltr">
-                            <span><span className="ui-visually-hidden">Uploaded </span><span aria-hidden="true">↑ </span>{formatBytes(bytes.up)}</span>
-                            <span><span className="ui-visually-hidden">Downloaded </span><span aria-hidden="true">↓ </span>{formatBytes(bytes.down)}</span>
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </Panel>
-
-          <div className="connections-metrics">
-            <Panel
-              title="Traffic"
-              shortcut="connections.traffic"
-              description={<span dir="auto">Live rates plus session-scoped and lifetime byte totals.</span>}
-              tone="raised"
-            >
-              <dl className="connection-metrics__grid">
-                <KeyValue label="Uploaded (session)">
-                  <span dir="ltr">{formatBytes(traffic?.session_bytes_up ?? 0)}</span>
-                </KeyValue>
-                <KeyValue label="Downloaded (session)">
-                  <span dir="ltr">{formatBytes(traffic?.session_bytes_down ?? 0)}</span>
-                </KeyValue>
-                <KeyValue label="Lifetime uploaded">
-                  <span dir="ltr">{formatBytes(usage?.lifetime_bytes_up ?? traffic?.bytes_up ?? 0)}</span>
-                </KeyValue>
-                <KeyValue label="Lifetime downloaded">
-                  <span dir="ltr">{formatBytes(usage?.lifetime_bytes_down ?? traffic?.bytes_down ?? 0)}</span>
-                </KeyValue>
-                <KeyValue label="Up rate (live)">
-                  <span dir="ltr">{formatBytes(rates.upBps)}/s</span>
-                </KeyValue>
-                <KeyValue label="Down rate (live)">
-                  <span dir="ltr">{formatBytes(rates.downBps)}/s</span>
-                </KeyValue>
-                <KeyValue label="Active flows (live)">
-                  <span dir="ltr">{formatNumber(activeFlowCount)}</span>
-                </KeyValue>
-                <KeyValue label="Runtime generation">
-                  <span dir="ltr">{formatNumber(generation)}</span>
-                </KeyValue>
-              </dl>
-            </Panel>
-            <Panel
-              title="Monthly usage"
-              shortcut="connections.monthly"
-              description={<span dir="auto">Traffic consumed per UTC calendar month and the profile/config that carried it.</span>}
-              actions={
-                usage && usage.months.length > 0 ? (
-                  <SelectField
-                    label="Month"
-                    shortcut="connections.month"
-                    dir="ltr"
-                    value={selectedMonth}
-                    onChange={(event) => setMonthChoice(event.target.value)}
-                  >
-                    {usage.months.map((month) => (
-                      <option key={month.month} value={month.month} dir="ltr">
-                        {month.month + (month.month === usage.current_month ? " (current)" : "")}
-                      </option>
-                    ))}
-                  </SelectField>
-                ) : undefined
-              }
-            >
-              {!usage || usage.months.length === 0 ? (
-                <EmptyState
-                  title="No monthly traffic yet"
-                  description="Connect a profile and route traffic to start recording monthly usage by configuration."
-                />
-              ) : (
-                <>
-                  <dl className="connection-metrics__grid">
-                    <KeyValue label="Month uploaded">
-                      <span dir="ltr">{formatBytes(activeMonth?.bytes_up ?? 0)}</span>
-                    </KeyValue>
-                    <KeyValue label="Month downloaded">
-                      <span dir="ltr">{formatBytes(activeMonth?.bytes_down ?? 0)}</span>
-                    </KeyValue>
-                    <KeyValue label="Month total">
-                      <span dir="ltr">
-                        {formatBytes((activeMonth?.bytes_up ?? 0) + (activeMonth?.bytes_down ?? 0))}
-                      </span>
-                    </KeyValue>
-                  </dl>
-                  {activeMonth && activeMonth.profiles.length > 0 ? (
-                    <div className="log-table-wrap">
-                      <table className="log-table">
-                        <caption className="ui-visually-hidden">Traffic usage by profile for the selected month</caption>
-                        <thead>
-                          <tr>
-                            <th scope="col">Profile / config</th>
-                            <th scope="col">Uploaded</th>
-                            <th scope="col">Downloaded</th>
-                            <th scope="col">Total</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {activeMonth.profiles.map((entry) => (
-                            <tr key={entry.profile}>
-                              <td dir="ltr">
-                                <TruncatedText text={entry.profile} maxChars={48} dir="ltr" />
-                              </td>
-                              <td dir="ltr">{formatBytes(entry.bytes_up)}</td>
-                              <td dir="ltr">{formatBytes(entry.bytes_down)}</td>
-                              <td dir="ltr">{formatBytes(entry.bytes_up + entry.bytes_down)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  ) : (
-                    <EmptyState
-                      title="No profile usage recorded for this month"
-                      description="Traffic recorded this month was not attributed to a profile."
-                    />
-                  )}
-                </>
-              )}
-            </Panel>
-          </div>
-
-          <Panel
-            title="Applications this session"
-            shortcut="connections.apps"
-            description={<span dir="auto">Best-effort app identity and session traffic per app, highest usage first.</span>}
-            tone="raised"
-          >
-            {!hasAppsField ? (
-              <EmptyState
-                title="Per-app usage is not reported by this daemon"
-                description="Update the daemon to see bounded per-app session usage and attribution states."
-              />
-            ) : apps && apps.length > 0 ? (
-              <AppUsageTable apps={apps} />
-            ) : (
-              <EmptyState
-                title="No per-app usage yet"
-                description="Connect a profile and route traffic to see which apps are sending and receiving data. Unidentified sockets stay Unknown app."
-              />
-            )}
-          </Panel>
+          {compact ? (
+            <div className="connections-overview">{outcomesPanel}{trafficPanel}</div>
+          ) : (
+            <>
+              {outcomesPanel}
+              <div className="connections-metrics">{trafficPanel}{monthlyPanel}</div>
+              {appsPanel}
+            </>
+          )}
 
           <div className="conn-filters" data-shortcut="connections.filters">
             <SelectField label="Transport" shortcut="connections.transport" value={transport} onChange={(event) => setTransport(event.target.value)}>
@@ -794,7 +918,7 @@ export const ConnectionsScreen = ({
               shortcut="connections.search"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="tcp, direct, IP/CIDR, domain, app, outbound, rule or close reason"
+              placeholder="tcp, domain, app, IP or rule"
             />
           </div>
           {filtersActive && (
@@ -807,25 +931,26 @@ export const ConnectionsScreen = ({
           <Panel
             title="Active flows"
             shortcut="connections.active"
-            description={<span dir="auto">Open flows right now with live byte counters and the decision already made.</span>}
+            guidance={<span dir="auto">Open flows right now with live byte counters and the decision already made.</span>}
+            actions={compact && activeFlowCount > 0 ? <Badge>{formatNumber(activeFlowCount)} active</Badge> : undefined}
             tone="raised"
           >
             {connections.length === 0 ? (
               <EmptyState
                 title="No active connections"
-                description="Connect a profile and route traffic through the daemon to see flows here."
+                description={compact ? undefined : "Connect a profile and route traffic through the daemon to see flows here."}
               />
             ) : visible.length === 0 ? (
               <EmptyState
                 title="No connections match the filter"
-                description={<span dir="auto">Active filters: {filterDescription}. Clear the filter or reset to see all active flows.</span>}
+                description={compact ? undefined : <span dir="auto">Active filters: {filterDescription}. Clear the filter or reset to see all active flows.</span>}
                 action={<Button size="sm" onClick={resetFilters}>Reset filters</Button>}
               />
             ) : (
               <>
-                <p className="connections-match-count" role="status">
+                {(!compact || visible.length !== connections.length) && <p className="connections-match-count" role="status">
                   Showing {formatNumber(visible.length)} of {formatNumber(connections.length)} active flows.
-                </p>
+                </p>}
                 <FlowRows flows={visible} nowSeconds={nowSeconds} includeReason={false} />
               </>
             )}
@@ -834,35 +959,37 @@ export const ConnectionsScreen = ({
           <Panel
             title="Recent closed and blocked flows"
             shortcut="connections.recent"
-            description={<span dir="auto">Bounded recent history in close order, including zero-byte blocked attempts.</span>}
+            guidance={<span dir="auto">Bounded recent history in close order, including zero-byte blocked attempts.</span>}
             tone="raised"
           >
             {!hasRecentField ? (
               <EmptyState
-                title="Recent flows are not reported by this daemon"
-                description="Update the daemon to see bounded recently closed flows and blocked attempts with close reasons."
+                title={compact ? "Recent flows unavailable" : "Recent flows are not reported by this daemon"}
+                description={compact ? undefined : "Update the daemon to see bounded recently closed flows and blocked attempts with close reasons."}
               />
             ) : recent.length === 0 ? (
               <EmptyState
                 title="No recent closed or blocked flows"
-                description="Rejected attempts and recently closed flows appear here after they end."
+                description={compact ? undefined : "Rejected attempts and recently closed flows appear here after they end."}
               />
             ) : visibleRecent.length === 0 ? (
               <EmptyState
                 title="No recent flows match the filter"
-                description={<span dir="auto">Active filters: {filterDescription}. Clear the filter or reset to see all recent flows.</span>}
+                description={compact ? undefined : <span dir="auto">Active filters: {filterDescription}. Clear the filter or reset to see all recent flows.</span>}
                 action={<Button size="sm" onClick={resetFilters}>Reset filters</Button>}
               />
             ) : (
               <>
-                <p className="connections-match-count" role="status">
+                {(!compact || visibleRecent.length !== recent.length) && <p className="connections-match-count" role="status">
                   Showing {formatNumber(visibleRecent.length)} of {formatNumber(recent.length)} recent flows.
-                </p>
+                </p>}
                 <FlowRows flows={visibleRecent} nowSeconds={nowSeconds} includeReason />
               </>
             )}
           </Panel>
 
+          {compact && <div className="connections-metrics">{monthlyPanel}{appsPanel}</div>}
+          {(!compact || recommendations.verified.length > 0 || recommendations.torrentDetected) && (
           <Panel title="Recommendations" tone="raised">
             {paused || stale || error ? (
               <p>{paused ? "Resume" : "Refresh"} Connections to check for recent Direct traffic.</p>
@@ -875,30 +1002,33 @@ export const ConnectionsScreen = ({
                         <li key={service}>
                           <strong>{service}</strong>
                           <p>
-                            Recent Direct traffic sent and received data for <bdi>{host || destination}</bdi>
-                            {host && <span> (<bdi>{destination}</bdi>)</span>} over {transport.toUpperCase()}.
-                            {" "}If you choose Direct in Routing Core, limit the rule to this destination and transport.
+                            {compact ? <>Direct verified for <bdi>{host || destination}</bdi> · {transport.toUpperCase()}.</> : <>
+                              Recent Direct traffic sent and received data for <bdi>{host || destination}</bdi>
+                              {host && <span> (<bdi>{destination}</bdi>)</span>} over {transport.toUpperCase()}.
+                              {" "}If you choose Direct in Routing Core, limit the rule to this destination and transport.
+                            </>}
                           </p>
                         </li>
                       ))}
                     </ul>
                     <p className="ui-field__hint">
-                      Direct uses your regular connection outside the VPN. Reachability can vary by destination and network.
+                      {compact ? "Direct routes outside the VPN. Limit rules to the verified destination and transport."
+                        : "Direct uses your regular connection outside the VPN. Reachability can vary by destination and network."}
                     </p>
                   </>
-                ) : (
+                ) : !compact && (
                   <p>No recent two-way Direct traffic was verified for a recognized torrent app or update destination.</p>
                 )}
                 {recommendations.torrentDetected && (
                   <p className="ui-field__hint">
-                    Some VPN servers block torrent traffic. Some providers allow it only on designated servers.
-                    To keep your public IP hidden from peers, use a VPN server that allows peer-to-peer traffic.
-                    Peers can see your public IP on Direct.
+                    {compact ? "Peers can see your public IP on Direct. Use a VPN server that allows peer-to-peer traffic."
+                      : "Some VPN servers block torrent traffic. Some providers allow it only on designated servers. To keep your public IP hidden from peers, use a VPN server that allows peer-to-peer traffic. Peers can see your public IP on Direct."}
                   </p>
                 )}
               </>
             )}
           </Panel>
+          )}
         </div>
       </Panel>
     </div>

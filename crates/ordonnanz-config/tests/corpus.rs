@@ -48,6 +48,8 @@ const SHADOWED_RULE: &str =
     include_str!("../../../tests/fixtures/configs/invalid/shadowed-rule.json");
 const UNSATISFIABLE_RULE: &str =
     include_str!("../../../tests/fixtures/configs/invalid/unsatisfiable-rule.json");
+const INVALID_ROUTE_MATCHERS: &str =
+    include_str!("../../../tests/fixtures/configs/invalid/invalid-route-matchers.json");
 
 fn codes(raw: &str) -> Vec<DiagCode> {
     check_str(raw)
@@ -178,6 +180,24 @@ fn an_unsatisfiable_rule_reports_ord4104() {
             .contains("protocol: http with network: udp"),
         "{}",
         diagnostic.message
+    );
+}
+
+#[test]
+fn invalid_route_matchers_report_ord3104() {
+    let checked = check_str(INVALID_ROUTE_MATCHERS);
+    assert_eq!(
+        codes(INVALID_ROUTE_MATCHERS),
+        vec![DiagCode::Ord3104, DiagCode::Ord3104]
+    );
+    let pointers: Vec<_> = checked
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.pointer.as_str())
+        .collect();
+    assert_eq!(
+        pointers,
+        ["/route/rules/0/domain_regex/0", "/route/rules/0/ip_cidr/0"]
     );
 }
 

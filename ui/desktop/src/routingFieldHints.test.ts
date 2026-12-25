@@ -85,6 +85,8 @@ describe("routing field hints and draft syntax checks", () => {
     expect(validateRoutingFieldToken("domain_keyword", "two words")).toContain("cannot contain spaces");
     expect(validateRoutingFieldToken("domain_regex", "^ads\\.")).toBeNull();
     expect(validateRoutingFieldToken("domain_regex", "[broken")).toContain("Invalid regular expression");
+    expect(validateRoutingFieldToken("domain_regex", "(?=ads)")).toContain("RE2-compatible");
+    expect(validateRoutingFieldToken("domain_regex", "(a)\\1")).toContain("RE2-compatible");
     expect(validateRoutingFieldToken("ip_cidr", "10.0.0.0/8")).toBeNull();
     expect(validateRoutingFieldToken("ip_cidr", "2001:db8::/32")).toBeNull();
     expect(validateRoutingFieldToken("ip_cidr", "::1")).toBeNull();

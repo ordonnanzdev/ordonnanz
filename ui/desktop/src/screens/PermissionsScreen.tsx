@@ -30,10 +30,11 @@ import {
   type SigningSetup,
   type WindowsHelperStatus,
 } from "../bridge/client";
-import { TruncatedText } from "../components/TruncatedText";
 import { useI18n } from "../i18n";
+import { useDesktopLayout } from "../desktopLayout";
 import {
   Button,
+  ContextHelp,
   Dialog,
   DialogActions,
   ErrorBanner,
@@ -43,6 +44,7 @@ import {
   Switch,
   TextField,
 } from "../components/ui";
+import { TruncatedText } from "../components/TruncatedText";
 import type { ScreenId } from "../navigation";
 import { describeFailure } from "./SettingsScreen";
 import { currentPlatform } from "../platform";
@@ -76,6 +78,11 @@ export const PermissionsScreen = ({
   initialWindowsHelperStatus,
 }: PermissionsScreenProps) => {
   const { t } = useI18n();
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
+  const windowsHelperHelp = "Full-device TUN needs a small background Windows service. Install it once with the button below; Windows shows its own administrator approval prompt (UAC), and you never need to open a terminal. After installation, future connections reuse the service without asking again. If you cancel or deny approval, nothing is changed and you can retry or keep using system-proxy/local-proxy modes.";
+  const nativeWindowsHelp = "TUN only already provides full-device VPN capture through this helper. A separate Native Windows VPN profile in Windows Settings requires a signed VPN plug-in package and is not offered until that package is available.";
+  const linuxHints = ["helperHint", "systemdHint", "proxyHint", "profileHint", "autostartHint"] as const;
   const [capabilities, setCapabilities] = useState<CapabilityView[]>(initialCapabilities ?? []);
   const [proxy, setProxy] = useState<ProxyStatusResponse | null>(initialProxy ?? null);
   const [error, setError] = useState<string | null>(initialError ?? null);
@@ -420,7 +427,7 @@ export const PermissionsScreen = ({
 
   if (loading) {
     return (
-      <Panel title="Permissions and onboarding" shortcut="onboarding.main" description="Backend readiness before connecting.">
+      <Panel title="Permissions and onboarding" shortcut="onboarding.main" guidance="Backend readiness before connecting.">
         <p role="status">Checking daemon readiness…</p>
       </Panel>
     );
@@ -429,16 +436,13 @@ export const PermissionsScreen = ({
   if (error && capabilities.length === 0) {
     return (
       <div className="permissions-screen">
-        <Panel title="Permissions and onboarding" shortcut="onboarding.main" description="Backend readiness before connecting.">
+        <Panel title="Permissions and onboarding" shortcut="onboarding.main" guidance="Backend readiness before connecting.">
           <ErrorBanner
             message={error}
             action={<Button size="sm" shortcut="onboarding.retry" onClick={retry}>Retry</Button>}
           />
           <p className="ui-field__hint">
-            <TruncatedText
-              text="The desktop client talks only to the local ordonnanzd control socket. Start the daemon for your user, then retry; unavailable capabilities are never faked."
-              maxChars={140}
-            />
+            The desktop client talks only to the local ordonnanzd control socket. Start the daemon for your user, then retry; unavailable capabilities are never faked.
           </p>
         </Panel>
       </div>
@@ -491,9 +495,7 @@ export const PermissionsScreen = ({
   return (
     <div className="permissions-screen">
       {notice && (
-        <p className="ui-field__hint" role="status">
-          <TruncatedText text={notice} maxChars={160} />
-        </p>
+        <p className="ui-field__hint" role="status">{notice}</p>
       )}
       {error && (
         <ErrorBanner
@@ -504,7 +506,9 @@ export const PermissionsScreen = ({
       <Panel
         title="Permissions and onboarding"
         shortcut="onboarding.main"
-        description="What this computer can use to carry traffic, reported live by the daemon."
+        guidance={compact
+          ? "What this computer can use to carry traffic is reported by the core. Choose a mode in Core, then connect a validated profile from Connection."
+          : "What this computer can use to carry traffic, reported live by the daemon. Daemon capability flags decide which connection modes are usable; unsupported combinations stay disabled in Core instead of faking success."}
         actions={
           onStartOnboarding ? (
             <Button
@@ -518,50 +522,40 @@ export const PermissionsScreen = ({
           ) : undefined
         }
       >
-        <p>
-          <TruncatedText
-            text="The desktop client never invents platform support: daemon capability flags decide which connection modes are usable. Unsupported combinations stay disabled in Core instead of faking success."
-            maxChars={140}
-          />
-        </p>
         <div className="permissions-grid">
           <section className="permission-card">
             <header className="permission-card__header">
-              <h3>TUN / full-device VPN</h3>
+              <div className="ui-help-row">
+                <h3>TUN / full-device VPN</h3>
+                <ContextHelp label="TUN / full-device VPN">
+                  <p>{isMac ? "Install the helper once with administrator approval. Allow Local Network access to reach local devices."
+                    : isLinux ? "The Linux helper must be running. The first connection may ask for polkit authorization."
+                      : "The system helper must be running and authorized."}</p>
+                </ContextHelp>
+              </div>
               <StatusBadge status={capabilityState(tun)} />
             </header>
-            <p>
-              <TruncatedText
-                text={tun?.detail ?? "The daemon did not report a TUN capability flag."}
-                maxChars={140}
-              />
-            </p>
-            <p className="ui-field__hint">
-              <TruncatedText
-                text={
-                  tun?.supported
-                    ? isMac
-                      ? "macOS TUN uses a privileged utun helper installed once with administrator authorization; it runs in the background across launches and restores routes/DNS on disconnect."
-                      : isLinux
-                        ? "TUN mode can be selected in Core; the Linux helper must be active and the first connection may ask for polkit authorization once, then remembers it for your user."
-                        : "TUN mode can be selected in Core when the required system helper is available and authorized."
-                    : isMac
-                      ? "The TUN helper is unavailable in this daemon session; start ordonnanz from the desktop app or use system-proxy mode."
-                      : isLinux
-                        ? "Full-device TUN is unavailable in this session; install/start the Linux helper and its ip/nft tools, or use system-proxy/local-proxy mode when it is available."
-                        : "Full-device TUN is unavailable in this session; install or start the required system helper or use a supported proxy mode."
-                }
-                maxChars={140}
-              />
-            </p>
+            <p>{tun?.detail ?? "The daemon did not report a TUN capability flag."}</p>
+            {!compact && <p className="ui-field__hint">
+              {
+                tun?.supported
+                  ? isMac
+                    ? "macOS TUN uses a privileged utun helper installed once with administrator authorization; it runs in the background across launches and restores routes/DNS on disconnect."
+                    : isLinux
+                      ? "TUN mode can be selected in Core; the Linux helper must be active and the first connection may ask for polkit authorization once, then remembers it for your user."
+                      : "TUN mode can be selected in Core when the required system helper is available and authorized."
+                  : isMac
+                    ? "The TUN helper is unavailable in this daemon session; start ordonnanz from the desktop app or use system-proxy mode."
+                    : isLinux
+                      ? "Full-device TUN is unavailable in this session; install/start the Linux helper and its ip/nft tools, or use system-proxy/local-proxy mode when it is available."
+                      : "Full-device TUN is unavailable in this session; install or start the required system helper or use a supported proxy mode."
+              }
+            </p>}
             {isMac && tun?.supported && (
               <>
-                <p className="ui-field__hint">
-                  <TruncatedText
-                    text="macOS Local Network permission lets TUN mode reach local routers and devices. Allow ordonnanz when prompted; if access was denied, open Local Network settings and enable it."
-                    maxChars={160}
-                  />
-                </p>
+                {!compact && <p className="ui-field__hint">
+                  macOS Local Network permission lets TUN mode reach local routers and devices. Allow ordonnanz when prompted; if access was denied, open Local Network settings and enable it.
+                </p>}
                 <div className="permissions-actions">
                   <Button
                     size="sm"
@@ -603,38 +597,31 @@ export const PermissionsScreen = ({
           </section>
           <section className="permission-card">
             <header className="permission-card__header">
-              <h3>System proxy mode</h3>
+              <div className="ui-help-row">
+                <h3>System proxy mode</h3>
+                <ContextHelp label="System proxy mode">
+                  <p>Uses the local HTTP/SOCKS proxy and restores OS proxy settings on disconnect.
+                    {isLinux && " System proxy requires runtime GNOME or KDE integration."}</p>
+                </ContextHelp>
+              </div>
               <StatusBadge status={capabilityState(systemProxy)} />
             </header>
-            <p>
-              <TruncatedText
-                text={systemProxy?.detail ?? "The daemon did not report a system-proxy capability flag."}
-                maxChars={140}
-              />
-            </p>
-            <p className="ui-field__hint">
-              <TruncatedText text={proxySummary} maxChars={140} />
-            </p>
-            <p className="ui-field__hint">
-              <TruncatedText
-                text={
-                  systemProxy?.supported
-                    ? "Uses the local mixed HTTP/SOCKS proxy and OS proxy settings, restored on disconnect."
-                    : isLinux
-                      ? "OS system-proxy integration is unavailable in this session; on Linux use Local proxy only, a runtime-detected GNOME/KDE session, or manual proxy variables."
-                      : "OS system-proxy integration is unavailable in this session; use Local proxy only or configure proxy settings manually."
-                }
-                maxChars={120}
-              />
-            </p>
+            <p>{systemProxy?.detail ?? "The daemon did not report a system-proxy capability flag."}</p>
+            <p className="ui-field__hint">{proxySummary}</p>
+            {compact ? !systemProxy?.supported && <p className="ui-field__hint">Use Local proxy or configure the proxy manually.</p> : <p className="ui-field__hint">
+              {
+                systemProxy?.supported
+                  ? "Uses the local mixed HTTP/SOCKS proxy and OS proxy settings, restored on disconnect."
+                  : isLinux
+                    ? "OS system-proxy integration is unavailable in this session; on Linux use Local proxy only, a runtime-detected GNOME/KDE session, or manual proxy variables."
+                    : "OS system-proxy integration is unavailable in this session; use Local proxy only or configure proxy settings manually."
+              }
+            </p>}
           </section>
         </div>
-        <p className="ui-field__hint">
-          <TruncatedText
-            text="Pick the mode in Core, save, then connect a validated profile from Connection."
-            maxChars={120}
-          />
-        </p>
+        {!compact && <p className="ui-field__hint">
+          Pick the mode in Core, save, then connect a validated profile from Connection.
+        </p>}
         {onNavigate && (
           <div className="permissions-actions">
             <Button shortcut="onboarding.open-connection" onClick={() => onNavigate("connection")}>Open Connection</Button>
@@ -648,7 +635,8 @@ export const PermissionsScreen = ({
         <Panel
           title="Windows helper service"
           shortcut="onboarding.windows"
-          description="Native Windows setup for full-device TUN. No terminal or command window is needed."
+          guidance={compact ? `No terminal or command window is needed. ${windowsHelperHelp} ${nativeWindowsHelp}`
+            : "Native Windows setup for full-device TUN. No terminal or command window is needed."}
         >
           <section className="permission-card">
             <header className="permission-card__header">
@@ -656,26 +644,11 @@ export const PermissionsScreen = ({
               <StatusBadge status={windowsHelperBadge} />
             </header>
             <p>
-              <TruncatedText
-                text={
-                  windowsHelper?.message ??
-                  "Checking the Windows helper service status…"
-                }
-                maxChars={200}
-              />
+              {windowsHelper?.message ?? "Checking the Windows helper service status…"}
             </p>
-            <p className="ui-field__hint">
-              <TruncatedText
-                text="Full-device TUN needs a small background Windows service. Install it once with the button below; Windows shows its own administrator approval prompt (UAC), and you never need to open a terminal. After installation, future connections reuse the service without asking again. If you cancel or deny approval, nothing is changed and you can retry or keep using system-proxy/local-proxy modes."
-                maxChars={260}
-              />
-            </p>
-            <p className="ui-field__hint">
-              <TruncatedText
-                text="TUN only already provides full-device VPN capture through this helper. A separate Native Windows VPN profile in Windows Settings requires a signed VPN plug-in package and is not offered until that package is available."
-                maxChars={230}
-              />
-            </p>
+            {compact ? windowsHelper?.state === "missing" && <p className="ui-field__hint">Windows asks for administrator approval.</p> : <>
+            <p className="ui-field__hint">{windowsHelperHelp}</p>
+            <p className="ui-field__hint">{nativeWindowsHelp}</p></>}
             <div className="permissions-actions">
               {windowsHelper?.state === "missing" && (
                 <Button
@@ -731,10 +704,7 @@ export const PermissionsScreen = ({
             </div>
             {windowsHelper?.state === "running" && (
               <p className="ui-field__hint" role="status">
-                <TruncatedText
-                  text="The helper service is running. Pick TUN only or another supported mode in Core, save, then connect a profile from Connection."
-                  maxChars={200}
-                />
+                The helper service is running. Pick TUN only or another supported mode in Core, save, then connect a profile from Connection.
               </p>
             )}
           </section>
@@ -744,7 +714,8 @@ export const PermissionsScreen = ({
         <Panel
           title={t("permissions.linux.title")}
           shortcut="onboarding.linux"
-          description={t("permissions.linux.description")}
+          guidance={linuxHints.map((key) => t(`permissions.linux.${key}`)).join(" ")}
+          actions={<Button size="sm" shortcut="onboarding.linux-refresh" onClick={retry}>Refresh readiness</Button>}
         >
           <div className="permissions-grid">
             {linuxPanelCapabilities.map((capability) => (
@@ -753,39 +724,37 @@ export const PermissionsScreen = ({
                   <h3>{linuxCapabilityLabel(capability.key)}</h3>
                   <StatusBadge status={capabilityState(capability)} />
                 </header>
-                <p>
-                  <TruncatedText text={capability.detail} maxChars={200} />
-                </p>
+                <p>{capability.detail}</p>
               </section>
             ))}
           </div>
-          <div className="ui-field__hint">
-            {[
-              t("permissions.linux.helperHint"),
-              t("permissions.linux.systemdHint"),
-              t("permissions.linux.proxyHint"),
-              t("permissions.linux.profileHint"),
-              t("permissions.linux.autostartHint"),
-            ].map((line) => (
-              <p key={line}>
-                <TruncatedText text={line} maxChars={420} />
-              </p>
+          {!compact && <div className="ui-field__hint">
+            {linuxHints.map((key) => (
+              <p key={key}>{t(`permissions.linux.${key}`)}</p>
             ))}
             <Button size="sm" shortcut="onboarding.linux-refresh" onClick={retry}>
               Refresh readiness
             </Button>
-          </div>
+          </div>}
         </Panel>
       )}
       {isMac && (
         <Panel
           title="Native macOS VPN profile (TUN)"
           shortcut="onboarding.native"
-          description="Choose a validated local profile. macOS may ask you to approve the extension and the VPN configuration."
+          guidance="Choose a validated local profile. macOS may ask you to approve the extension and VPN configuration."
         >
+          <div className="permissions-native-grid">
           <section className="permission-card">
             <header className="permission-card__header">
-              <h3>Network Extension setup</h3>
+              <div className="ui-help-row">
+                <h3>Network Extension setup</h3>
+                <ContextHelp label="Network Extension setup">
+                  <p>macOS lists extensions from signed apps. To approve the extension, open
+                    System Settings → General → Login Items &amp; Extensions → Network Extensions.
+                    On macOS 12–14, use Privacy &amp; Security.</p>
+                </ContextHelp>
+              </div>
               <StatusBadge
                 status={
                   nativeDone || nativeStatus?.state === "activated"
@@ -800,21 +769,17 @@ export const PermissionsScreen = ({
               <ErrorBanner message={nativeStatus.message} />
             ) : (
               <p className="ui-field__hint">
-                <TruncatedText
-                  text={
-                    nativeStatus?.message ||
-                    "Activate the signed system extension, approve it in System Settings, and install the native profile automatically."
-                  }
-                  maxChars={160}
-                />
+                {
+                  nativeStatus?.message ||
+                  "Activate the signed system extension, approve it in System Settings, and install the native profile automatically."
+                }
               </p>
             )}
-            <p className="ui-field__hint">
-              <TruncatedText
-                text="If macOS asks for approval (signed builds only), open System Settings > General > Login Items & Extensions > Extensions > Network Extensions, allow ordonnanz, then return here. On macOS 12-14 this appears under Privacy & Security > Security."
-                maxChars={180}
-              />
-            </p>
+            {compact ? nativeStatus?.state === "needs_approval" && (
+              <p className="ui-field__hint">Approve the extension in System Settings to continue.</p>
+            ) : <p className="ui-field__hint">
+              If macOS asks for approval (signed builds only), open System Settings &gt; General &gt; Login Items &amp; Extensions &gt; Extensions &gt; Network Extensions, allow ordonnanz, then return here. On macOS 12-14 this appears under Privacy &amp; Security &gt; Security.
+            </p>}
             <SelectField
               label="Native VPN profile"
               value={selected}
@@ -825,6 +790,7 @@ export const PermissionsScreen = ({
                 setNativeDone(false);
                 setNotice(null);
               }}
+              essentialHint={!compact || profiles.length === 0}
               hint={profiles.length ? "Installing adds or updates this entry in System Settings and selects native mode. Connect separately." : "Add a valid profile in Profiles first."}
             >
               <option value="">Select a profile…</option>
@@ -835,7 +801,8 @@ export const PermissionsScreen = ({
               checked={wifiOnDemand}
               disabled={!selected || nativeBusy || !nativeCoreReady}
               onChange={setWifiOnDemand}
-              hint="Keep the desktop app and core running. Installing with this off clears the Wi-Fi rule for this profile."
+              essentialHint hint={compact ? "Keep the app and core running. Installing with this off clears the Wi-Fi rule."
+                : "Keep the desktop app and core running. Installing with this off clears the Wi-Fi rule for this profile."}
             />
             {!nativeCoreReady && (
               <p className="ui-field__hint">Start the desktop core and refresh readiness to enable native VPN setup.</p>
@@ -859,12 +826,9 @@ export const PermissionsScreen = ({
             <Button variant="ghost" shortcut="onboarding.sign-open" onClick={() => { void openSignDialog(); }}>
               Sign with my Apple credentials…
             </Button>
-            <p className="ui-field__hint">
-              <TruncatedText
-                text="macOS lists only extensions that were activated by an already-signed app. An unsigned local build is never added to that list; install a signed build to see ordonnanz there."
-                maxChars={200}
-              />
-            </p>
+            {!compact && <p className="ui-field__hint">
+              macOS lists only extensions that were activated by an already-signed app. An unsigned local build is never added to that list; install a signed build to see ordonnanz there.
+            </p>}
             {(nativeDone || nativeStatus?.state === "activated") && (
               <>
                 <Button variant="ghost" disabled={!selected || nativeBusy} onClick={() => setRemoveTarget("one")}>
@@ -891,11 +855,34 @@ export const PermissionsScreen = ({
               </p>
             )}
           </section>
+          <aside className="permission-card permissions-native-summary" aria-label="Native VPN status">
+            <header className="permission-card__header">
+              <h3>Native VPN status</h3>
+              <StatusBadge
+                status={
+                  nativeDone || nativeStatus?.state === "activated"
+                    ? "supported"
+                    : nativeStatus?.state === "failed"
+                      ? "unavailable"
+                      : "pending"
+                }
+              />
+            </header>
+            <dl className="routing-system-kv">
+              <div><dt>Mode</dt><dd>Native macOS VPN profile (TUN)</dd></div>
+              <div><dt>Selected profile</dt><dd>{selected || "—"}</dd></div>
+              <div><dt>Extension</dt><dd>{nativeStatus?.state ? nativeStatus.state.replaceAll("_", " ") : "checking"}</dd></div>
+              <div><dt>On demand</dt><dd>{wifiOnDemand ? "Wi-Fi" : "Off"}</dd></div>
+              <div><dt>Core readiness</dt><dd>{nativeCoreReady ? "Ready" : "Unavailable"}</dd></div>
+            </dl>
+          </aside>
+          </div>
         </Panel>
       )}
       <Dialog
         open={signOpen}
         title="Sign this build with your Apple credentials"
+        guidance="The helper signs a staged copy with the identity and profiles you choose, verifies it, replaces the app, restarts the daemon and reopens ordonnanz. macOS may ask for administrator approval. Credentials are never stored or printed."
         onClose={() => {
           if (!signBusy) setSignOpen(false);
         }}
@@ -918,56 +905,52 @@ export const PermissionsScreen = ({
             </Button>
         } />}
       >
-        <p className="ui-field__hint">
-          The helper signs a staged copy of the installed app with your own keychain identity and the
-          provisioning profiles you choose, verifies it, replaces the app, restarts the daemon and
-          reopens ordonnanz. Your credentials are never stored or printed. If the app folder needs
-          administrator permission, macOS shows its standard password or Touch ID prompt once.
-          Disconnect an active VPN first because relaunching closes the current session.
-        </p>
+        <p>Signing replaces the app and restarts the daemon. Disconnect the VPN first.</p>
         {signingSetup &&
           (signingSetup.app_profiles.length === 0 ||
             signingSetup.extension_profiles.length === 0) && (
             <div className="connection-tip connection-tip--warning" role="note">
               <div className="connection-tip__body">
                 <strong>How to create the two provisioning profiles</strong>
-                <p className="ui-field__hint connection-tip__text">
-                  Apple issues provisioning profiles from your developer account; they cannot be
-                  generated locally or with sudo. The helper builds the local signing files and
-                  embeds these profiles automatically once they exist.
-                </p>
-                <ol className="ui-field__hint">
-                  <li>
-                    Sign in at the Apple Developer portal with your Apple Developer Program
-                    account, or add the account in Xcode Settings → Accounts.
-                  </li>
-                  <li>
-                    Create these two App IDs under Certificates, Identifiers &amp; Profiles:
-                    <ul>
-                      <li>
-                        <code>org.ordonnanz.desktop</code> with System Extension install, Network
-                        Extensions (Packet Tunnel) and App Groups
-                        (<code>group.org.ordonnanz.desktop</code>).
-                      </li>
-                      <li>
-                        <code>org.ordonnanz.desktop.packet-tunnel</code> with Network Extensions
-                        (Packet Tunnel) and App Groups
-                        (<code>group.org.ordonnanz.desktop</code>).
-                      </li>
-                    </ul>
-                  </li>
-                  <li>
-                    Create a macOS provisioning profile for each App ID using your Apple
-                    Development or Developer ID Application certificate.
-                  </li>
-                  <li>
-                    Download both profiles and double-click them to install, or choose the
-                    downloaded files with the profile buttons above.
-                  </li>
-                  <li>
-                    Click Refresh detected profiles, then Sign &amp; Relaunch.
-                  </li>
-                </ol>
+                <ContextHelp label="Provisioning profile setup steps">
+                  <p className="ui-field__hint connection-tip__text">
+                    Apple issues provisioning profiles from your developer account; they cannot be
+                    generated locally or with sudo. The helper builds the local signing files and
+                    embeds these profiles automatically once they exist.
+                  </p>
+                  <ol className="ui-field__hint">
+                    <li>
+                      Sign in at the Apple Developer portal with your Apple Developer Program
+                      account, or add the account in Xcode Settings → Accounts.
+                    </li>
+                    <li>
+                      Create these two App IDs under Certificates, Identifiers &amp; Profiles:
+                      <ul>
+                        <li>
+                          <code>org.ordonnanz.desktop</code> with System Extension install, Network
+                          Extensions (Packet Tunnel) and App Groups
+                          (<code>group.org.ordonnanz.desktop</code>).
+                        </li>
+                        <li>
+                          <code>org.ordonnanz.desktop.packet-tunnel</code> with Network Extensions
+                          (Packet Tunnel) and App Groups
+                          (<code>group.org.ordonnanz.desktop</code>).
+                        </li>
+                      </ul>
+                    </li>
+                    <li>
+                      Create a macOS provisioning profile for each App ID using your Apple
+                      Development or Developer ID Application certificate.
+                    </li>
+                    <li>
+                      Download both profiles and double-click them to install, or choose the
+                      downloaded files with the profile buttons above.
+                    </li>
+                    <li>
+                      Click Refresh detected profiles, then Sign &amp; Relaunch.
+                    </li>
+                  </ol>
+                </ContextHelp>
                 <div className="permissions-actions">
                   <Button size="sm" onClick={() => { void openSigningTarget("identifiers"); }}>
                     Open App IDs
@@ -994,6 +977,7 @@ export const PermissionsScreen = ({
             shortcut="onboarding.sign-identity"
             value={signIdentity}
             disabled={signIdentities.length === 0 || signBusy}
+            essentialHint={signIdentities.length === 0}
             onChange={(event) => setSignIdentity(event.target.value)}
             hint={
               signIdentities.length === 0
@@ -1036,16 +1020,14 @@ export const PermissionsScreen = ({
         </div>
         {signError && <ErrorBanner message={signError} />}
         {signNotice && (
-          <p className="ui-field__hint" role="status">
-            <TruncatedText text={signNotice} maxChars={180} />
-          </p>
+          <p className="ui-field__hint" role="status">{signNotice}</p>
         )}
       </Dialog>
       {otherCapabilities.length > 0 && (
         <Panel
           title="Other backend capabilities"
           shortcut="onboarding.other"
-          description="Additional live capability flags reported by the daemon."
+          guidance="Additional live capability flags reported by the daemon."
         >
           <ul className="connection-capabilities">
             {otherCapabilities.map((capability) => (
@@ -1054,7 +1036,7 @@ export const PermissionsScreen = ({
                 <span className="ui-code" dir="ltr">
                   <TruncatedText text={capability.key} maxChars={40} dir="ltr" />
                 </span>
-                <TruncatedText text={capability.detail} maxChars={120} />
+                {capability.detail}
               </li>
             ))}
           </ul>

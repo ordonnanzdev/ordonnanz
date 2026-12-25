@@ -84,7 +84,14 @@ describe("logs and events screen", () => {
     expect(html).toContain("Core &amp; app (3/4)");
     expect(html).toContain("Routing (0/0)");
     expect(html).toContain("Events (2/2)");
+    expect(html).toContain('aria-orientation="horizontal"');
+    const logsTabs = html.slice(html.indexOf('role="tablist"'), html.indexOf('class="ui-tabs__panels"'));
+    expect(logsTabs).toContain('data-icon="list"');
+    expect(logsTabs).toContain('data-icon="route"');
+    expect(logsTabs).toContain('data-icon="activity"');
     expect(html).toContain("Follow live updates");
+    expect(html).toContain("More actions");
+    expect(html).toContain("action-disclosure");
     expect(html).toContain("Export logs");
     expect(html).toContain('aria-label="Copy logs"');
     expect(html).toContain('aria-label="Copy log entry"');

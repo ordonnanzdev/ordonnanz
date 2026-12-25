@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { createPortal } from "react-dom";
-import { Badge, Button, Dialog, DialogActions, Panel } from "../components/ui";
+import { DialogPresence, Badge, Button, Dialog, DialogActions, Panel } from "../components/ui";
 import type { DomainRoute, DownloadAction, DownloadRoute, GamingStatus } from "../daemonApi";
 
 const categories: Record<string, string[]> = {
@@ -110,63 +110,66 @@ export function GamingServices({data, selected, saving, failed, change}: {
   return <Panel title={"Service routes"}>
     <strong dir="auto">{title.name}</strong>
     <small>{data.active ? "Starting a direct test exposes your public IP to the host. A failed test alone cannot prove filtering. An address rule applies to the observed host and IP for this session." :
-      "Queue domains for the next TUN session. Restarting the daemon clears pending choices."}</small>
-    <small>{"Direct routes expose your public IP and affect new TCP 443 connections from any app with a unique DNS match."}</small>
+      "Direct domain rules are saved on this device and apply the next time TUN connects."}</small>
+    <small>{"Direct routes expose your public IP and affect new TCP connections from any app when the service host is identified. Saved domain rules keep working when the DNS hint is older or shared; address comparisons use TCP 80 and 443."}</small>
+    {!!data.optimizer_direct_domains?.length && <small role="note">{"Optimizer controls the saved direct domains. Removing a domain rule here returns it to normal routing; deleting its routing rule elsewhere is restored automatically."}</small>}
     {selected === "discord" && domains.some(d => d.category === "voice") &&
       <small>{"Discord can change regional voice hosts. This rule covers TCP 443 signaling only. UDP voice traffic and other ports keep their existing routes."}</small>}
     {sharedSite && <small>{"Titles using this shared website share its address comparisons and direct rules. Live game connections are separate."}</small>}
     {failed && <p role="alert">{"Route unavailable. Check the latest results and retry."}</p>}
     {(routes.length > 1 || domains.length > 1 || view !== "all") &&
-      <div className="games-running" role="group" aria-label={"Filter service routes"}>
+      <div className="games-running ui-segmented" role="group" aria-label={"Filter service routes"}>
         {([["all","All routes"],["tested","Tested"],
           ["pending","Untested"],["direct","Direct rules"]] as const).map(([id,label]) =>
-          <Button size="sm" key={id} variant={view === id ? "primary" : "secondary"}
+          <Button size="sm" key={id}
             aria-pressed={view === id} onClick={() => { show(undefined); setView(id); }}>{label}</Button>)}
       </div>}
     {!visibleRoutes.length && !visibleKeys.length && view !== "all" &&
       <small role="status">{"No routes match this filter."}</small>}
-    {comparison && createPortal(
-      <Dialog open title="VPN vs direct" onClose={closeComparison} className="game-compare"
-        footer={<DialogActions dismiss={<Button onClick={closeComparison}>Close</Button>} actions={null}/>}>
-        <div className="game-line">
-          <strong>{title.name} · {labels[domain?.category ?? addresses[0]?.category ?? "service"]}</strong>
-          {domain && <code>{domain.host}{domain.subdomains && " + *." + domain.host}</code>}
-        </div>
-        <small>Starting a test exposes your public IP to this host. It requests HTTPS headers
-          on both paths without changing your route.</small>
-        {failed && <span role="alert">The route changed or the test was unavailable. Check the latest address and retry.</span>}
-        {!addresses.length && <div className="game-flow" role="status">
-          <strong>{!data.active ? "Connect TUN to compare" : domain ? "Waiting for a matching address" : "Address no longer available"}</strong>
-          <span>{!data.active ? "After connecting, open the service to see its TCP 443 addresses." :
-            "Use the service normally. A recent, unique DNS match and a new TCP 443 connection are required. Shared addresses and private DNS can prevent detection."}</span>
-        </div>}
-        {addresses.map(route => {
-          const canTest = route.fresh && !route.policy && !route.checking && !route.cooldown;
-          const statuses = [route.vpn_status, route.direct_status];
-          return <div key={route.token} className="game-flow">
-            <code>{route.host} · {route.address}</code>
-            <div className="game-timing" aria-live="polite">
-              <span>VPN <b>{route.checking ? "Testing…" : outcome(route.vpn_status, route.vpn_ms)}</b></span>
-              <span>Direct <b>{route.checking ? "Testing…" : outcome(route.direct_status, route.direct_ms)}</b></span>
-            </div>
-            {!route.checking && statuses.some(code => code === "403" || code === "404") &&
-              <small>The server answered the root request. HTTP 403 means access was denied. HTTP 404 means the page was unavailable. Files and voice can still work.</small>}
-            {!route.checking && statuses.includes("tls") &&
-              <small>The TLS handshake failed before an HTTP response. This alone cannot confirm filtering.</small>}
-            {!route.fresh && !route.policy && <small>DNS expired, changed or is shared. Any results above are from an earlier test. Existing connections keep their path. Use the service again to refresh detection.</small>}
-            <div className="game-line">
-              <span role="status">{route.cooldown && route.fresh && !route.checking && !route.policy
-                ? "Wait a few seconds before retesting" : advice(route)}</span>
-              <Button size="sm" variant="primary" disabled={saving || !canTest}
-                onClick={() => change(route.token,"compare")}>
-                {route.checking ? "Comparing…" : route.tested ? "Compare again" : "Start comparison"}
-              </Button>
-            </div>
-          </div>;
-        })}
-        {(domain?.category === "voice" || addresses.some(r => r.category === "voice")) &&
-          <small>Voice uses separate UDP traffic. These timings do not measure call quality or voice ping.</small>}
-      </Dialog>, comparison.container)}
+    <DialogPresence present={Boolean(comparison)}>
+      {comparison && createPortal(
+        <Dialog open title="VPN vs direct" onClose={closeComparison} className="game-compare"
+          footer={<DialogActions dismiss={<Button onClick={closeComparison}>Close</Button>} actions={null}/>}>
+          <div className="game-line">
+            <strong>{title.name} · {labels[domain?.category ?? addresses[0]?.category ?? "service"]}</strong>
+            {domain && <code>{domain.host}{domain.subdomains && " + *." + domain.host}</code>}
+          </div>
+          <small>Starting a test exposes your public IP to this host. It requests HTTPS headers
+            on both paths without changing your route.</small>
+          {failed && <span role="alert">The route changed or the test was unavailable. Check the latest address and retry.</span>}
+          {!addresses.length && <div className="game-flow" role="status">
+            <strong>{!data.active ? "Connect TUN to compare" : domain ? "Waiting for a matching address" : "Address no longer available"}</strong>
+            <span>{!data.active ? "After connecting, open the service to see its TCP 80 and 443 addresses." :
+              "Use the service normally. A recent, unique DNS match and a new TCP 80 or 443 connection are required for address tests. A saved domain rule applies by name on new TCP connections."}</span>
+          </div>}
+          {addresses.map(route => {
+            const canTest = route.fresh && !route.policy && !route.checking && !route.cooldown;
+            const statuses = [route.vpn_status, route.direct_status];
+            return <div key={route.token} className="game-flow">
+              <code>{route.host} · {route.address}</code>
+              <div className="game-timing" aria-live="polite">
+                <span>VPN <b>{route.checking ? "Testing…" : outcome(route.vpn_status, route.vpn_ms)}</b></span>
+                <span>Direct <b>{route.checking ? "Testing…" : outcome(route.direct_status, route.direct_ms)}</b></span>
+              </div>
+              {!route.checking && statuses.some(code => code === "403" || code === "404") &&
+                <small>The server answered the root request. HTTP 403 means access was denied. HTTP 404 means the page was unavailable. Files and voice can still work.</small>}
+              {!route.checking && statuses.includes("tls") &&
+                <small>The TLS handshake failed before an HTTP response. This alone cannot confirm filtering.</small>}
+              {!route.fresh && !route.policy && <small>DNS expired, changed or is shared. Any results above are from an earlier test. Existing connections keep their path. Use the service again to refresh detection.</small>}
+              <div className="game-line">
+                <span role="status">{route.cooldown && route.fresh && !route.checking && !route.policy
+                  ? "Wait a few seconds before retesting" : advice(route)}</span>
+                <Button size="sm" variant="primary" disabled={saving || !canTest}
+                  onClick={() => change(route.token,"compare")}>
+                  {route.checking ? "Comparing…" : route.tested ? "Compare again" : "Start comparison"}
+                </Button>
+              </div>
+            </div>;
+          })}
+          {(domain?.category === "voice" || addresses.some(r => r.category === "voice")) &&
+            <small>Voice uses separate UDP traffic. These timings do not measure call quality or voice ping.</small>}
+        </Dialog>, comparison.container)}
+    </DialogPresence>
     {visibleRoutes.map(route => <div className="game-flow" key={route.token}>
       <div className="game-line">
         <strong><bdi>{title.name}</bdi> · {labels[route.category ?? "downloads"] ?? route.category}</strong>
@@ -219,13 +222,12 @@ export function GamingServices({data, selected, saving, failed, change}: {
             </div>
           </div>
           {preview === rule.token && !rule.enabled && <div className="game-flow">
-            <code dir="ltr">{rule.host}{rule.subdomains && " + *." + rule.host} · TCP 443 → Direct</code>
+            <code dir="ltr">{rule.host}{rule.subdomains && " + *." + rule.host} · New TCP → Direct</code>
             <small>{rule.subdomains ? "Includes all subdomains." : "Exact host only."}
               {" "}{"No fixed IP, GeoIP or GeoSite list. Explicit routing rules take precedence."}</small>
-            <small>{"Any app can expose your public IP to this destination. Existing connections stay open."}</small>
+            <small>{"Any app can expose your public IP to this destination. Existing connections stay open. This choice is saved across sessions and restarts."}</small>
             <Button size="sm" variant="primary" disabled={saving} onClick={() => { show(undefined); change(rule.token,"domain_direct"); }}>
-              {data.active ? "Confirm direct for this session" :
-                "Confirm for next TUN session"}</Button>
+              {data.active ? "Confirm direct now" : "Save direct domain"}</Button>
           </div>}
         </div>)}
       </div>;

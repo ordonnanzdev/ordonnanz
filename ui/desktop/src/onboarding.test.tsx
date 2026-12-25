@@ -13,6 +13,8 @@ import {
 import { applySetupMode, OnboardingWizard, ONBOARDING_STEPS } from "./screens/OnboardingWizard";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { PermissionsScreen } from "./screens/PermissionsScreen";
+import { DesktopLayoutProvider } from "./desktopLayout";
+import { UiModeProvider } from "./uiMode";
 import { baseSettingsResponse } from "./testFixtures";
 import type { ProfileView } from "./bridge/types";
 import { settingsApi, type SettingsResponse } from "./daemonApi";
@@ -84,6 +86,20 @@ describe("desktop onboarding state", () => {
     expect(readOnboardingState(storage)).toBe("completed");
     expect(storage.data.get(ONBOARDING_STORAGE_KEY)).toBe("completed");
   });
+
+  it("keeps existing layout, interface mode, theme and unrelated settings when onboarding is skipped", () => {
+    const storage = memoryStorage();
+    storage.setItem("ordonnanz.desktop.layout", "detailed");
+    storage.setItem("ordonnanz.desktop.uiMode", "advanced");
+    storage.setItem("ordonnanz.desktop.theme", JSON.stringify({ appearance: "dark" }));
+    storage.setItem("ordonnanz.desktop.dismissedTips", JSON.stringify(["profiles:import-profile"]));
+    writeOnboardingState("skipped", storage);
+    expect(storage.getItem(ONBOARDING_STORAGE_KEY)).toBe("skipped");
+    expect(storage.getItem("ordonnanz.desktop.layout")).toBe("detailed");
+    expect(storage.getItem("ordonnanz.desktop.uiMode")).toBe("advanced");
+    expect(storage.getItem("ordonnanz.desktop.theme")).toBe(JSON.stringify({ appearance: "dark" }));
+    expect(storage.getItem("ordonnanz.desktop.dismissedTips")).toBe(JSON.stringify(["profiles:import-profile"]));
+  });
 });
 
 describe("guided onboarding wizard", () => {
@@ -105,6 +121,42 @@ describe("guided onboarding wizard", () => {
     expect(html).toContain('aria-label="Onboarding progress"');
     expect(html).toContain('aria-current="step"');
     expect(html).not.toContain("Save mode and continue");
+    expect(html).toContain("Display preferences");
+    expect(html).toContain("Recommended for a new installation");
+    expect(html).toMatch(/<input[^>]*name="onboarding-ui-mode"[^>]*checked=""[^>]*value="basic"/);
+    expect(html).toMatch(/<input[^>]*name="onboarding-desktop-layout"[^>]*checked=""[^>]*value="compact"/);
+    expect(html).toContain("Theme follows your system appearance by default.");
+    expect(html).toContain("<span>Continue</span></button>");
+  });
+
+  it("retains returning stored layout and interface mode instead of resetting to recommendations", () => {
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) => {
+          if (key === "ordonnanz.desktop.layout") return "detailed";
+          if (key === "ordonnanz.desktop.uiMode") return "advanced";
+          return null;
+        },
+        setItem: () => undefined,
+      },
+    });
+    const html = render(
+      <UiModeProvider>
+        <DesktopLayoutProvider>
+          <OnboardingWizard
+            open
+            initialStep={0}
+            initialSettings={windowsSettings}
+            platform="windows"
+            onClose={() => undefined}
+          />
+        </DesktopLayoutProvider>
+      </UiModeProvider>,
+    );
+    expect(html).toMatch(/<input[^>]*name="onboarding-ui-mode"[^>]*checked=""[^>]*value="advanced"/);
+    expect(html).toMatch(/<input[^>]*name="onboarding-desktop-layout"[^>]*checked=""[^>]*value="detailed"/);
+    expect(html).not.toMatch(/<input[^>]*name="onboarding-ui-mode"[^>]*checked=""[^>]*value="basic"/);
+    expect(html).not.toMatch(/<input[^>]*name="onboarding-desktop-layout"[^>]*checked=""[^>]*value="compact"/);
   });
 
   it("shows live readiness for this platform, including the Windows helper, and hides other OS panels", () => {
@@ -213,7 +265,9 @@ describe("guided onboarding wizard", () => {
     expect(html).toContain("Finish and open Permissions");
     expect(html).toContain("press Connect");
     expect(html).toContain("You can run this setup again at any time from Settings → Onboarding.");
+  });
 
+  it("shows a clear profile import path when onboarding finishes without profiles", () => {
     const empty = render(
       <OnboardingWizard
         open
@@ -222,10 +276,28 @@ describe("guided onboarding wizard", () => {
         initialProfiles={[]}
         platform="windows"
         onClose={() => undefined}
+        onOpenProfileImport={() => undefined}
       />,
     );
     expect(empty).toContain("No valid profile yet");
+    expect(empty).toContain("Import a profile to connect");
+    expect(empty).toContain("<span>Import a profile</span></button>");
     expect(ONBOARDING_STEPS).toHaveLength(4);
+  });
+
+  it("offers the connection mode shortcut without nudging a change to the saved mode", () => {
+    const same = render(
+      <OnboardingWizard
+        open
+        initialStep={0}
+        initialSettings={windowsSettings}
+        platform="windows"
+        onClose={() => undefined}
+      />,
+    );
+    expect(same).toContain("<span>Keep TUN only</span></button>");
+    expect(same).not.toContain("<span>Use TUN only</span></button>");
+    expect(same).toContain("Your saved mode stays unchanged unless you explicitly choose to change it");
   });
 
   it("keeps live checks in a loading state until the service answers", () => {

@@ -9,6 +9,7 @@ import {
 } from "../daemonApi";
 import { useI18n } from "../i18n";
 import {
+  DialogPresence,
   Badge,
   Button,
   Dialog,
@@ -21,6 +22,7 @@ import {
   TextField,
 } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
+import { SecretInput } from "../components/SecretInput";
 import { describeFailure } from "./SettingsScreen";
 
 export interface SubscriptionsPanelProps {
@@ -53,6 +55,50 @@ export const parsePatternList = (raw: string): string[] =>
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
+
+const SubscriptionUrlReveal = ({ name }: { name: string }) => {
+  const [url, setUrl] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (url) {
+    return (
+      <div className="ui-field">
+        <SecretInput
+          id={`subscription-url-${name}`}
+          label="Subscription URL"
+          value={url}
+          onChange={() => undefined}
+          dir="ltr"
+          readOnly
+        />
+        <p className="ui-field__hint">
+          Local and temporary: the provider URL is fetched only on demand and hidden again when you leave this page.
+        </p>
+        <Button size="sm" variant="ghost" onClick={() => setUrl(null)}>Hide URL</Button>
+      </div>
+    );
+  }
+  return (
+    <div>
+      <Button
+        size="sm"
+        loading={busy}
+        onClick={() => {
+          setBusy(true);
+          setError(null);
+          subscriptionsApi
+            .revealUrl(name)
+            .then((response) => setUrl(response.url))
+            .catch(() => setError("Subscription URL could not be revealed."))
+            .finally(() => setBusy(false));
+        }}
+      >
+        Reveal URL locally
+      </Button>
+      {error && <p className="subscription-card__error" role="alert">{error}</p>}
+    </div>
+  );
+};
 
 const SubscriptionCard = ({
   subscription,
@@ -103,6 +149,7 @@ const SubscriptionCard = ({
         subscription.profile_ids.map((id) => <Badge key={id}>{id}</Badge>)
       )}
     </div>}
+    <SubscriptionUrlReveal name={subscription.name} />
     <div className="subscription-card__actions">
       <div>
         <Button size="sm" disabled={busy || subscription.status !== "running"} onClick={() => onCancel(subscription.name)}>
@@ -267,11 +314,10 @@ export const SubscriptionsPanel = ({
 
   const settingsFields = (
     <>
-      <p className="ui-field__hint">{editing
-        ? "Leave Provider URL blank to keep the current link."
-        : "A new subscription creates its own group and fetches profiles from the provider."}</p>
       <div className="settings-fields">
-        <TextField label="Name" autoFocus={mode === "add"} shortcut="profiles.subscription-name" value={name} readOnly={editing} maxLength={64} onChange={(event) => setName(event.target.value)} />
+        <TextField label="Name" autoFocus={mode === "add"} shortcut="profiles.subscription-name" value={name} readOnly={editing} maxLength={64}
+          hint={editing ? undefined : "A new subscription creates its own group and fetches profiles from the provider."}
+          onChange={(event) => setName(event.target.value)} />
         <TextField
           label="Provider URL"
           shortcut="profiles.subscription-url"
@@ -279,7 +325,8 @@ export const SubscriptionsPanel = ({
           value={url}
           placeholder="https://provider.example/sub"
           onChange={(event) => setUrl(event.target.value)}
-          hint="Stored only in owner-only daemon state; never returned or logged."
+          hint={editing ? "Leave Provider URL blank to keep the current link." : "Stored only in owner-only daemon state; never returned or logged."}
+          essentialHint={editing}
         />
         <TextField
           label="Interval (seconds)"
@@ -293,16 +340,16 @@ export const SubscriptionsPanel = ({
       </div>
       <div className="settings-fields">
         <Switch
-          checked={enabled} onChange={setEnabled} showState label="Auto-update"
+          checked={enabled} onChange={setEnabled} label="Auto-update"
           hint="Refresh this subscription automatically at the interval above."
           shortcut="profiles.subscription-auto-update"
         />
         <Switch
           checked={allowPrivate}
-          showState
           onChange={setAllowPrivate}
           shortcut="profiles.subscription-allow-private"
           label="Allow local subscription servers"
+          essentialHint={allowPrivate}
           hint="Turn on for a provider hosted on this computer or local network. Leave off for public subscriptions."
         />
       </div>
@@ -324,7 +371,7 @@ export const SubscriptionsPanel = ({
       {mode !== "add" && <Panel
         title={mode === "group" ? "Subscription" : t("nav.subscriptions")}
         shortcut="profiles.subscriptions-list"
-        description="Provider URLs are stored privately by the daemon; lists show only URL hashes and redacted errors."
+        guidance="Provider URLs are stored privately by the daemon; lists show only URL hashes and redacted errors."
         actions={mode === "all" && <Button shortcut="profiles.subscriptions-refresh" loading={busy} onClick={() => { void act(refresh); }}>{t("common.refresh")}</Button>}
       >
         {visible.length === 0 ? (
@@ -361,21 +408,23 @@ export const SubscriptionsPanel = ({
       </Panel>}
 
       {mode !== "group" && (
-        <Panel title={mode === "add" ? undefined : "Add subscription"}>
+        <Panel title={mode === "add" ? undefined : "Add subscription"} className={mode === "add" ? "subscription-add-form" : undefined}>
           {settingsFields}
           <DialogActions dismiss={onClose && <Button disabled={busy} onClick={onClose}>Cancel</Button>}
             actions={<Button variant="primary" shortcut="profiles.subscription-add" loading={busy}
               disabled={!name.trim() || !url.trim()} onClick={save}>{t("common.add")}</Button>} />
         </Panel>
       )}
-      {editing && (
-        <Dialog open title="Edit subscription settings" onClose={closeEditor}
-          footer={<DialogActions dismiss={<Button disabled={busy} onClick={closeEditor}>Close</Button>}
-            actions={<Button variant="primary" shortcut="profiles.subscription-add" loading={busy} onClick={save}>Save settings</Button>} />}>
-          {error && <ErrorBanner message={error} />}
-          {settingsFields}
-        </Dialog>
-      )}
+      <DialogPresence present={Boolean(editing)}>
+        {editing && (
+          <Dialog open title="Edit subscription settings" onClose={closeEditor}
+            footer={<DialogActions dismiss={<Button disabled={busy} onClick={closeEditor}>Close</Button>}
+              actions={<Button variant="primary" shortcut="profiles.subscription-add" loading={busy} onClick={save}>Save settings</Button>} />}>
+            {error && <ErrorBanner message={error} />}
+            {settingsFields}
+          </Dialog>
+        )}
+      </DialogPresence>
     </div>
   );
 };

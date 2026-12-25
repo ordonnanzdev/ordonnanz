@@ -784,10 +784,55 @@ fn parse_rule_set(
         .ok_or_else(|| format!("rule-set `{tag}` JSON needs a rules array"))?;
     let mut domains = String::new();
     let mut cidrs = String::new();
-    for rule in rules {
+    let mut patterns = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
         let Some(object) = rule.as_object() else {
-            continue;
+            return Err(format!(
+                "rule-set `{tag}` rule {} is not an object",
+                index + 1
+            ));
         };
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "domain"
+                    | "domain_suffix"
+                    | "domain_keyword"
+                    | "domain_regex"
+                    | "ip_cidr"
+                    | "invert"
+                    | "type"
+            ) {
+                return Err(format!(
+                    "rule-set `{tag}` rule {} uses unsupported condition `{key}`",
+                    index + 1
+                ));
+            }
+        }
+        if let Some(kind) = object.get("type") {
+            if kind.as_str() != Some("default") {
+                return Err(format!(
+                    "rule-set `{tag}` rule {} type is not supported",
+                    index + 1
+                ));
+            }
+        }
+        match object.get("invert") {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                return Err(format!(
+                    "rule-set `{tag}` rule {} uses invert, which is not supported",
+                    index + 1
+                ));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "rule-set `{tag}` rule {} invert must be a boolean",
+                    index + 1
+                ));
+            }
+        }
+        let mut has_domains = false;
         for key in ["domain", "domain_suffix", "domain_keyword"] {
             let kind = match key {
                 "domain" => "full",
@@ -795,13 +840,25 @@ fn parse_rule_set(
                 _ => "keyword",
             };
             for value in string_list(object.get(key), key)? {
+                has_domains = true;
                 domains.push_str(kind);
                 domains.push(':');
                 domains.push_str(&value);
                 domains.push('\n');
             }
         }
-        for cidr in string_list(object.get("ip_cidr"), "ip_cidr")? {
+        for pattern in string_list(object.get("domain_regex"), "domain_regex")? {
+            has_domains = true;
+            patterns.push(pattern);
+        }
+        let rule_cidrs = string_list(object.get("ip_cidr"), "ip_cidr")?;
+        if has_domains && !rule_cidrs.is_empty() {
+            return Err(format!(
+                "rule-set `{tag}` rule {} combines domain and IP conditions, which the catalog cannot express",
+                index + 1
+            ));
+        }
+        for cidr in rule_cidrs {
             cidrs.push_str(&cidr);
             cidrs.push('\n');
         }
@@ -809,6 +866,11 @@ fn parse_rule_set(
     if !domains.is_empty() {
         catalog
             .insert_domain_list(tag, &domains, origin)
+            .map_err(|error| error.to_string())?;
+    }
+    if !patterns.is_empty() {
+        catalog
+            .insert_domain_patterns(tag, &patterns, origin)
             .map_err(|error| error.to_string())?;
     }
     if !cidrs.is_empty() {
@@ -835,6 +897,7 @@ fn convert_rules(
         "domain",
         "domain_suffix",
         "domain_keyword",
+        "domain_regex",
         "ip_cidr",
         "network",
         "protocol",
@@ -886,8 +949,21 @@ fn convert_rules(
                 .unwrap_or(default_outbound);
             route_rule.outbound = Some(map_outbound(outbound)?);
         }
-        if object.get("ip_is_private").and_then(Value::as_bool) == Some(true) {
-            route_rule.ip_cidr.extend(private_cidrs());
+        match object.get("ip_is_private") {
+            None => {}
+            Some(Value::Bool(true)) => route_rule.ip_cidr.extend(private_cidrs()),
+            Some(Value::Bool(false)) => {
+                return Err(format!(
+                    "bypass rule {} ip_is_private false is not supported",
+                    index + 1
+                ));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "bypass rule {} ip_is_private must be a boolean",
+                    index + 1
+                ));
+            }
         }
         for domain in string_list(object.get("domain"), "domain")? {
             if !route_rule.domain.contains(&domain) {
@@ -902,6 +978,11 @@ fn convert_rules(
         for keyword in string_list(object.get("domain_keyword"), "domain_keyword")? {
             if !route_rule.domain_keyword.contains(&keyword) {
                 route_rule.domain_keyword.push(keyword);
+            }
+        }
+        for expression in string_list(object.get("domain_regex"), "domain_regex")? {
+            if !route_rule.domain_regex.contains(&expression) {
+                route_rule.domain_regex.push(expression);
             }
         }
         for cidr in string_list(object.get("ip_cidr"), "ip_cidr")? {
@@ -1260,20 +1341,10 @@ pub(crate) fn apply_private_direct(
 }
 
 fn private_cidrs() -> Vec<String> {
-    [
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "100.64.0.0/10",
-        "::1/128",
-        "fc00::/7",
-        "fe80::/10",
-    ]
-    .iter()
-    .map(|cidr| (*cidr).to_string())
-    .collect()
+    ordonnanz_platform::PRIVATE_NETWORK_CIDRS
+        .iter()
+        .map(|cidr| (*cidr).to_string())
+        .collect()
 }
 
 fn fetch_text(url: &str, policy: FetchPolicy) -> Result<String, String> {
@@ -1696,6 +1767,288 @@ mod tests {
         assert!(error.contains("unsupported condition `port`"), "{error}");
         assert_eq!(map_outbound("proxy").as_deref(), Ok("proxy"));
         assert_eq!(map_outbound("block").as_deref(), Ok("reject"));
+    }
+
+    #[test]
+    fn converts_domain_regex_conditions_and_routes_single_label_hosts() {
+        let catalog = RuleSetCatalog::new();
+        let token_to_tag = BTreeMap::new();
+        let rules = vec![json!({
+            "action": "route",
+            "domain_regex": ["^[a-z][a-z0-9_-]*$"],
+            "domain_suffix": ["lan", "local", "localdomain", "localhost", "home.arpa"],
+            "ip_is_private": true,
+            "name": "Local network",
+            "outbound": "direct",
+            "type": "custom"
+        })];
+        let (converted, skipped) =
+            convert_rules(&rules, &catalog, &token_to_tag, "proxy").expect("converts");
+        assert_eq!(skipped, 0);
+        assert_eq!(converted[0].domain_regex, vec!["^[a-z][a-z0-9_-]*$"]);
+        let route_rule = ordonnanz_route::Rule {
+            outbound: "direct".to_string(),
+            domain_regexes: converted[0].domain_regex.clone(),
+            domain_suffixes: converted[0].domain_suffix.clone(),
+            cidrs: converted[0].ip_cidr.clone(),
+            ..Default::default()
+        };
+        let router = ordonnanz_route::Router::compile(&[route_rule], "proxy")
+            .expect("compiles converted rule");
+        let decision = router.decide(&ordonnanz_route::Query::domain(
+            "router",
+            443,
+            ordonnanz_route::Network::Tcp,
+        ));
+        assert_eq!(decision.outbound, "direct");
+        let decision = router.decide(&ordonnanz_route::Query::domain(
+            "example.com",
+            443,
+            ordonnanz_route::Network::Tcp,
+        ));
+        assert_eq!(decision.outbound, "proxy");
+    }
+
+    #[test]
+    fn bypass_conversion_matrix_supports_every_model_condition_and_fails_closed() {
+        let mut catalog = RuleSetCatalog::new();
+        catalog
+            .insert_domain_list(
+                "geosite-ir",
+                "domain:example.ir\nfull:exact.ir\nkeyword:shop\n",
+                "test",
+            )
+            .unwrap();
+        catalog
+            .insert_domain_patterns("geosite-regex", &["^[a-z][a-z0-9_-]*$".to_string()], "test")
+            .unwrap();
+        catalog
+            .insert_cidr_list("geoip-ir", "5.22.0.0/16\n2001:db8::/32\n", "test")
+            .unwrap();
+        let mut token_to_tag = BTreeMap::new();
+        token_to_tag.insert("geosite-ir".into(), "geosite-ir".into());
+        token_to_tag.insert("geosite-regex".into(), "geosite-regex".into());
+        token_to_tag.insert("geoip-ir".into(), "geoip-ir".into());
+        let rules = vec![
+            json!({
+                "action": "route", "outbound": "direct",
+                "domain": ["exact.example"],
+                "domain_suffix": ["suffix.example"],
+                "domain_keyword": ["keyword"],
+                "domain_regex": ["^regex-[0-9]+\\.example$"],
+                "network": "tcp", "protocol": ["tls"], "process_name": ["chrome"]
+            }),
+            json!({
+                "action": "route", "outbound": "direct",
+                "ip_cidr": ["203.0.113.0/24"], "network": "udp"
+            }),
+            json!({
+                "action": "route", "outbound": "direct",
+                "rule_set": ["geosite-ir", "geosite-regex", "geoip-ir"]
+            }),
+            json!({"action": "route", "outbound": "direct", "ip_is_private": true}),
+            json!({"action": "reject", "domain_suffix": ["ads.example"]}),
+            json!({"action": "route", "outbound": "direct", "protocol": "dns"}),
+        ];
+        let (converted, skipped) =
+            convert_rules(&rules, &catalog, &token_to_tag, "proxy").expect("matrix converts");
+        assert_eq!(skipped, 1, "DNS protocol rules are skipped");
+        assert_eq!(converted.len(), 5);
+        assert_eq!(converted[0].domain, ["exact.example"]);
+        assert_eq!(converted[0].domain_suffix, ["suffix.example"]);
+        assert_eq!(converted[0].domain_keyword, ["keyword"]);
+        assert_eq!(converted[0].domain_regex, ["^regex-[0-9]+\\.example$"]);
+        assert_eq!(converted[0].network, Some(Network::Tcp));
+        assert_eq!(converted[0].protocol.as_deref(), Some("tls"));
+        assert_eq!(converted[0].process_name, ["chrome"]);
+        assert_eq!(converted[1].network, Some(Network::Udp));
+        assert_eq!(converted[2].geosite, ["geosite-ir", "geosite-regex"]);
+        assert_eq!(converted[2].geoip, ["geoip-ir"]);
+        assert_eq!(converted[4].outbound.as_deref(), Some("reject"));
+        let route_rules: Vec<ordonnanz_route::Rule> = converted
+            .iter()
+            .map(|rule| ordonnanz_route::Rule {
+                outbound: rule.outbound.clone().unwrap_or_default(),
+                domains: rule.domain.clone(),
+                domain_suffixes: rule.domain_suffix.clone(),
+                domain_keywords: rule.domain_keyword.clone(),
+                domain_regexes: rule.domain_regex.clone(),
+                cidrs: rule.ip_cidr.clone(),
+                geosites: rule.geosite.clone(),
+                geoips: rule.geoip.clone(),
+                network: rule.network.map(|network| match network {
+                    Network::Tcp => ordonnanz_route::Network::Tcp,
+                    Network::Udp => ordonnanz_route::Network::Udp,
+                }),
+                processes: rule.process_name.clone(),
+                protocols: rule.protocol.clone().into_iter().collect(),
+            })
+            .collect();
+        let router = ordonnanz_route::Router::compile_with_catalog(&route_rules, "proxy", &catalog)
+            .expect("matrix compiles");
+        let decision = |domain: &str,
+                        network: ordonnanz_route::Network,
+                        protocol: Option<&str>,
+                        process: Option<&str>| {
+            let mut query = ordonnanz_route::Query::domain(domain, 443, network);
+            query.protocol = protocol;
+            query.process = process;
+            router.decide(&query).outbound
+        };
+        for domain in [
+            "exact.example",
+            "suffix.example",
+            "mykeyword.example",
+            "regex-42.example",
+        ] {
+            assert_eq!(
+                decision(
+                    domain,
+                    ordonnanz_route::Network::Tcp,
+                    Some("tls"),
+                    Some("chrome")
+                ),
+                "direct",
+                "{domain}"
+            );
+        }
+        assert_eq!(
+            decision(
+                "exact.example",
+                ordonnanz_route::Network::Tcp,
+                Some("http"),
+                Some("chrome")
+            ),
+            "proxy",
+            "protocol gate applies"
+        );
+        assert_eq!(
+            decision(
+                "exact.example",
+                ordonnanz_route::Network::Udp,
+                Some("tls"),
+                Some("chrome")
+            ),
+            "proxy",
+            "network gate applies"
+        );
+        assert_eq!(
+            decision(
+                "exact.example",
+                ordonnanz_route::Network::Tcp,
+                Some("tls"),
+                Some("firefox")
+            ),
+            "proxy",
+            "process gate applies"
+        );
+        assert_eq!(
+            decision("ads.example", ordonnanz_route::Network::Tcp, None, None),
+            "reject"
+        );
+        assert_eq!(
+            decision("cdn.example.ir", ordonnanz_route::Network::Tcp, None, None),
+            "direct"
+        );
+        assert_eq!(
+            decision("router", ordonnanz_route::Network::Tcp, None, None),
+            "direct",
+            "geosite regex set matches"
+        );
+        for ip in ["5.22.1.1", "2001:db8::1", "10.5.6.7"] {
+            assert_eq!(
+                router
+                    .decide(&ordonnanz_route::Query::ip(
+                        ip.parse().unwrap(),
+                        443,
+                        ordonnanz_route::Network::Tcp
+                    ))
+                    .outbound,
+                "direct",
+                "{ip}"
+            );
+        }
+        assert_eq!(
+            router
+                .decide(&ordonnanz_route::Query::ip(
+                    "203.0.113.5".parse().unwrap(),
+                    443,
+                    ordonnanz_route::Network::Tcp
+                ))
+                .outbound,
+            "proxy",
+            "UDP rule does not match TCP"
+        );
+        for bad in [
+            json!({"action":"route","outbound":"direct","port":443}),
+            json!({"action":"route","outbound":"direct","source_ip_cidr":["10.0.0.0/8"]}),
+            json!({"action":"route","outbound":"direct","invert":true}),
+            json!({"action":"route","outbound":"direct","ip_is_private":false}),
+            json!({"action":"route","outbound":"direct","ip_is_private":"yes"}),
+            json!({"action":"route","outbound":"direct","protocol":["tls","http"]}),
+            json!({"action":"route","outbound":"direct","network":"icmp"}),
+            json!({"action":"route-options","outbound":"direct","domain":["example"]}),
+        ] {
+            let error = convert_rules(&[bad], &catalog, &token_to_tag, "proxy")
+                .expect_err("unsupported condition fails closed");
+            assert!(!error.is_empty(), "error is named");
+        }
+    }
+
+    #[test]
+    fn source_rule_set_json_supports_regex_and_rejects_unsupported_conditions() {
+        let bytes = serde_json::to_vec(&json!({
+            "rules": [
+                {"domain": ["exact.example"], "domain_suffix": ["suffix.example"]},
+                {"domain_keyword": ["keyword"], "domain_regex": ["^regex-[0-9]+\\.example$"]},
+                {"ip_cidr": ["203.0.113.0/24"]}
+            ]
+        }))
+        .unwrap();
+        let mut catalog = RuleSetCatalog::new();
+        parse_rule_set(&mut catalog, "matrix", &bytes, "test").expect("source JSON imports");
+        let set = catalog.get("matrix").unwrap();
+        assert_eq!(set.domains, ["exact.example"]);
+        assert_eq!(set.suffixes, ["suffix.example"]);
+        assert_eq!(set.keywords, ["keyword"]);
+        assert!(set.patterns.is_some());
+        assert_eq!(set.cidrs.len(), 1);
+        let router = ordonnanz_route::Router::compile_with_catalog(
+            &[ordonnanz_route::Rule::new("direct").with_geosites(&["matrix"])],
+            "proxy",
+            &catalog,
+        )
+        .unwrap();
+        for domain in [
+            "exact.example",
+            "sub.suffix.example",
+            "mykeyword",
+            "regex-7.example",
+        ] {
+            assert_eq!(
+                router
+                    .decide(&ordonnanz_route::Query::domain(
+                        domain,
+                        443,
+                        ordonnanz_route::Network::Tcp
+                    ))
+                    .outbound,
+                "direct",
+                "{domain}"
+            );
+        }
+        for bad in [
+            json!({"rules":[{"domain":["example"],"ip_cidr":["10.0.0.0/8"]}]}),
+            json!({"rules":[{"domain":["example"],"port":443}]}),
+            json!({"rules":[{"domain":["example"],"invert":true}]}),
+            json!({"rules":[{"type":"logical","domain":["example"]}]}),
+        ] {
+            let mut rejected = RuleSetCatalog::new();
+            let bytes = serde_json::to_vec(&bad).unwrap();
+            let error = parse_rule_set(&mut rejected, "bad", &bytes, "test")
+                .expect_err("unsupported rule set fails closed");
+            assert!(error.contains("rule-set `bad`"), "{error}");
+        }
     }
 
     #[test]

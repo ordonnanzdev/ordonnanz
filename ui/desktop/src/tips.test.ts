@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   CONNECTION_MODE_OPTIONS,
   connectionModeCapabilityIssue,
+  connectionModeDecision,
   connectionModeLabel,
   connectionModeOptionsForPlatform,
   nativeMacSetupIssue,
@@ -9,11 +10,16 @@ import {
 } from "./connectionModes";
 import {
   DISMISSED_TIPS_KEY,
+  FEATURE_DISCOVERY_TIPS,
   TIP_PAGES,
   dismissTip,
+  dismissTipForSession,
   parseDismissedTips,
   readDismissedTips,
+  readSessionDismissedTips,
   resetPageTips,
+  resetSessionDismissedTips,
+  resetTip,
   tipForMode,
   tipPagesForPlatform,
   writeDismissedTips,
@@ -27,6 +33,9 @@ beforeAll(() => {
 });
 afterAll(() => {
   vi.unstubAllGlobals();
+});
+afterEach(() => {
+  resetSessionDismissedTips();
 });
 
 const memoryStorage = (): TipStorage & { data: Map<string, string> } => {
@@ -97,9 +106,20 @@ describe("connection modes and page tips", () => {
     expect(tipForMode("local-proxy")?.body).toContain("Configure apps manually");
     expect(tipForMode("optimizer")?.title).toContain("Optimizer only");
     expect(tipForMode("optimizer")?.body).toContain("directly");
-    expect(TIP_PAGES).toHaveLength(1);
-    expect(TIP_PAGES[0].id).toBe("connection");
-    expect(TIP_PAGES[0].tips).toHaveLength(7);
+    expect(TIP_PAGES.map((page) => page.id)).toEqual([
+      "connection", "profiles", "optimizer", "network-testing", "settings",
+    ]);
+    expect(TIP_PAGES[0].tips).toHaveLength(8);
+    expect(TIP_PAGES[0].tips.map((tip) => tip.id)).toContain("connection:session-details");
+    expect(TIP_PAGES[0].tips.filter((tip) => tip.optional)).toHaveLength(1);
+    expect(Object.values(FEATURE_DISCOVERY_TIPS).map((tip) => tip.id)).toEqual([
+      "connection:session-details",
+      "profiles:import-profile",
+      "optimizer:priority",
+      "network-testing:overview",
+      "settings:view-preferences",
+    ]);
+    expect(Object.values(FEATURE_DISCOVERY_TIPS).every((tip) => tip.optional && tip.tone === "info")).toBe(true);
     for (const platform of ["macos", "linux", "windows", "other"] as const) {
       expect(
         connectionModeOptionsForPlatform(platform).map((option) => option.id),
@@ -144,6 +164,52 @@ describe("connection modes and page tips", () => {
     expect(
       nativeMacSetupIssue(true, { code: 0, state: "idle", message: "not installed" }),
     ).toContain("Open Permissions");
+
+    const readyCapabilities = [
+      { key: "connection.tun", supported: true, detail: "ready" },
+      { key: "connection.system_proxy", supported: true, detail: "ready" },
+      { key: "connection.native_vpn", supported: true, detail: "ready" },
+      { key: "connection.optimizer", supported: true, detail: "ready" },
+    ];
+    for (const platform of ["macos", "linux", "windows", "other"] as const) {
+      for (const option of CONNECTION_MODE_OPTIONS) {
+        const decision = connectionModeDecision(
+          option.id,
+          platform,
+          readyCapabilities,
+          platform === "macos" && option.id === "native"
+            ? { code: 3, state: "activated", message: "active" }
+            : null,
+        );
+        expect(decision.offered).toBe(platform === "macos" || option.id !== "native");
+        expect(decision.selectable).toBe(decision.offered);
+        if (!decision.offered) {
+          expect(decision.issue).toBeTruthy();
+          expect(decision.alternatives.length).toBeGreaterThan(0);
+          expect(decision.alternatives).not.toContain("native");
+        } else {
+          expect(decision.issue).toBeNull();
+        }
+      }
+    }
+    const blocked = connectionModeDecision("tun+system-proxy", "linux", [
+      { key: "connection.tun", supported: true, detail: "tun ready" },
+      { key: "connection.system_proxy", supported: false, detail: "headless session" },
+    ]);
+    expect(blocked.offered).toBe(true);
+    expect(blocked.selectable).toBe(false);
+    expect(blocked.issue).toContain("System proxy");
+    expect(blocked.alternatives).toEqual(
+      expect.arrayContaining(["tun", "tun+local-proxy", "local-proxy", "optimizer"]),
+    );
+    expect(blocked.alternatives).not.toContain("system-proxy");
+    const unsignedNative = connectionModeDecision("native", "macos", readyCapabilities, {
+      code: 4,
+      state: "failed",
+      message: "signed build required",
+    });
+    expect(unsignedNative.selectable).toBe(false);
+    expect(unsignedNative.issue).toContain("signed build required");
   });
 
   it("dismisses individual tips and resets all tips of a page together", () => {
@@ -169,5 +235,26 @@ describe("connection modes and page tips", () => {
     expect(resetPageTips(["connection:tun", "other:page:tip"], "connection", storage)).toEqual([
       "other:page:tip",
     ]);
+  });
+
+  it("tracks temporary session dismissal separately and resets individual optional tips", () => {
+    const storage = memoryStorage();
+    dismissTipForSession("profiles:import-profile");
+    dismissTipForSession("settings:view-preferences");
+    expect(readSessionDismissedTips()).toEqual([
+      "profiles:import-profile",
+      "settings:view-preferences",
+    ]);
+    const dismissed = dismissTip([], "profiles:import-profile", storage);
+    expect(readDismissedTips(storage)).toEqual(["profiles:import-profile"]);
+
+    expect(resetTip(dismissed, "profiles:import-profile", storage)).toEqual([]);
+    expect(readDismissedTips(storage)).toEqual([]);
+    expect(readSessionDismissedTips()).toEqual(["settings:view-preferences"]);
+
+    resetPageTips(dismissed, "profiles", storage);
+    expect(readSessionDismissedTips()).toEqual(["settings:view-preferences"]);
+    resetSessionDismissedTips();
+    expect(readSessionDismissedTips()).toEqual([]);
   });
 });

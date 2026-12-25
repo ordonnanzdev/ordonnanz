@@ -490,6 +490,18 @@ describe("desktop shortcut catalog and chord grammar", () => {
       }),
     ).toBe(true);
     expect(isShortcutEditableTarget({ tagName: "BUTTON", closest: () => null })).toBe(false);
+    expect(
+      isShortcutEditableTarget({
+        tagName: "SELECT",
+        closest: () => ({ matches: (selector: string) => selector === "select[data-ui-tab-picker]" }),
+      }),
+    ).toBe(false);
+    expect(
+      isShortcutEditableTarget({
+        tagName: "SELECT",
+        closest: () => ({ matches: () => false }),
+      }),
+    ).toBe(true);
   });
 
   it("renders nav hints from context and hides them when shortcuts are disabled", () => {

@@ -10,6 +10,7 @@ import {
   type InboundView,
 } from "../api";
 import { formatBytes, formatUnixTime, subscriptionUrl } from "../format";
+import { SecretInput } from "../components/SecretInput";
 
 export const ClientsScreen = ({ config }: { config: ApiConfig }) => {
   const [clients, setClients] = useState<ClientView[] | null>(null);
@@ -147,11 +148,10 @@ export const ClientsScreen = ({ config }: { config: ApiConfig }) => {
           </div>
           <div className="field">
             <label htmlFor="client-secret">Credential</label>
-            <input
+            <SecretInput
               id="client-secret"
+              label="Credential"
               name="secret"
-              type="password"
-              autoComplete="off"
               placeholder="Generated if empty"
             />
           </div>

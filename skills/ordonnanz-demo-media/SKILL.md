@@ -10,6 +10,8 @@ result. Read the current guide and the corresponding screen, labels, bridge type
 and tests first. Run `npm --prefix website run sync` and search
 `website/static/llms/demos.json` for the ID, version and every affected section.
 Reuse an existing ID when updating the same lesson across pages.
+For changes to the desktop UI itself, follow [ordonnanz-desktop-ui](../ordonnanz-desktop-ui/SKILL.md)
+and verify the layout shown in the lesson before recording.
 
 ## Capture
 

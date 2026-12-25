@@ -1,4 +1,9 @@
 .permissions-screen, .diagnostics-screen { display: flex; flex-direction: column; gap: var(--space-4); }
+.diagnostics-bottom-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: var(--space-4); align-items: stretch; }
+.permissions-native-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(260px, 1fr); gap: var(--space-4); align-items: start; }
+.permissions-native-summary { gap: var(--space-2); }
+.permissions-native-summary .routing-system-kv > div { grid-template-columns: minmax(96px, 120px) minmax(0, 1fr); }
+@media (max-width: 920px) { .permissions-native-grid { grid-template-columns: minmax(0, 1fr); } }
 .diagnostics-findings, .diagnostics-events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
 .diagnostics-finding__heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .diagnostics-finding { display: flex; flex-direction: column; gap: var(--space-1); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); background: var(--surface-raised); }

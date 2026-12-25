@@ -139,6 +139,9 @@ export const validateRoutingFieldToken = (
       if (/\s/.test(value)) return "Domain keywords cannot contain spaces; add one keyword per entry.";
       return value.length <= 128 ? null : "Domain keyword is too long (maximum 128 characters).";
     case "domain_regex": {
+      if (/\(\?<?[=!]|\\[1-9]/.test(value)) {
+        return "Use RE2-compatible syntax; look-around and backreferences are not supported.";
+      }
       try {
         new RegExp(value);
         return null;

@@ -14,7 +14,10 @@ import {
 } from "../connectionModes";
 import { currentPlatform, type DesktopPlatform } from "../platform";
 import type { ScreenId } from "../navigation";
-import { Button, Dialog, DialogActions, ErrorBanner, StatusBadge } from "../components/ui";
+import { useDesktopLayout } from "../desktopLayout";
+import { useUiMode } from "../uiMode";
+import { Icon } from "../components/Icon";
+import { Badge, ContextHelp, Button, Dialog, DialogActions, ErrorBanner, StatusBadge } from "../components/ui";
 import { describeFailure } from "./SettingsScreen";
 
 export const ONBOARDING_STEPS = [
@@ -32,6 +35,7 @@ export interface OnboardingWizardProps {
   open: boolean;
   onClose: (outcome: OnboardingOutcome) => void;
   onNavigate?: (screen: ScreenId) => void;
+  onOpenProfileImport?: () => void;
   initialSettings?: SettingsResponse;
   initialProfiles?: ProfileView[];
   initialStep?: number;
@@ -174,11 +178,14 @@ export const OnboardingWizard = ({
   open,
   onClose,
   onNavigate,
+  onOpenProfileImport,
   initialSettings,
   initialProfiles,
   initialStep,
   platform = currentPlatform(),
 }: OnboardingWizardProps) => {
+  const { layout, setLayout } = useDesktopLayout();
+  const { mode: uiMode, setMode: setUiMode } = useUiMode();
   const [stepIndex, setStepIndex] = useState(() => clampStep(initialStep));
   const [settings, setSettings] = useState<SettingsResponse | null>(
     initialSettings ?? null,
@@ -259,8 +266,10 @@ export const OnboardingWizard = ({
     onClose("completed");
     onNavigate?.(screen);
   };
-
-  if (!open) return null;
+  const finishAndImport = () => {
+    onClose("completed");
+    onOpenProfileImport?.();
+  };
 
   const currentStep = ONBOARDING_STEPS[stepIndex] ?? ONBOARDING_STEPS[0];
   const capabilities = settings?.capabilities ?? [];
@@ -268,8 +277,15 @@ export const OnboardingWizard = ({
   const validProfiles = profiles.filter((profile) => profile.valid);
   const readinessKeys = READINESS_KEYS[platform];
   const suggested = settings ? recommendedMode(settings, platform) : "";
+  const suggestedChangesMode = Boolean(settings && suggested && suggested !== settings.settings.connection.mode);
   const selectedOption = connectionModeLabel(selectedMode);
   const canEditMode = Boolean(settings) && !loading && !savingMode;
+  const noProfiles = validProfiles.length === 0;
+  const finalButtonLabel = noProfiles && onOpenProfileImport
+    ? "Import a profile"
+    : onNavigate
+      ? "Start using Connection"
+      : "Finish";
 
   return (
     <Dialog
@@ -295,9 +311,14 @@ export const OnboardingWizard = ({
             Back
           </Button>
         )}
+        {stepIndex === 0 && suggested && !loading && (
+          <Button variant="secondary" loading={savingMode} onClick={() => void saveMode(suggested)}>
+            {suggestedChangesMode ? `Use ${connectionModeLabel(suggested)}` : `Keep ${connectionModeLabel(suggested)}`}
+          </Button>
+        )}
         {stepIndex < ONBOARDING_STEPS.length - 1 ? (
           <Button
-            variant={stepIndex === 0 && suggested ? "secondary" : "primary"}
+            variant="primary"
             disabled={savingMode || (stepIndex === 2 && (!canEditMode || !selectedMode))}
             loading={stepIndex === 2 && savingMode}
             onClick={() => {
@@ -306,16 +327,15 @@ export const OnboardingWizard = ({
               else setStepIndex(stepIndex + 1);
             }}
           >
-            {stepIndex === 0 ? "Review options" : stepIndex === 2 ? "Save mode and continue" : "Continue"}
+            {stepIndex === 0 ? "Continue" : stepIndex === 2 ? "Save mode and continue" : "Continue"}
           </Button>
         ) : (
-          <Button variant="primary" onClick={finish}>
-            Finish
-          </Button>
-        )}
-        {stepIndex === 0 && suggested && !loading && (
-          <Button variant="primary" loading={savingMode} onClick={() => void saveMode(suggested)}>
-            Use {connectionModeLabel(suggested)}
+          <Button variant="primary" onClick={() => {
+            if (noProfiles && onOpenProfileImport) finishAndImport();
+            else if (onNavigate) finishAndOpen("connection");
+            else finish();
+          }}>
+            {finalButtonLabel}
           </Button>
         )}
       </>} />}
@@ -333,7 +353,7 @@ export const OnboardingWizard = ({
             aria-current={index === stepIndex ? "step" : undefined}
           >
             <span className="onboarding-progress__number" aria-hidden="true">
-              {index < stepIndex ? "✓" : index + 1}
+              {index < stepIndex ? <Icon name="check" size={13} /> : index + 1}
             </span>
             <span>{step.label}</span>
           </li>
@@ -346,8 +366,63 @@ export const OnboardingWizard = ({
             <div className="setup-intro">
               <small>ORDONNANZ &nbsp; / &nbsp; {({ macos: "macOS", linux: "Linux", windows: "Windows", other: "Desktop" })[platform]}</small>
               <h3>Welcome to ordonnanz</h3>
-              <p>Choose how traffic will travel when you connect. Setup leaves your profiles and network settings in place.</p>
+              <p>Review this computer and optionally adjust display preferences. Setup leaves your connection mode, profiles, permissions, routing and security unchanged unless you choose to change them.</p>
             </div>
+            <section className="onboarding-preferences" aria-labelledby="onboarding-preferences-title">
+              <div className="onboarding-preferences__heading">
+                <h4 id="onboarding-preferences-title">Display preferences</h4>
+                <span className="onboarding-optional-tag">Optional</span>
+              </div>
+              <p className="ui-field__hint">
+                Recommended for a new installation: <strong>Compact</strong> and <strong>Basic</strong>.
+                These change only how the app looks and which technical controls are shown. You can
+                change them later in Settings → Appearance.
+              </p>
+              <div className="onboarding-preference-grid">
+                <fieldset className="onboarding-choice-group">
+                  <legend>Interface mode</legend>
+                  <label className={`onboarding-choice ${uiMode === "basic" ? "onboarding-choice--selected" : ""}`}>
+                    <input type="radio" name="onboarding-ui-mode" value="basic"
+                      checked={uiMode === "basic"} onChange={() => setUiMode("basic")} />
+                    <span>
+                      <strong>Basic <Badge tone="info">Recommended</Badge></strong>
+                      <small>Everyday actions with fewer technical controls.</small>
+                    </span>
+                  </label>
+                  <label className={`onboarding-choice ${uiMode === "advanced" ? "onboarding-choice--selected" : ""}`}>
+                    <input type="radio" name="onboarding-ui-mode" value="advanced"
+                      checked={uiMode === "advanced"} onChange={() => setUiMode("advanced")} />
+                    <span>
+                      <strong>Advanced</strong>
+                      <small>Adds technical metrics, diagnostics, paths and export actions.</small>
+                    </span>
+                  </label>
+                </fieldset>
+                <fieldset className="onboarding-choice-group">
+                  <legend>Desktop layout</legend>
+                  <label className={`onboarding-choice ${layout === "compact" ? "onboarding-choice--selected" : ""}`}>
+                    <input type="radio" name="onboarding-desktop-layout" value="compact"
+                      checked={layout === "compact"} onChange={() => setLayout("compact")} />
+                    <span>
+                      <strong>Compact <Badge tone="info">Recommended</Badge></strong>
+                      <small>Groups everyday pages at the top of the sidebar.</small>
+                    </span>
+                  </label>
+                  <label className={`onboarding-choice ${layout === "detailed" ? "onboarding-choice--selected" : ""}`}>
+                    <input type="radio" name="onboarding-desktop-layout" value="detailed"
+                      checked={layout === "detailed"} onChange={() => setLayout("detailed")} />
+                    <span>
+                      <strong>Detailed</strong>
+                      <small>Shows every group expanded with extra inline spacing and help.</small>
+                    </span>
+                  </label>
+                </fieldset>
+              </div>
+              <p className="ui-field__hint">
+                Theme follows your system appearance by default. Change theme, density or font size
+                later in Settings → Appearance.
+              </p>
+            </section>
             {loading ? <p role="status">Checking this computer…</p> : error ? (
               <ErrorBanner message={error} />
             ) : suggested && (
@@ -358,10 +433,13 @@ export const OnboardingWizard = ({
                 {!connectionModeOption(suggested).usesTun && (
                   <strong>Only apps using the proxy will be covered.</strong>
                 )}
-                <p className="ui-field__hint">{validProfiles.length ? "Choose a saved profile next." : "Next, add or import a profile."} You decide when to connect.</p>
+                <p className="ui-field__hint">
+                  {validProfiles.length ? "Choose a saved profile next." : "Next, add or import a profile."}
+                  {" "}Your saved mode stays unchanged unless you explicitly choose to change it below or on the connection mode step.
+                </p>
               </div>
             )}
-            <p className="ui-field__hint">Run setup again from Settings → Onboarding.</p>
+            <ContextHelp label="How to run setup again"><p className="ui-field__hint">Run setup again from Settings → Onboarding.</p></ContextHelp>
           </>
         )}
 
@@ -492,11 +570,13 @@ export const OnboardingWizard = ({
               </fieldset>
             )}
 
-            <p className="ui-field__hint">
-              Not sure? TUN only is a good choice when it is available: it captures the whole
-              computer without changing your system proxy. If TUN is unavailable, choose the
-              supported proxy mode and review Permissions later.
-            </p>
+            <ContextHelp label="How to choose a connection mode">
+              <p className="ui-field__hint">
+                Not sure? TUN only is a good choice when it is available: it captures the whole
+                computer without changing your system proxy. If TUN is unavailable, choose the
+                supported proxy mode and review Permissions later.
+              </p>
+            </ContextHelp>
           </>
         )}
 
@@ -522,6 +602,13 @@ export const OnboardingWizard = ({
                 </dd>
               </div>
               <div>
+                <dt>Display preferences</dt>
+                <dd>
+                  {layout === "compact" ? "Compact layout" : "Detailed layout"} · {uiMode === "basic" ? "Basic interface" : "Advanced interface"}.
+                  {" "}Change them later in Settings → Appearance.
+                </dd>
+              </div>
+              <div>
                 <dt>Profiles</dt>
                 <dd>
                   {selectedMode === "optimizer"
@@ -530,10 +617,24 @@ export const OnboardingWizard = ({
                       ? `${validProfiles.length} valid profile${
                           validProfiles.length === 1 ? " is" : "s are"
                         } ready. Pick one on Connection.`
-                      : "No valid profile yet. Add or import one on Profiles before connecting."}
+                      : "No valid profile yet. Import a share link, config file, subscription or profile from another VPN app before connecting."}
                 </dd>
               </div>
             </dl>
+            {noProfiles && validProfiles.length === 0 && selectedMode !== "optimizer" && (
+              <div className="onboarding-tip" role="note">
+                <strong>Import a profile to connect</strong>
+                <p>
+                  No valid profile is available yet. Import one from Profiles, or finish setup now
+                  and add one whenever you are ready.
+                </p>
+                {onOpenProfileImport && (
+                  <div className="permissions-actions">
+                    <Button variant="primary" onClick={finishAndImport}>Import a profile</Button>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="onboarding-tip" role="note">
               <strong>What happens next</strong>
               <ol>

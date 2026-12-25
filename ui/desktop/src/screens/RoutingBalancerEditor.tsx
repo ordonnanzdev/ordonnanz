@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
-import { Badge, Button, Dialog, DialogActions, ErrorBanner, SelectField, TextAreaField, TextField } from "../components/ui";
+import { ContextHelp, Badge, Button, Dialog, DialogActions, ErrorBanner, SelectField, TextAreaField, TextField } from "../components/ui";
 import { ActionPopover } from "../components/ActionPopover";
+import { Icon } from "../components/Icon";
 import { TruncatedText } from "../components/TruncatedText";
 import { currentPlatform } from "../platform";
 import { asObject, cloneProfileConfig, readString, type JsonObject } from "../profileConfig";
@@ -261,13 +262,15 @@ export const RoutingBalancerEditor = ({ config, disabled, onChange }: EditorProp
   return (
     <section className="routing-core-section" aria-labelledby={id}>
       <div className="routing-core-section__header">
-        <div>
+        <div className="ui-panel__heading-with-help">
           <h3 id={id}>Outbound groups</h3>
-          <p className="ui-field__hint">
-            A group picks one VLESS outbound for each new connection. Assign it to a rule or use it for unmatched traffic.
-            {" Use groups in Local proxy or System proxy mode."}
-            {(platform === "macos" || platform === "linux") && " TUN mode also supports groups."}
-          </p>
+          <ContextHelp label="Outbound groups">
+            <p className="ui-field__hint">
+              A group picks one VLESS outbound for each new connection. Assign it to a rule or use it for unmatched traffic.
+              {" Use groups in Local proxy or System proxy mode."}
+              {(platform === "macos" || platform === "linux") && " TUN mode also supports groups."}
+            </p>
+          </ContextHelp>
         </div>
         <Button size="sm" variant="secondary" disabled={disabled || tags.length === 0} onClick={() => open(null)}>
           Add outbound group
@@ -275,10 +278,10 @@ export const RoutingBalancerEditor = ({ config, disabled, onChange }: EditorProp
       </div>
       {groups.length === 0 ? <p className="ui-field__hint">Add VLESS outbounds to build a group.</p> : (
         <div className="routing-data-table-wrap" role="region" aria-label="Outbound group table" tabIndex={0}>
-          <table className="routing-data-table">
+          <table className="ui-table routing-data-table">
             <caption className="ui-visually-hidden">Configured outbound groups</caption>
             <colgroup><col /><col /><col /><col className="routing-row-actions" /></colgroup>
-            <thead><tr><th scope="col">Group</th><th scope="col">Strategy</th><th scope="col">Members</th><th scope="col">Actions</th></tr></thead>
+            <thead><tr><th scope="col">Group</th><th scope="col">Strategy</th><th scope="col">Members</th><th scope="col" className="ui-cell-actions">Actions</th></tr></thead>
             <tbody>{groups.map((group, index) => {
               const tag = readString(group.tag);
               const used = routingGroupIsUsed(config, tag);
@@ -289,12 +292,13 @@ export const RoutingBalancerEditor = ({ config, disabled, onChange }: EditorProp
                   <th scope="row"><TruncatedText text={tag} dir="ltr" /></th>
                   <td>{strategy?.[0] ?? "Unknown strategy"} {isFinal && <Badge tone="success">Final route</Badge>}</td>
                   <td><TruncatedText text={routingGroupMembers(config, group).join(", ")} dir="ltr" /></td>
-                  <td>
+                  <td className="ui-cell-actions">
                     <ActionPopover rowActions label={"Actions for group " + tag}>
-                      <Button size="sm" disabled={disabled} onClick={() => open(index)}>Edit group</Button>
-                      <Button size="sm" disabled={disabled || !tag || isFinal}
+                      <Button size="sm" icon={<Icon name="pencil" size={15} />} disabled={disabled} onClick={() => open(index)}>Edit group</Button>
+                      <Button size="sm" icon={<Icon name="check" size={15} />} disabled={disabled || !tag || isFinal}
                         onClick={() => onChange(setRoutingFinalBalancer(config, tag))}>Use for unmatched traffic</Button>
-                      <Button size="sm" variant="danger" disabled={disabled || used}
+                      <hr className="ui-action-popover__separator" role="separator" />
+                      <Button size="sm" variant="danger" icon={<Icon name="trash" size={15} />} disabled={disabled || used}
                         title={used ? "Reassign routes using this group before removing it." : undefined}
                         onClick={() => onChange(removeRoutingBalancer(config, index))}>Remove group</Button>
                     </ActionPopover>
@@ -329,8 +333,9 @@ export const RoutingBalancerEditor = ({ config, disabled, onChange }: EditorProp
           </SelectField>
           {membership === "members" ? (
             <fieldset>
-              <legend>Group members</legend>
-              <p className="ui-field__hint">Round robin follows the order in which you check members.</p>
+              <legend><span className="ui-help-row">Group members
+                <ContextHelp label="Group members"><span className="ui-field__hint">Round robin follows the order in which you check members.</span></ContextHelp>
+              </span></legend>
               {[...new Set([...routingGroupList(draft.members), ...tags])].map((tag) => (
                 <label key={tag} className="routing-core-field">
                   <input type="checkbox" checked={routingGroupList(draft.members).includes(tag)}
@@ -345,7 +350,7 @@ export const RoutingBalancerEditor = ({ config, disabled, onChange }: EditorProp
             hint="Enter comma-separated prefixes. One prefix can match several outbounds."
             onChange={(event) => setPrefixText(event.target.value)} />}
           <SelectField label="Backup outbound" value={readString(draft.fallback)}
-            hint="Use this outbound if the group cannot select a member. With no backup, the connection fails."
+            essentialHint hint="Use this outbound if the group cannot select a member. With no backup, the connection fails."
             onChange={(event) => updateDraft("fallback", event.target.value)}>
             <option value="">No backup</option>
             {[...new Set([...tags, readString(draft.fallback)])].filter(Boolean).map((tag) => <option key={tag} value={tag}>{tag}</option>)}

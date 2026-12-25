@@ -46,7 +46,7 @@ export const BalancerHealthPanel = ({
 
   const outbounds = new Map((status?.outbounds ?? []).map((outbound) => [outbound.tag, outbound]));
   return (
-    <Panel title={t("balancers.title")} description={t("balancers.description")}>
+    <Panel title={t("balancers.title")} guidance={t("balancers.description")}>
       {status === undefined && <p role="status">{t("balancers.loading")}</p>}
       {status === null && <p role="status">{t("balancers.unavailable")}</p>}
       {status && status.groups.length === 0 && (
@@ -85,12 +85,12 @@ export const BalancerHealthPanel = ({
                       </>}
               </p>
               <div className="log-table-wrap">
-                <table className="routing-table" aria-label={group.tag}>
+                <table className="ui-table routing-table" aria-label={group.tag}>
                   <thead>
                     <tr>
                       <th scope="col">{t("balancers.outbound")}</th>
                       <th scope="col">{t("balancers.health")}</th>
-                      <th scope="col">{t("balancers.latency")}</th>
+                      <th scope="col" data-align="end">{t("balancers.latency")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -101,7 +101,7 @@ export const BalancerHealthPanel = ({
                         <tr key={tag}>
                           <th scope="row" dir="ltr"><TruncatedText text={tag} maxChars={48} dir="ltr" /></th>
                           <td><StatusBadge status={t(`balancers.${health}`)} tone={healthTone(health)} /></td>
-                          <td>{outbound?.latency_ms == null ? "—" : t("balancers.ms", {
+                          <td data-align="end">{outbound?.latency_ms == null ? "—" : t("balancers.ms", {
                             value: formatNumber(outbound.latency_ms, language),
                           })}</td>
                         </tr>

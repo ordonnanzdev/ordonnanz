@@ -6,9 +6,11 @@ import {
   type FlowCanvasNode,
   type FlowCanvasState,
 } from "../components/FlowCanvas";
-import { Badge, Button, Dialog, DialogActions, SelectField } from "../components/ui";
+import { ContextHelp, Badge, Button, Dialog, DialogActions, SelectField } from "../components/ui";
 import { ActionPopover } from "../components/ActionPopover";
+import { Icon } from "../components/Icon";
 import { TruncatedText } from "../components/TruncatedText";
+import { useDesktopLayout } from "../desktopLayout";
 import {
   outboundTagOptions,
   readString,
@@ -19,6 +21,7 @@ import {
 import { validateRoutingConfigDraft } from "../routingFieldHints";
 import {
   ROUTING_RULE_LIST_FIELDS,
+  addOptimizerDirectRules,
   addRoutingRule,
   createEmptyRoutingConfig,
   moveRoutingRule,
@@ -36,6 +39,7 @@ import {
   setRoutingRuleBalancer,
   setRoutingRuleOutbound,
   updateRoutingRuleField,
+  type OptimizerDirectDomain,
 } from "../routingConfig";
 import { RULE_FIELD_COPY, RoutingProtocolField, RoutingTokenField } from "./routingFieldControls";
 import { RoutingOutboundDialog } from "./RoutingOutboundDialog";
@@ -81,6 +85,7 @@ const targetOptions = (config: JsonObject, current: string, currentGroup: boolea
 export const buildRoutingCoreFlowPreview = (
   config: JsonObject,
   dirty: boolean,
+  compact = false,
 ): { nodes: FlowCanvasNode[]; edges: FlowCanvasEdge[] } => {
   const rules = routingRules(config);
   const outbounds = routingOutbounds(config);
@@ -189,7 +194,15 @@ export const buildRoutingCoreFlowPreview = (
     { id: "core-proxy", from: "routing_core", to: "proxy", label: "proxy", state: proxyState },
     { id: "core-block", from: "routing_core", to: "blocked", label: "reject", state: blockState },
   ];
-  return { nodes, edges };
+  if (!compact) return { nodes, edges };
+  const boxes: Record<string, Pick<FlowCanvasNode, "y" | "height">> = {
+    apps: { y: 120, height: 84 },
+    routing_core: { y: 112, height: 100 },
+    direct: { y: 12, height: 88 },
+    proxy: { y: 118, height: 88 },
+    blocked: { y: 224, height: 88 },
+  };
+  return { nodes: nodes.map((node) => ({ ...node, ...boxes[node.id] })), edges };
 };
 
 const RuleFields = ({
@@ -289,6 +302,8 @@ export interface RoutingCoreVisualEditorProps {
   config: JsonObject;
   dirty: boolean;
   disabled?: boolean;
+  optimizerDirectDomains?: readonly OptimizerDirectDomain[];
+  loadOptimizerDirectDomains?: () => Promise<readonly OptimizerDirectDomain[]>;
   onChange: (next: JsonObject) => void;
   onOpenConnection?: () => void;
   onOpenDns?: () => void;
@@ -298,6 +313,8 @@ export const RoutingCoreVisualEditor = ({
   config,
   dirty,
   disabled = false,
+  optimizerDirectDomains = [],
+  loadOptimizerDirectDomains,
   onChange,
   onOpenConnection,
   onOpenDns,
@@ -305,7 +322,9 @@ export const RoutingCoreVisualEditor = ({
   const baseId = useId();
   const outbounds = routingOutbounds(config);
   const rules = routingRules(config);
-  const preview = buildRoutingCoreFlowPreview(config, dirty);
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
+  const preview = buildRoutingCoreFlowPreview(config, dirty, compact);
   const final = routingFinalTarget(config);
   const finalGroup = Boolean(routingFinalBalancer(config));
   const draftIssues = validateRoutingConfigDraft(config);
@@ -337,19 +356,24 @@ export const RoutingCoreVisualEditor = ({
     setOutboundDialogIndex(index);
     setOutboundDialogOpen(true);
   };
-  const applyDefaultReset = () => {
-    onChange(resetRoutingToDefault(config));
+  const applyDefaultReset = async () => {
+    const domains = loadOptimizerDirectDomains ? await loadOptimizerDirectDomains() : optimizerDirectDomains;
+    onChange(resetRoutingToDefault(config, domains));
     notify(
-      "Default reset updated the draft: a proxy outbound is now the final fallback; existing outbounds, custom rules and bypass rules were kept. Press Apply to activate.",
+      "Default reset updated the draft: a proxy outbound is now the final fallback; existing outbounds, custom rules, bypass rules and Optimizer direct domains were kept. Press Apply to activate.",
     );
   };
-  const applyFullReset = () => {
+  const applyFullReset = async () => {
     setConfirmFullReset(false);
-    onChange(createEmptyRoutingConfig());
+    const domains = loadOptimizerDirectDomains ? await loadOptimizerDirectDomains() : optimizerDirectDomains;
+    onChange(addOptimizerDirectRules(createEmptyRoutingConfig(), domains));
     notify(
-      "Full reset replaced the routing document with an empty default; all custom outbounds, rules and bypass rules were removed. Press Apply to activate.",
+      "Full reset replaced the routing document with an empty default; all custom outbounds, rules and bypass rules were removed and separately saved Optimizer direct domains were added back. Press Apply to activate.",
     );
   };
+  const optimizerDomainLabel = optimizerDirectDomains
+    .map((domain) => domain.host + (domain.subdomains ? " + *." + domain.host : ""))
+    .join(", ");
   const warningTitle =
     !proxyHealth.hasProxyOutbound && proxyHealth.finalIsDirect
       ? "No proxy outbound and the final fallback is direct"
@@ -364,13 +388,28 @@ export const RoutingCoreVisualEditor = ({
         : "Unmatched traffic bypasses the tunnel because the final fallback is direct. Choose a proxy outbound as the fallback or use Reset to default.";
   return (
     <div className="routing-core-editor">
-      <p className="ui-field__hint">
-        Visual editor edits the same routing document as Advanced JSON. Rules run top to bottom;
-        the first match wins. Outbounds here are named egress targets for rules. With no outbounds
-        defined, unmatched traffic uses the final fallback (direct by default) — nothing is created
-        automatically. Create the connectable server profile in Profiles and connect it from
-        Connection.
-      </p>
+      {!compact && (
+        <p className="ui-field__hint">
+          Visual editor edits the same routing document as Advanced JSON. Rules run top to bottom;
+          the first match wins. Outbounds here are named egress targets for rules. With no outbounds
+          defined, unmatched traffic uses the final fallback (direct by default) — nothing is created
+          automatically. Create the connectable server profile in Profiles and connect it from
+          Connection.
+        </p>
+      )}
+      {optimizerDirectDomains.length > 0 && (
+        <div className="routing-core-warning" role="note" aria-label="Optimizer direct domains">
+          <div className="routing-core-warning__text">
+            <div className="routing-core-warning__heading">
+              <Badge tone="accent">Optimizer</Badge>
+              <strong>Optimizer controls direct routing for <bdi>{optimizerDomainLabel}</bdi></strong>
+            </div>
+            <p>{compact
+              ? "Removed or changed rules here are restored automatically. Remove the domain in Optimizer → Service routes to return it to normal routing."
+              : "These saved domains stay direct and are restored automatically if their rules are removed or changed in Routing Core. To return a domain to its normal route, remove or disable its direct domain rule in Optimizer → Service routes."}</p>
+          </div>
+        </div>
+      )}
       {proxyHealth.needsAttention && (
         <div className="routing-core-warning" role="status" aria-live="polite">
           <div className="routing-core-warning__text">
@@ -378,34 +417,39 @@ export const RoutingCoreVisualEditor = ({
               <Badge tone="warning">Warning</Badge>
               <strong>{warningTitle}</strong>
             </div>
-            <p>{warningBody}</p>
-            <p className="ui-field__hint">
+            <p>{compact
+              ? proxyHealth.finalIsDirect ? "Unmatched traffic leaves outside the VPN." : "Traffic cannot use a proxy until you add a proxy outbound."
+              : warningBody}</p>
+            {!compact && <p className="ui-field__hint">
               Reset to default keeps your outbounds and rules (including bypass rules such as
               Bypass Iran); Full reset deletes custom configuration.
-            </p>
+            </p>}
           </div>
           <div className="routing-core-warning__actions">
-            <Button size="sm" variant="primary" disabled={disabled} onClick={applyDefaultReset}>
+            <Button size="sm" variant="primary" disabled={disabled} onClick={() => void applyDefaultReset()}>
               Reset to default
             </Button>
-            <Button
+            {!compact && <Button
               size="sm"
               variant="secondary"
               disabled={disabled}
               onClick={() => setConfirmFullReset(true)}
             >
               Full reset…
-            </Button>
+            </Button>}
           </div>
         </div>
       )}
+      <div className="routing-editor-workbench">
       <section className="routing-core-flow" aria-label="Routing flow preview">
         <div className="routing-core-section__header">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3>Routing flow preview</h3>
-            <p className="ui-field__hint">
-              Select a step to inspect its details and actions. This preview shows the routing document.
-            </p>
+            <ContextHelp label="Routing flow preview">
+              <p className="ui-field__hint">
+                Select a step to inspect its details and actions. This preview shows the routing document.
+              </p>
+            </ContextHelp>
           </div>
           <Badge tone={dirty ? "warning" : "success"}>{dirty ? "Unsaved draft" : "Applied document"}</Badge>
         </div>
@@ -414,7 +458,7 @@ export const RoutingCoreVisualEditor = ({
           edges={preview.edges}
           ariaLabel="Routing Core flow preview"
           width={900}
-          height={530}
+          height={compact ? 324 : 530}
           nodeActions={({ id }) => {
             switch (id) {
             case "apps":
@@ -443,16 +487,19 @@ export const RoutingCoreVisualEditor = ({
           }}
         />
       </section>
+      <div className="routing-editor-stack">
       <section className="routing-core-section" id={baseId + "-outbounds"} tabIndex={-1}
         aria-labelledby={baseId + "-outbounds-title"}>
         <div className="routing-core-section__header">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3 id={baseId + "-outbounds-title"}>Outbounds</h3>
-            <p className="ui-field__hint">
-              Named paths rules can select. direct and reject are built-in tags and do not need an
-              entry here. With no outbound defined, no proxy path is created automatically:
-              unmatched traffic follows the final fallback (direct by default).
-            </p>
+            <ContextHelp label="Outbounds">
+              <p className="ui-field__hint">
+                Named paths rules can select. direct and reject are built-in tags and do not need an
+                entry here. With no outbound defined, no proxy path is created automatically:
+                unmatched traffic follows the final fallback (direct by default).
+              </p>
+            </ContextHelp>
           </div>
           <Button
             size="sm"
@@ -466,11 +513,11 @@ export const RoutingCoreVisualEditor = ({
         {outbounds.length === 0 ? (
           <div className="routing-core-empty routing-outbounds-empty">
             <strong>No outbounds defined yet.</strong>
-            <p className="ui-field__hint">
+            {!compact && <p className="ui-field__hint">
               Nothing connects to a proxy automatically. Add an outbound to configure where a
               named proxy path connects, choose its traffic rule or final fallback, then test it
               live before applying.
-            </p>
+            </p>}
             <Button size="sm" variant="secondary" disabled={disabled} onClick={openAddOutbound}>
               Configure the first outbound
             </Button>
@@ -488,11 +535,11 @@ export const RoutingCoreVisualEditor = ({
       <section className="routing-core-section" id={baseId + "-rules"} tabIndex={-1}
         aria-labelledby={baseId + "-rules-title"}>
         <div className="routing-core-section__header">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3 id={baseId + "-rules-title"}>Routing rules</h3>
-            <p className="ui-field__hint">
-              First matching rule wins. Use a rule’s actions to edit, reorder or remove it.
-            </p>
+            <ContextHelp label="Routing rules">
+              <p className="ui-field__hint">First matching rule wins. Use a rule’s actions to edit, reorder or remove it.</p>
+            </ContextHelp>
           </div>
           <Button
             size="sm"
@@ -509,10 +556,10 @@ export const RoutingCoreVisualEditor = ({
           </p>
         ) : (
           <div className="routing-data-table-wrap" role="region" aria-label="Routing rule table" tabIndex={0}>
-            <table className="routing-data-table">
+            <table className="ui-table routing-data-table">
               <caption className="ui-visually-hidden">Routing rules in evaluation order</caption>
               <colgroup><col className="routing-rule-number" /><col /><col /><col className="routing-row-actions" /></colgroup>
-              <thead><tr><th scope="col">Rule</th><th scope="col">Match</th><th scope="col">Path</th><th scope="col">Actions</th></tr></thead>
+              <thead><tr><th scope="col">Rule</th><th scope="col">Match</th><th scope="col">Path</th><th scope="col" className="ui-cell-actions">Actions</th></tr></thead>
               <tbody>{rules.map((rule, index) => {
                 const match = [...ROUTING_RULE_LIST_FIELDS, "network", "protocol"]
                   .flatMap((key) => {
@@ -525,14 +572,15 @@ export const RoutingCoreVisualEditor = ({
                     <th scope="row">#{index + 1}</th>
                     <td>{match ? <TruncatedText text={match} /> : <Badge tone="warning">Matches everything</Badge>}</td>
                     <td><TruncatedText dir="ltr" text={routingRuleTarget(rule) || "Metadata only"} /></td>
-                    <td>
+                    <td className="ui-cell-actions">
                       <ActionPopover rowActions label={`Actions for rule ${index + 1}`}>
-                        <Button size="sm" disabled={disabled} onClick={() => openEditRule(index)}>Edit rule</Button>
+                        <Button size="sm" icon={<Icon name="pencil" size={15} />} disabled={disabled} onClick={() => openEditRule(index)}>Edit rule</Button>
                         <Button size="sm" disabled={disabled || index === 0}
                           onClick={() => onChange(moveRoutingRule(config, index, -1))}>Move up</Button>
                         <Button size="sm" disabled={disabled || index === rules.length - 1}
                           onClick={() => onChange(moveRoutingRule(config, index, 1))}>Move down</Button>
-                        <Button size="sm" variant="danger" disabled={disabled}
+                        <hr className="ui-action-popover__separator" role="separator" />
+                        <Button size="sm" variant="danger" icon={<Icon name="trash" size={15} />} disabled={disabled}
                           onClick={() => onChange(removeRoutingRule(config, index))}>Remove rule</Button>
                       </ActionPopover>
                     </td>
@@ -545,12 +593,14 @@ export const RoutingCoreVisualEditor = ({
       </section>
       <section className="routing-core-section" aria-labelledby={baseId + "-final-title"}>
         <div className="routing-core-section__header">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3 id={baseId + "-final-title"}>Final fallback</h3>
-            <p className="ui-field__hint">
-              Used when no routing rule matches. direct leaves traffic outside the tunnel; reject
-              drops it. A group distributes new connections among its outbounds.
-            </p>
+            <ContextHelp label="Final fallback">
+              <p className="ui-field__hint">
+                Used when no routing rule matches. direct leaves traffic outside the tunnel; reject
+                drops it. A group distributes new connections among its outbounds.
+              </p>
+            </ContextHelp>
           </div>
         </div>
         <div className="routing-core-final">
@@ -560,37 +610,44 @@ export const RoutingCoreVisualEditor = ({
           <Button size="sm" disabled={disabled} onClick={openFinalFallback}>Edit final fallback</Button>
         </div>
       </section>
+      </div>
+      </div>
+      <div className="routing-core-footer-grid">
       <section className="routing-core-section" aria-labelledby={baseId + "-reset-title"}>
         <div className="routing-core-section__header">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3 id={baseId + "-reset-title"}>Reset routing</h3>
-            <p className="ui-field__hint">
-              Reset changes in the toolbar only discards unsaved edits back to the applied
-              document. These two resets change the routing document itself:
-            </p>
+            <ContextHelp label="Reset routing">
+              <p className="ui-field__hint">{compact
+                ? "Reset changes in the toolbar discards unsaved edits. Reset to default keeps your rules and sets a proxy fallback. Full reset removes all custom routing. Apply the draft to activate either reset."
+                : <>Reset changes in the toolbar only discards unsaved edits back to the applied
+                  document. These two resets change the routing document itself:</>}</p>
+            </ContextHelp>
           </div>
         </div>
         <div className="routing-reset-options">
           <article className="routing-reset-option">
             <div>
               <strong>Reset to default</strong>
-              <p className="ui-field__hint">
+              <p className="ui-field__hint">{compact ? "Keeps rules, adds Optimizer direct domains and sets a proxy fallback." : <>
                 Keeps existing outbounds, custom rules and bypass rules (for example Bypass Iran).
+                Reads saved Optimizer direct domains and adds them as direct rules.
                 Adds or selects a proxy outbound, repairs rules that reference a missing outbound
                 and makes that proxy the final fallback so unmatched traffic is proxied.
-              </p>
+              </>}</p>
             </div>
-            <Button size="sm" variant="secondary" disabled={disabled} onClick={applyDefaultReset}>
+            <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void applyDefaultReset()}>
               Reset to default
             </Button>
           </article>
           <article className="routing-reset-option routing-reset-option--danger">
             <div>
               <strong>Full reset</strong>
-              <p className="ui-field__hint">
+              <p className="ui-field__hint">{compact ? "Deletes custom routing and re-adds Optimizer direct domains." : <>
                 Rewrites the entire routing document to an empty default. Every custom outbound,
-                routing rule and bypass rule is deleted. Use this only when you want to start over.
-              </p>
+                routing rule and bypass rule is deleted. Separately saved Optimizer direct domains
+                are added back. Use this only when you want to start over.
+              </>}</p>
             </div>
             <Button
               size="sm"
@@ -605,18 +662,20 @@ export const RoutingCoreVisualEditor = ({
       </section>
       <section className="routing-core-section" aria-labelledby={baseId + "-checks-title"}>
         <div className="routing-core-section__header">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3 id={baseId + "-checks-title"}>Document syntax checks</h3>
-            <p className="ui-field__hint">
-              Local checks update as you edit. Use Validate route for the daemon checker before applying.
-            </p>
+            <ContextHelp label="Document syntax checks">
+              <p className="ui-field__hint">
+                Local checks update as you edit. Use Validate route for the daemon checker before applying.
+              </p>
+            </ContextHelp>
           </div>
           <Badge tone={draftIssues.length === 0 ? "success" : "warning"}>
             {draftIssues.length === 0 ? "clean" : String(draftIssues.length) + " issue(s)"}
           </Badge>
         </div>
         {draftIssues.length === 0 ? (
-          <p className="routing-core-clean" role="status">No local syntax issues found.</p>
+          !compact && <p className="routing-core-clean" role="status">No local syntax issues found.</p>
         ) : (
           <ul className="routing-diagnostics" aria-label="Routing syntax checks">
             {draftIssues.map((issue, index) => (
@@ -631,6 +690,7 @@ export const RoutingCoreVisualEditor = ({
           </ul>
         )}
       </section>
+      </div>
       <RoutingOutboundDialog
         open={outboundDialogOpen}
         config={config}
@@ -672,12 +732,13 @@ export const RoutingCoreVisualEditor = ({
         footer={<DialogActions dismiss={
           <Button onClick={() => setConfirmFullReset(false)}>Cancel</Button>
         } actions={
-          <Button variant="danger" onClick={applyFullReset}>Full reset</Button>
+          <Button variant="danger" onClick={() => void applyFullReset()}>Full reset</Button>
         } />}
       >
         <p>
           This rewrites the whole routing document to an empty default. Every custom outbound,
           routing rule and bypass rule (including Bypass Iran rules if present) is deleted.
+          Separately saved Optimizer direct domains are added back as direct rules.
         </p>
         <p className="ui-field__hint">
           Nothing is applied until you press Apply; until then the toolbar Reset changes can still

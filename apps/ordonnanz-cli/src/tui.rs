@@ -730,6 +730,7 @@ fn execute_command(client: &DaemonClient, command: Command, app: &mut AppState) 
             let request = UpRequest {
                 profile,
                 wait: Some(false),
+                ..UpRequest::default()
             };
             match client.up(&request) {
                 Ok(status) => {
@@ -766,7 +767,10 @@ fn execute_command(client: &DaemonClient, command: Command, app: &mut AppState) 
                 }
             }
         }
-        Command::Disconnect => match client.down(&DownRequest { force: None }) {
+        Command::Disconnect => match client.down(&DownRequest {
+            force: None,
+            reconcile: None,
+        }) {
             Ok(status) => {
                 let state = status.state.clone();
                 app.status = Some(status);

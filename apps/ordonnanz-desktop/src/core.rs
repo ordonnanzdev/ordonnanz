@@ -11,6 +11,7 @@
 //! remembered profile only when `window.auto_reconnect` is enabled and the core was not
 //! kept in the background.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -20,6 +21,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ordonnanz_control::daemon::{StatusResponse, WindowSettings};
+use ordonnanz_control::recovery::HostRecoveryState;
 use ordonnanz_ipc::parent_watch::{DETACH_ACK, DETACH_REQUEST, LEGACY_KEEP};
 use serde::{Deserialize, Serialize};
 
@@ -49,10 +51,13 @@ fn probe_config_fingerprint() -> String {
         .join("\n")
 }
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Grace period for another supervisor's daemon to take the endpoint after a spawn exits.
+const ATTACH_GRACE: Duration = Duration::from_millis(750);
 const TERMINATE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const DETACH_TIMEOUT: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const ORPHAN_CORE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod startup_watch {
     use std::time::{Duration, Instant};
@@ -61,6 +66,7 @@ mod startup_watch {
 
     pub(super) const STARTUP_WATCH_INTERVAL: Duration = Duration::from_secs(2);
     const ROUTES_STUCK_BASE_GRACE: Duration = Duration::from_secs(30);
+    const STAGE_STUCK_BASE_GRACE: Duration = Duration::from_secs(30);
     const ROUTES_BYPASS_PREFIX_GRACE: Duration = Duration::from_secs(2);
     const MAX_WATCHED_BYPASS_PREFIXES: usize = 128;
     const AUTO_RECOVERY_WINDOW: Duration = Duration::from_secs(600);
@@ -95,19 +101,27 @@ mod startup_watch {
             bypass_prefixes: usize,
             now: Instant,
         ) -> Option<String> {
-            if status.state != "starting" || status.startup_stage.as_deref() != Some("routes") {
+            let Some(stage) = status
+                .startup_stage
+                .as_deref()
+                .filter(|stage| !stage.is_empty())
+            else {
+                self.seen = None;
+                return None;
+            };
+            if status.state != "starting" {
                 self.seen = None;
                 return None;
             }
-            let signature = (
-                status.profile.clone(),
-                status.since,
-                status.startup_stage.clone().unwrap_or_default(),
-            );
+            let signature = (status.profile.clone(), status.since, stage.to_string());
             if self.seen.as_ref() != Some(&signature) {
                 self.seen = Some(signature);
                 self.since = now;
-                self.grace = routes_startup_grace(bypass_prefixes);
+                self.grace = if stage == "routes" {
+                    routes_startup_grace(bypass_prefixes)
+                } else {
+                    STAGE_STUCK_BASE_GRACE
+                };
                 return None;
             }
             if now.saturating_duration_since(self.since) < self.grace {
@@ -180,6 +194,18 @@ pub struct CoreSupervisor {
     pid_file: PathBuf,
     reconnect_file: PathBuf,
     state: Mutex<CoreState>,
+    host_recovery: Mutex<HostRecoveryState>,
+    ensure_lock: Mutex<()>,
+}
+
+impl std::fmt::Debug for CoreSupervisor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CoreSupervisor")
+            .field("socket", &self.socket)
+            .field("binary", &self.binary)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CoreSupervisor {
@@ -203,11 +229,44 @@ impl CoreSupervisor {
                 child: None,
                 managed: None,
             }),
+            host_recovery: Mutex::new(HostRecoveryState {
+                status: "idle".to_string(),
+                ..HostRecoveryState::default()
+            }),
+            ensure_lock: Mutex::new(()),
+        }
+    }
+
+    /// Current host core recovery supervisor state.
+    pub fn host_recovery_state(&self) -> HostRecoveryState {
+        self.host_recovery
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_host_recovery(&self, status: &str, stage: Option<&str>, attempts: u32, summary: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        if let Ok(mut state) = self.host_recovery.lock() {
+            *state = HostRecoveryState {
+                status: status.to_string(),
+                stage: stage.map(str::to_string),
+                attempts,
+                summary: Some(summary.to_string()),
+                updated_at: Some(now),
+            };
         }
     }
 
     /// Attach to a running core or spawn the daemon when the socket is unavailable.
     pub fn ensure(&self) -> CoreStart {
+        let _ensure = match self.ensure_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let ready = daemon_ready(&self.socket);
         #[cfg(target_os = "macos")]
         let ready = if !ready && self.read_pid_record().is_some() {
@@ -326,6 +385,26 @@ impl CoreSupervisor {
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    // Another supervisor (for example the background surfaces agent)
+                    // may have won the single-endpoint lock while this child exited.
+                    let attach_deadline = Instant::now() + ATTACH_GRACE;
+                    while Instant::now() < attach_deadline {
+                        if daemon_ready(&self.socket) {
+                            let record = self.read_pid_record();
+                            if let Some(record) = record {
+                                let pid = record.pid;
+                                if let Ok(mut state) = self.state.lock() {
+                                    state.managed = Some(ManagedCore {
+                                        pid,
+                                        binary: PathBuf::from(record.binary),
+                                    });
+                                }
+                                return CoreStart::Attached { pid: Some(pid) };
+                            }
+                            return CoreStart::Attached { pid: None };
+                        }
+                        std::thread::sleep(POLL_INTERVAL);
+                    }
                     return CoreStart::Unavailable(format!(
                         "ordonnanzd exited before the control socket opened ({status})"
                     ));
@@ -347,6 +426,13 @@ impl CoreSupervisor {
                 );
             }
             std::thread::sleep(POLL_INTERVAL);
+        }
+        // Remove older or duplicate daemons for this control endpoint before recording
+        // this child as the single managed core.
+        if let Err(error) = self.stop_other_core_processes(Some(pid)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return CoreStart::Unavailable(error.to_string());
         }
         if let Err(error) = self.write_pid_record(pid, &binary) {
             let _ = child.kill();
@@ -401,6 +487,12 @@ impl CoreSupervisor {
                     std::thread::sleep(POLL_INTERVAL);
                 }
             } else {
+                self.set_host_recovery(
+                    "external",
+                    None,
+                    0,
+                    "The running core is external and was not restarted.",
+                );
                 return Err(
                     "Restart the external core or reopen the app if it was left running in the background, then retry recovery.",
                 );
@@ -410,11 +502,26 @@ impl CoreSupervisor {
         if !daemon_ready(&self.socket) {
             let _ = fs::remove_file(&self.socket);
         }
+        let attempts = self.host_recovery_state().attempts.saturating_add(1);
         match self.ensure() {
             CoreStart::Unavailable(_) => {
+                self.set_host_recovery(
+                    "failed",
+                    None,
+                    attempts,
+                    "Core restart failed. Reopen the app and check network settings.",
+                );
                 Err("Core restart failed. Reopen the app and check network settings.")
             }
-            _ => Ok(()),
+            _ => {
+                self.set_host_recovery(
+                    "restarted",
+                    None,
+                    attempts,
+                    "The host restarted its managed core.",
+                );
+                Ok(())
+            }
         }
     }
 
@@ -457,6 +564,9 @@ impl CoreSupervisor {
                 return Err("The old core did not exit. Retry the core update.");
             }
         }
+        // Close any other daemon still attached to this control endpoint, including
+        // orphaned duplicates left by an earlier update or background agent.
+        self.stop_other_core_processes(None)?;
         if daemon_ready(&self.socket) {
             return Err(
                 "Another core is still answering on the control socket. Close it and retry.",
@@ -468,14 +578,111 @@ impl CoreSupervisor {
         Ok(())
     }
 
+    fn stop_other_core_processes(&self, keep: Option<u32>) -> Result<(), &'static str> {
+        let socket = self.socket.to_string_lossy();
+        let targets = |processes: &[CoreProcess]| -> Vec<(u32, PathBuf)> {
+            processes
+                .iter()
+                .filter(|process| {
+                    Some(process.pid) != keep
+                        && !process.is_update_worker()
+                        && process.references_socket(&socket)
+                })
+                .map(|process| (process.pid, process.binary.clone()))
+                .collect()
+        };
+        let initial = targets(&core_processes());
+        if initial.is_empty() {
+            return Ok(());
+        }
+        for (pid, binary) in initial {
+            terminate_pid(pid, &binary);
+        }
+        let deadline = Instant::now() + TERMINATE_TIMEOUT;
+        loop {
+            if targets(&core_processes()).is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("An older core is still running. Close it and retry.");
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Detect and stop orphaned Ordonnanz core processes left by interrupted updates.
+    ///
+    /// Protects the running desktop, the managed core (or an external core that owns
+    /// this control socket), and live workers whose parent core still exists. Removes
+    /// orphaned update workers and duplicate core daemons or session hosts serving the
+    /// same control socket. Returns the number of processes stopped.
+    pub(crate) fn cleanup_orphaned_core_processes(&self) -> usize {
+        let _ensure = match self.ensure_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let processes = core_processes();
+        if processes.is_empty() {
+            return 0;
+        }
+        let managed_pid = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| {
+                state
+                    .child
+                    .as_ref()
+                    .map(Child::id)
+                    .or_else(|| state.managed.as_ref().map(|core| core.pid))
+            })
+            .or_else(|| self.read_pid_record().map(|record| record.pid));
+        let socket = self.socket.to_string_lossy();
+        let targets = orphan_core_targets(
+            &processes,
+            std::process::id(),
+            managed_pid,
+            daemon_ready(&self.socket),
+            &socket,
+        );
+        let mut stopped = 0;
+        for (pid, binary) in targets {
+            if process_matches(pid, &binary) {
+                terminate_pid(pid, &binary);
+                if !process_matches(pid, &binary) {
+                    stopped += 1;
+                }
+            }
+        }
+        if stopped > 0 {
+            eprintln!("ordonnanz-desktop: stopped {stopped} orphaned core process(es)");
+        }
+        stopped
+    }
+
+    /// Periodically clean up orphaned core processes after updates or background runs.
+    pub fn spawn_core_orphan_cleanup(self: &std::sync::Arc<Self>) {
+        let supervisor = std::sync::Arc::clone(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("ordonnanz-core-orphans".to_string())
+            .spawn(move || {
+                loop {
+                    let _ = supervisor.cleanup_orphaned_core_processes();
+                    std::thread::sleep(ORPHAN_CORE_SWEEP_INTERVAL);
+                }
+            })
+        {
+            eprintln!("ordonnanz-desktop: core orphan cleanup worker failed: {error}");
+        }
+    }
+
     /// Executable path of the bundled sibling core used for new starts.
     pub(crate) fn bundled_binary(&self) -> Option<&Path> {
         self.binary.as_deref()
     }
 
-    /// Watch for a connection attempt that stalls while installing Windows tunnel state and
+    /// Watch for a connection startup stage that stalls past its bounded deadline and
     /// restart the managed core to release its helper connection.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn spawn_startup_watchdog(self: &std::sync::Arc<Self>) {
         let supervisor = std::sync::Arc::clone(self);
         if let Err(error) = std::thread::Builder::new()
@@ -509,14 +716,37 @@ impl CoreSupervisor {
                     else {
                         continue;
                     };
+                    let stage = status
+                        .startup_stage
+                        .clone()
+                        .unwrap_or_else(|| "starting".to_string());
+                    let attempts = supervisor.host_recovery_state().attempts.saturating_add(1);
+                    supervisor.set_host_recovery(
+                        "watching",
+                        Some(&stage),
+                        attempts,
+                        "Connection startup stalled; restarting the managed core.",
+                    );
                     eprintln!(
-                        "ordonnanz-desktop: connection startup stalled in routes for profile `{profile}`; restarting the core automatically"
+                        "ordonnanz-desktop: connection startup stalled in {stage} for profile `{profile}`; restarting the core automatically"
                     );
                     if let Err(error) = supervisor.restart_for_recovery() {
+                        supervisor.set_host_recovery(
+                            "failed",
+                            Some(&stage),
+                            attempts,
+                            "Automatic core restart failed.",
+                        );
                         eprintln!("ordonnanz-desktop: automatic core restart failed: {error}");
                         continue;
                     }
                     if let Err(error) = bridge.up(Some(profile)) {
+                        supervisor.set_host_recovery(
+                            "failed",
+                            Some(&stage),
+                            attempts,
+                            "Automatic reconnect after core restart failed.",
+                        );
                         eprintln!(
                             "ordonnanz-desktop: automatic reconnect after core restart failed: {}",
                             error.message
@@ -915,18 +1145,713 @@ fn daemon_binary_from_sibling() -> Option<PathBuf> {
 // Only use a sibling that matches the exact installed daemon, including its signature.
 #[cfg(any(windows, test))]
 fn verified_session_host(binary: &Path) -> Option<PathBuf> {
+    use std::fmt::Write as _;
+
     use sha2::{Digest as _, Sha256};
 
     let bytes = fs::read(binary).ok()?;
-    let hash: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let digest = Sha256::digest(&bytes);
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hash, "{byte:02x}");
+    }
     let host = binary.with_file_name(format!("ordonnanz-session-{hash}.exe"));
-    if !host.symlink_metadata().ok()?.is_file() || fs::read(&host).ok()? != bytes {
+    let metadata = host.symlink_metadata().ok()?;
+    if !metadata.is_file() || metadata.len() != bytes.len() as u64 {
         return None;
     }
+    let mut file = fs::File::open(&host).ok()?;
+    let mut chunk = [0_u8; 64 * 1024];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let want = (bytes.len() - offset).min(chunk.len());
+        file.read_exact(&mut chunk[..want]).ok()?;
+        if chunk[..want] != bytes[offset..offset + want] {
+            return None;
+        }
+        offset += want;
+    }
     Some(host)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CoreProcess {
+    pid: u32,
+    ppid: u32,
+    binary: PathBuf,
+    command_line: String,
+}
+
+impl CoreProcess {
+    fn is_update_worker(&self) -> bool {
+        command_tokens(&self.command_line)
+            .iter()
+            .skip(1)
+            .any(|token| token.eq_ignore_ascii_case("update-worker"))
+    }
+
+    fn references_socket(&self, socket: &str) -> bool {
+        command_references_socket(&self.command_line, socket)
+    }
+}
+
+fn command_tokens(command_line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    for character in command_line.chars() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            Some(_) => current.push(character),
+            None if character == '"' || character == '\'' => quote = Some(character),
+            None if character.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn command_references_socket(command_line: &str, socket: &str) -> bool {
+    let tokens = command_tokens(command_line);
+    let same = |value: &str| {
+        if cfg!(windows) {
+            value.eq_ignore_ascii_case(socket)
+        } else {
+            value == socket
+        }
+    };
+    for (index, token) in tokens.iter().enumerate() {
+        if token.eq_ignore_ascii_case("--socket")
+            && tokens.get(index + 1).is_some_and(|value| same(value))
+        {
+            return true;
+        }
+        if let Some((flag, value)) = token.split_once('=') {
+            if flag.eq_ignore_ascii_case("--socket") && same(value) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_ordonnanz_core_binary(path: &str) -> bool {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = file.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == DAEMON_NAME {
+        return true;
+    }
+    let Some(hash) = stem.strip_prefix("ordonnanz-session-") else {
+        return false;
+    };
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(all(unix, test))]
+fn args_reference_socket(args: &str, socket: &str) -> bool {
+    command_references_socket(args, socket)
+}
+
+#[cfg(unix)]
+fn unix_ps_core_processes() -> Vec<CoreProcess> {
+    let Ok(output) = Command::new("ps")
+        .args(["-axww", "-o", "pid=,ppid=,args="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_unix_ps_processes(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(unix)]
+fn parse_unix_ps_processes(text: &str) -> Vec<CoreProcess> {
+    let mut processes = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.trim_start().splitn(3, char::is_whitespace);
+        let Some(pid) = parts
+            .next()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Some(ppid) = parts
+            .next()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let command_line = parts.next().unwrap_or_default().trim();
+        let Some(binary) = command_tokens(command_line).into_iter().next() else {
+            continue;
+        };
+        if !is_ordonnanz_core_binary(&binary) {
+            continue;
+        }
+        processes.push(CoreProcess {
+            pid,
+            ppid,
+            binary: PathBuf::from(binary),
+            command_line: command_line.to_string(),
+        });
+    }
+    processes
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn split_nul_args(bytes: &[u8]) -> Vec<String> {
+    let mut args: Vec<&[u8]> = bytes.split(|byte| *byte == 0).collect();
+    while args.last().is_some_and(|arg| arg.is_empty()) {
+        args.pop();
+    }
+    args.into_iter()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn unix_core_process(pid: u32, ppid: u32, binary: &str, args: &[String]) -> Option<CoreProcess> {
+    let binary = binary.trim();
+    if binary.is_empty() || !is_ordonnanz_core_binary(binary) {
+        return None;
+    }
+    let command_line = if args.is_empty() {
+        binary.to_string()
+    } else {
+        args.join(" ")
+    };
+    Some(CoreProcess {
+        pid,
+        ppid,
+        binary: PathBuf::from(binary),
+        command_line,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_process(pid: u32, ppid: u32, cmdline: &[u8]) -> Option<CoreProcess> {
+    let args = split_nul_args(cmdline);
+    let binary = args.first()?;
+    unix_core_process(pid, ppid, binary, &args)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_process_ppid(stat: &str) -> Option<u32> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_core_processes() -> Option<Vec<CoreProcess>> {
+    let entries = fs::read_dir("/proc").ok()?;
+    let mut processes = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args = split_nul_args(&cmdline);
+        let Some(binary) = args.first() else {
+            continue;
+        };
+        if !is_ordonnanz_core_binary(binary) {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(ppid) = parse_linux_process_ppid(&stat) else {
+            continue;
+        };
+        if let Some(process) = parse_linux_process(pid, ppid, &cmdline) {
+            processes.push(process);
+        }
+    }
+    Some(processes)
+}
+
+#[cfg(target_os = "linux")]
+fn process_image_path(pid: u32) -> Option<PathBuf> {
+    linux_process_image_path(pid)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_process_image_path(pid: u32) -> Option<PathBuf> {
+    let path = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let text = path.to_string_lossy();
+    let cleaned = text.strip_suffix(" (deleted)").unwrap_or(&text);
+    Some(PathBuf::from(cleaned))
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn proc_listallpids(
+        buffer: *mut std::ffi::c_void,
+        buffersize: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+    fn proc_pidpath(
+        pid: std::ffi::c_int,
+        buffer: *mut std::ffi::c_void,
+        buffersize: u32,
+    ) -> std::ffi::c_int;
+    fn proc_pidinfo(
+        pid: std::ffi::c_int,
+        flavor: std::ffi::c_int,
+        arg: u64,
+        buffer: *mut std::ffi::c_void,
+        buffersize: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_PROC_PIDTBSDINFO: std::ffi::c_int = 3;
+#[cfg(target_os = "macos")]
+const MACOS_KERN_PROCARGS2: std::ffi::c_int = 49;
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_procargs(buffer: &[u8]) -> Option<Vec<String>> {
+    if buffer.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buffer[..4].try_into().ok()?) as usize;
+    if argc == 0 || argc > 4096 {
+        return None;
+    }
+    let mut cursor = 4;
+    let end = buffer[cursor..].iter().position(|byte| *byte == 0)? + cursor;
+    cursor = end + 1;
+    while cursor < buffer.len() && buffer[cursor] == 0 {
+        cursor += 1;
+    }
+    let mut args = Vec::with_capacity(argc.min(64));
+    for _ in 0..argc {
+        if cursor >= buffer.len() {
+            return None;
+        }
+        let end = buffer[cursor..].iter().position(|byte| *byte == 0)? + cursor;
+        args.push(String::from_utf8_lossy(&buffer[cursor..end]).into_owned());
+        cursor = end + 1;
+    }
+    Some(args)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_all_pids() -> Option<Vec<u32>> {
+    // SAFETY: proc_listallpids with a null buffer queries the current pid count.
+    let needed = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut capacity = (needed as usize).saturating_add(64);
+    for _ in 0..4 {
+        let mut pids = vec![0_i32; capacity];
+        // SAFETY: pids is writable for capacity entries and capacity*4 bytes.
+        let count = unsafe {
+            proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                (capacity * std::mem::size_of::<i32>()) as std::ffi::c_int,
+            )
+        };
+        if count <= 0 {
+            return None;
+        }
+        let count = count as usize;
+        if count < capacity {
+            return Some(
+                pids.into_iter()
+                    .take(count)
+                    .filter(|pid| *pid > 0)
+                    .map(|pid| pid as u32)
+                    .collect(),
+            );
+        }
+        capacity = capacity.saturating_mul(2).min(1_000_000);
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn process_image_path(pid: u32) -> Option<PathBuf> {
+    macos_process_image_path(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_image_path(pid: u32) -> Option<PathBuf> {
+    let mut buffer = [0_u8; 4096];
+    let pid = std::ffi::c_int::try_from(pid).ok()?;
+    // SAFETY: buffer is writable for its full length and proc_pidpath NUL-terminates
+    // the executable path on success.
+    let length = unsafe { proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if length <= 0 {
+        return None;
+    }
+    let bytes = &buffer[..(length as usize).min(buffer.len())];
+    Some(PathBuf::from(String::from_utf8_lossy(bytes).into_owned()))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn process_image_path(pid: u32) -> Option<PathBuf> {
+    let output = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let actual = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!actual.is_empty()).then(|| PathBuf::from(actual))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_ppid(pid: u32) -> Option<u32> {
+    let pid = std::ffi::c_int::try_from(pid).ok()?;
+    // 512 bytes covers sizeof(struct proc_bsdinfo); only pbi_ppid at offset 16 is read.
+    let mut buffer = [0_u64; 64];
+    // SAFETY: buffer is aligned and writable for 512 bytes; PROC_PIDTBSDINFO writes a
+    // proc_bsdinfo prefix.
+    let written = unsafe {
+        proc_pidinfo(
+            pid,
+            MACOS_PROC_PIDTBSDINFO,
+            0,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * std::mem::size_of::<u64>()) as std::ffi::c_int,
+        )
+    };
+    if written < 20 {
+        return None;
+    }
+    // SAFETY: proc_pidinfo wrote at least 20 bytes into the aligned buffer.
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), 20) };
+    Some(u32::from_ne_bytes(bytes[16..20].try_into().ok()?))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_args(pid: u32) -> Option<Vec<String>> {
+    let pid = std::ffi::c_int::try_from(pid).ok()?;
+    let mut mib = [1, MACOS_KERN_PROCARGS2, pid];
+    let mut size = 0_usize;
+    // SAFETY: mib is a valid KERN_PROCARGS2 name; null oldp queries the buffer length.
+    let query = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as _,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if query != 0 || !(4..=1024 * 1024).contains(&size) {
+        return None;
+    }
+    let mut buffer = vec![0_u8; size];
+    // SAFETY: buffer is writable for size bytes and mib names KERN_PROCARGS2 for pid.
+    let read = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as _,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    buffer.truncate(size.min(buffer.len()));
+    parse_macos_procargs(&buffer)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_core_processes() -> Option<Vec<CoreProcess>> {
+    let pids = macos_all_pids()?;
+    let mut processes = Vec::new();
+    for pid in pids {
+        let Some(executable) = process_image_path(pid) else {
+            continue;
+        };
+        let executable = executable.to_string_lossy();
+        if !is_ordonnanz_core_binary(&executable) {
+            continue;
+        }
+        let Some(ppid) = macos_process_ppid(pid) else {
+            continue;
+        };
+        let args = macos_process_args(pid).unwrap_or_default();
+        if let Some(process) = unix_core_process(pid, ppid, &executable, &args) {
+            processes.push(process);
+        }
+    }
+    Some(processes)
+}
+
+#[cfg(any(windows, test))]
+fn windows_core_process(
+    pid: u32,
+    ppid: u32,
+    executable: &str,
+    command_line: Option<&str>,
+) -> Option<CoreProcess> {
+    let executable = executable.trim();
+    if executable.is_empty() || !is_ordonnanz_core_binary(executable) {
+        return None;
+    }
+    let command_line = command_line
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(executable)
+        .to_string();
+    Some(CoreProcess {
+        pid,
+        ppid,
+        binary: PathBuf::from(executable),
+        command_line,
+    })
+}
+
+#[cfg(windows)]
+fn utf16_nul_terminated(units: &[u16]) -> String {
+    let length = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..length])
+}
+
+#[cfg(windows)]
+fn windows_process_image_path(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    use windows::core::PWSTR;
+
+    let mut buffer = vec![0_u16; 32_768];
+    let mut length = buffer.len() as u32;
+    // SAFETY: process is a live handle and buffer is writable for `length` UTF-16 units.
+    unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .ok()?;
+    Some(String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+#[cfg(windows)]
+fn query_windows_command_line(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows::Win32::Foundation::UNICODE_STRING;
+
+    const MAX_COMMAND_LINE_BYTES: u32 = 128 * 1024;
+    let mut needed = 0_u32;
+    // SAFETY: process is a live handle; a null buffer asks for the required byte length.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            ProcessCommandLineInformation,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if status.0 >= 0 || needed == 0 || needed > MAX_COMMAND_LINE_BYTES {
+        return None;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buffer = vec![0_usize; words];
+    let mut written = 0_u32;
+    // SAFETY: process is live and buffer is writable for `needed` bytes.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            ProcessCommandLineInformation,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut written,
+        )
+    };
+    if status.0 < 0 || (written as usize) < std::mem::size_of::<UNICODE_STRING>() {
+        return None;
+    }
+    // SAFETY: the kernel wrote a UNICODE_STRING at the aligned start of the buffer.
+    let unicode = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<UNICODE_STRING>()) };
+    let length = unicode.Length as usize;
+    if length == 0 || length % 2 != 0 || unicode.Buffer.0.is_null() {
+        return None;
+    }
+    let base = buffer.as_ptr() as usize;
+    let end = base.checked_add(buffer.len().checked_mul(std::mem::size_of::<usize>())?)?;
+    let start = unicode.Buffer.0 as usize;
+    if start < base || start.checked_add(length)? > end {
+        return None;
+    }
+    // SAFETY: the validated range lies inside the live buffer and holds UTF-16 code units.
+    let units = unsafe { std::slice::from_raw_parts(unicode.Buffer.0, length / 2) };
+    Some(String::from_utf16_lossy(units))
+}
+
+#[cfg(windows)]
+fn windows_process_entry(pid: u32, ppid: u32, exe_name: &str) -> Option<CoreProcess> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: OpenProcess has no pointer preconditions and returns an error on failure.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let executable = windows_process_image_path(process).unwrap_or_else(|| exe_name.to_string());
+    let command_line = query_windows_command_line(process);
+    // SAFETY: process is the live handle returned above and is closed exactly once here.
+    let _ = unsafe { CloseHandle(process) };
+    windows_core_process(pid, ppid, &executable, command_line.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn core_processes() -> Vec<CoreProcess> {
+    linux_core_processes().unwrap_or_else(unix_ps_core_processes)
+}
+
+#[cfg(target_os = "macos")]
+fn core_processes() -> Vec<CoreProcess> {
+    macos_core_processes().unwrap_or_else(unix_ps_core_processes)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn core_processes() -> Vec<CoreProcess> {
+    unix_ps_core_processes()
+}
+
+#[cfg(windows)]
+fn core_processes() -> Vec<CoreProcess> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: CreateToolhelp32Snapshot has no pointer preconditions; the returned handle is
+    // checked and closed below.
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..PROCESSENTRY32W::default()
+    };
+    // SAFETY: entry is a valid initialized PROCESSENTRY32W and snapshot is a live handle.
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    let mut processes = Vec::new();
+    while has_entry {
+        let executable = utf16_nul_terminated(&entry.szExeFile);
+        if is_ordonnanz_core_binary(&executable) {
+            if let Some(process) =
+                windows_process_entry(entry.th32ProcessID, entry.th32ParentProcessID, &executable)
+            {
+                processes.push(process);
+            }
+        }
+        // SAFETY: Process32NextW reuses the valid entry buffer and live snapshot handle.
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    // SAFETY: snapshot is the live handle returned above and is no longer used.
+    let _ = unsafe { CloseHandle(snapshot) };
+    processes
+}
+
+#[cfg(not(any(unix, windows)))]
+fn core_processes() -> Vec<CoreProcess> {
+    Vec::new()
+}
+
+fn orphan_core_targets(
+    processes: &[CoreProcess],
+    own_pid: u32,
+    managed_pid: Option<u32>,
+    socket_ready: bool,
+    socket: &str,
+) -> Vec<(u32, PathBuf)> {
+    let by_pid: BTreeMap<u32, &CoreProcess> = processes
+        .iter()
+        .map(|process| (process.pid, process))
+        .collect();
+    let same_socket: Vec<&CoreProcess> = processes
+        .iter()
+        .filter(|process| !process.is_update_worker() && process.references_socket(socket))
+        .collect();
+    let managed_present =
+        managed_pid.is_some_and(|pid| processes.iter().any(|process| process.pid == pid));
+    let mut protected = BTreeSet::new();
+    protected.insert(own_pid);
+    if managed_present {
+        if let Some(pid) = managed_pid {
+            protected.insert(pid);
+        }
+    } else if socket_ready {
+        protected.extend(same_socket.iter().map(|process| process.pid));
+    }
+    let mut targets = Vec::new();
+    for process in processes {
+        if protected.contains(&process.pid) {
+            continue;
+        }
+        if process.is_update_worker() {
+            let parent_alive = process.ppid != 0
+                && process.ppid != process.pid
+                && by_pid
+                    .get(&process.ppid)
+                    .is_some_and(|parent| !parent.is_update_worker());
+            if !parent_alive {
+                targets.push((process.pid, process.binary.clone()));
+            }
+        } else if process.references_socket(socket) {
+            targets.push((process.pid, process.binary.clone()));
+        }
+    }
+    targets
+}
+
+#[cfg(all(unix, test))]
+fn daemon_pids_for_socket(socket: &Path) -> Vec<u32> {
+    let socket = socket.to_string_lossy();
+    let own = std::process::id();
+    core_processes()
+        .into_iter()
+        .filter(|process| {
+            process.pid != own && !process.is_update_worker() && process.references_socket(&socket)
+        })
+        .map(|process| process.pid)
+        .collect()
 }
 
 fn daemon_ready(socket: &Path) -> bool {
@@ -939,76 +1864,134 @@ fn process_matches(pid: u32, binary: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let filter = format!("PID eq {pid}");
-        let mut command = Command::new("tasklist.exe");
-        ordonnanz_platform::windows::hide_console_window(&mut command);
-        let Ok(output) = command.args(["/FI", &filter, "/FO", "CSV", "/NH"]).output() else {
-            return false;
-        };
-        if !output.status.success() {
-            return false;
-        }
-        let expected = binary
-            .file_name()
-            .and_then(OsStr::to_str)
-            .unwrap_or(DAEMON_NAME);
-        let text = String::from_utf8_lossy(&output.stdout);
-        let Some(line) = text.lines().find(|line| !line.trim().is_empty()) else {
-            return false;
-        };
-        let actual = line
-            .split(',')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .trim_matches('"');
-        actual.eq_ignore_ascii_case(expected)
-    }
-    #[cfg(not(windows))]
-    {
-        let Ok(output) = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "comm="])
-            .output()
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+        // SAFETY: OpenProcess has no pointer preconditions and returns an error on failure.
+        let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
         else {
             return false;
         };
-        if !output.status.success() {
+        let actual = windows_process_image_path(process);
+        // SAFETY: process is the live handle returned above and is closed exactly once here.
+        let _ = unsafe { CloseHandle(process) };
+        let Some(actual) = actual else {
             return false;
-        }
-        let actual = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if actual.is_empty() {
-            return false;
-        }
+        };
         let expected = binary
             .file_name()
             .and_then(OsStr::to_str)
             .unwrap_or(DAEMON_NAME);
-        Path::new(&actual).file_name().and_then(OsStr::to_str) == Some(expected)
+        actual
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
     }
+    #[cfg(unix)]
+    {
+        let expected = binary
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or(DAEMON_NAME);
+        process_image_path(pid)
+            .and_then(|path| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .map(|name| name == expected)
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, binary);
+        false
+    }
+}
+
+#[cfg(windows)]
+fn windows_process_tree(root: u32) -> Vec<u32> {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut order = vec![root];
+    // SAFETY: CreateToolhelp32Snapshot has no pointer preconditions; the handle is checked.
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return order;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..PROCESSENTRY32W::default()
+    };
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    // SAFETY: entry is a valid initialized PROCESSENTRY32W and snapshot is a live handle.
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while has_entry {
+        children
+            .entry(entry.th32ParentProcessID)
+            .or_default()
+            .push(entry.th32ProcessID);
+        // SAFETY: Process32NextW reuses the valid entry buffer and live snapshot handle.
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    // SAFETY: snapshot is the live handle returned above and is no longer used.
+    let _ = unsafe { CloseHandle(snapshot) };
+
+    let mut visited = BTreeSet::from([root]);
+    let mut queue = VecDeque::from([root]);
+    while let Some(parent) = queue.pop_front() {
+        if let Some(next) = children.get(&parent) {
+            for &child in next {
+                if child != 0 && visited.insert(child) {
+                    order.push(child);
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    order
 }
 
 fn signal_pid(pid: u32, signal: &str) {
     #[cfg(windows)]
     {
-        let mut command = Command::new("taskkill.exe");
-        ordonnanz_platform::windows::hide_console_window(&mut command);
-        let _ = command
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
         let _ = signal;
+        let own_pid = std::process::id();
+        for target in windows_process_tree(pid) {
+            if target == 0 || target == 4 || target == own_pid {
+                continue;
+            }
+            // SAFETY: OpenProcess has no pointer preconditions and returns an error on failure.
+            let Ok(process) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, target) }) else {
+                continue;
+            };
+            // SAFETY: process is a live handle with PROCESS_TERMINATE access.
+            let _ = unsafe { TerminateProcess(process, 1) };
+            // SAFETY: process is the live handle returned above and is closed exactly once.
+            let _ = unsafe { CloseHandle(process) };
+        }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .arg(signal)
-            .arg(pid.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let signal = match signal {
+            "-KILL" | "KILL" => libc::SIGKILL,
+            "-TERM" | "TERM" => libc::SIGTERM,
+            _ => libc::SIGTERM,
+        };
+        // SAFETY: kill with a positive process id and a valid signal has no pointer
+        // preconditions; errors are ignored like the previous command-line helper.
+        let _ = unsafe { libc::kill(pid as i32, signal) };
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, signal);
     }
 }
 
@@ -1098,6 +2081,71 @@ mod unix_tests {
             .trim()
             .parse::<u32>()
             .expect("sleeper pid")
+    }
+
+    #[test]
+    fn native_nul_command_lines_detect_core_processes_and_workers() {
+        let hash = "d".repeat(64);
+        let session =
+            format!("/Applications/ordonnanz.app/Contents/MacOS/ordonnanz-session-{hash}");
+        let mut cmdline = session.as_bytes().to_vec();
+        for arg in ["serve", "--socket", "/tmp/control.sock"] {
+            cmdline.push(0);
+            cmdline.extend_from_slice(arg.as_bytes());
+        }
+        cmdline.push(0);
+        let process = parse_linux_process(77, 1, &cmdline).expect("session host");
+        assert_eq!(process.binary, PathBuf::from(&session));
+        assert!(process.references_socket("/tmp/control.sock"));
+        assert!(!process.is_update_worker());
+        let worker = parse_linux_process(78, 77, b"/usr/bin/ordonnanzd\0update-worker\0\0")
+            .expect("update worker");
+        assert!(worker.is_update_worker());
+        assert!(parse_linux_process(79, 1, b"/usr/bin/other\0serve\0").is_none());
+        assert_eq!(
+            parse_linux_process_ppid("123 (ordonnanzd) S 45 1 2 3"),
+            Some(45)
+        );
+    }
+
+    #[test]
+    fn macos_procargs_parser_reads_argv_and_ignores_environment() {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&3_i32.to_ne_bytes());
+        buffer.extend_from_slice(b"/Applications/ordonnanz.app/Contents/MacOS/ordonnanzd\0\0");
+        buffer.extend_from_slice(b"/Applications/ordonnanz.app/Contents/MacOS/ordonnanzd\0");
+        buffer.extend_from_slice(b"--socket\0/tmp/control.sock\0HOME=/tmp\0");
+        let args = parse_macos_procargs(&buffer).expect("argv");
+        assert_eq!(
+            args,
+            vec![
+                "/Applications/ordonnanz.app/Contents/MacOS/ordonnanzd",
+                "--socket",
+                "/tmp/control.sock"
+            ]
+        );
+        assert!(parse_macos_procargs(b"\0\0").is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_process_lookup_matches_the_running_test_process() {
+        let exe = std::env::current_exe().expect("current exe");
+        assert!(process_matches(std::process::id(), &exe));
+        assert!(macos_all_pids().is_some_and(|pids| !pids.is_empty()));
+        assert!(macos_process_args(std::process::id()).is_some_and(|args| !args.is_empty()));
+        assert!(macos_process_image_path(std::process::id()).is_some());
+        let _ = core_processes();
+    }
+
+    #[test]
+    fn linux_proc_helpers_fail_softly_off_linux() {
+        #[cfg(not(target_os = "linux"))]
+        assert!(linux_core_processes().is_none());
+        #[cfg(not(target_os = "linux"))]
+        assert!(linux_process_image_path(std::process::id()).is_none());
+        #[cfg(target_os = "linux")]
+        let _ = (linux_core_processes, linux_process_image_path);
     }
 
     #[test]
@@ -1470,6 +2518,180 @@ mod unix_tests {
     }
 
     #[test]
+    fn args_match_only_the_configured_socket() {
+        assert!(args_reference_socket(
+            "/Applications/app/Contents/MacOS/ordonnanzd serve --socket /tmp/core.sock --watch-stdin",
+            "/tmp/core.sock"
+        ));
+        assert!(args_reference_socket(
+            "--socket=/tmp/core.sock",
+            "/tmp/core.sock"
+        ));
+        assert!(!args_reference_socket(
+            "--socket /tmp/core.sock.old",
+            "/tmp/core.sock"
+        ));
+        assert!(!args_reference_socket(
+            "--socket /tmp/other.sock",
+            "/tmp/core.sock"
+        ));
+        assert!(command_references_socket(
+            r#""C:\Program Files\Ordonnanz\ordonnanzd.exe" serve --socket "C:\Users\A B\agent.sock""#,
+            r"C:\Users\A B\agent.sock"
+        ));
+    }
+
+    fn core_process(pid: u32, ppid: u32, binary: &str, command_line: String) -> CoreProcess {
+        CoreProcess {
+            pid,
+            ppid,
+            binary: PathBuf::from(binary),
+            command_line,
+        }
+    }
+
+    #[test]
+    fn orphan_cleanup_targets_orphan_workers_and_duplicate_session_hosts() {
+        let socket = r"\\.\pipe\ordonnanz";
+        let hash = "a".repeat(64);
+        let session = format!(r"C:\Program Files\Ordonnanz\ordonnanz-session-{hash}.exe");
+        let daemon = r"C:\Program Files\Ordonnanz\ordonnanzd.exe";
+        let processes = vec![
+            core_process(
+                10,
+                1,
+                session.as_str(),
+                format!(r#""{session}" serve --socket "{socket}" --watch-stdin"#),
+            ),
+            core_process(11, 10, daemon, format!(r#""{daemon}" update-worker"#)),
+            core_process(
+                20,
+                1,
+                session.as_str(),
+                format!(r#""{session}" serve --socket "{socket}" --watch-stdin"#),
+            ),
+            core_process(21, 1, daemon, format!(r#""{daemon}" update-worker"#)),
+            core_process(
+                30,
+                1,
+                daemon,
+                format!(r#""{daemon}" serve --socket "C:\other\control.sock""#),
+            ),
+            core_process(40, 1, daemon, format!(r#""{daemon}" --version"#)),
+        ];
+        let targets = orphan_core_targets(&processes, 999, Some(10), true, socket);
+        let pids: Vec<u32> = targets.iter().map(|(pid, _)| *pid).collect();
+        assert_eq!(pids, vec![20, 21], "{targets:?}");
+
+        let external = orphan_core_targets(&processes, 999, None, true, socket);
+        let pids: Vec<u32> = external.iter().map(|(pid, _)| *pid).collect();
+        assert_eq!(pids, vec![21], "{external:?}");
+    }
+
+    #[test]
+    fn recognizes_windows_session_hosts_and_update_workers() {
+        let hash = "b".repeat(64);
+        let session = format!(r"C:\Program Files\Ordonnanz\ordonnanz-session-{hash}.exe");
+        let daemon = r"C:\Program Files\Ordonnanz\ordonnanzd.exe";
+        let session_process = windows_core_process(
+            100,
+            1,
+            &session,
+            Some(&format!(
+                r#""{session}" serve --socket "\\.\pipe\ordonnanz""#
+            )),
+        )
+        .expect("session host");
+        assert!(session_process.references_socket(r"\\.\pipe\ordonnanz"));
+        assert!(!session_process.is_update_worker());
+        let update_worker = windows_core_process(
+            101,
+            100,
+            daemon,
+            Some(&format!(r#""{daemon}" update-worker"#)),
+        )
+        .expect("update worker");
+        assert!(update_worker.is_update_worker());
+        assert!(
+            windows_core_process(102, 1, r"C:\Tools\other.exe", None).is_none(),
+            "unrelated processes stay ignored"
+        );
+        let fallback = windows_core_process(103, 1, daemon, None).expect("daemon fallback");
+        assert_eq!(fallback.command_line, daemon);
+    }
+
+    #[test]
+    fn update_stop_closes_duplicate_session_host_for_the_same_socket() {
+        let (directory, socket) = temp_socket("session-dup");
+        let hash = "c".repeat(64);
+        let fake = directory.join(format!("ordonnanz-session-{hash}"));
+        let source = ["/usr/bin/yes", "/bin/yes"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .expect("yes binary");
+        fs::copy(source, &fake).expect("copy fake session host");
+        let mut fake_child = Command::new(&fake)
+            .arg("serve")
+            .arg("--socket")
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fake session host");
+        let fake_pid = fake_child.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !daemon_pids_for_socket(&socket).contains(&fake_pid) {
+            assert!(
+                Instant::now() < deadline,
+                "fake session host was not visible to ps"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let supervisor = CoreSupervisor::new(socket.clone(), None);
+        supervisor
+            .stop_managed_core_for_update()
+            .expect("duplicate session host stopped");
+        assert!(daemon_pids_for_socket(&socket).is_empty());
+        let _ = fake_child.wait();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn update_stop_closes_duplicate_daemons_for_the_same_socket() {
+        let (directory, socket) = temp_socket("dup");
+        let fake = directory.join("ordonnanzd");
+        let source = ["/usr/bin/yes", "/bin/yes"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .expect("yes binary");
+        fs::copy(source, &fake).expect("copy fake daemon");
+        let mut fake_child = Command::new(&fake)
+            .arg("serve")
+            .arg("--socket")
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fake daemon");
+        let fake_pid = fake_child.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !daemon_pids_for_socket(&socket).contains(&fake_pid) {
+            assert!(
+                Instant::now() < deadline,
+                "fake daemon was not visible to ps"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        let supervisor = CoreSupervisor::new(socket.clone(), None);
+        supervisor
+            .stop_managed_core_for_update()
+            .expect("duplicate daemon stopped");
+        assert!(daemon_pids_for_socket(&socket).is_empty());
+        let _ = fake_child.wait();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn update_stop_terminates_only_the_managed_core_and_clears_its_record() {
         let (directory, socket) = temp_socket("ustop");
         let sleeper = spawn_orphan_sleeper();
@@ -1711,6 +2933,9 @@ mod unix_tests {
                 .iter()
                 .any(|(path, body)| path == "POST /v1/down" && body.contains(r#""force":true"#))
         );
+        assert!(requests.iter().any(|(path, body)| {
+            path == "POST /v1/down" && body.contains(r#""reconcile":true"#)
+        }));
         assert_eq!(requests.last().unwrap().0, "GET /v1/status");
         drop(mock);
         let _ = fs::remove_dir_all(dir);
@@ -2014,9 +3239,26 @@ mod tests {
         let mut resolver_watch = StuckRoutesWatch::new();
         assert_eq!(resolver_watch.evaluate(&resolver, 0, start), None);
         assert_eq!(
-            resolver_watch.evaluate(&resolver, 0, start + Duration::from_secs(600)),
+            resolver_watch.evaluate(&resolver, 0, start + Duration::from_secs(29)),
             None
         );
+        assert_eq!(
+            resolver_watch.evaluate(&resolver, 0, start + Duration::from_secs(31)),
+            Some("work".to_string())
+        );
+    }
+
+    #[test]
+    fn host_recovery_state_starts_idle_and_tracks_external_restart_failure() {
+        let socket =
+            std::env::temp_dir().join(format!("ordonnanz-host-state-{}.sock", std::process::id()));
+        let supervisor = CoreSupervisor::new(socket, None);
+        assert_eq!(supervisor.host_recovery_state().status, "idle");
+        let _ = supervisor.prepare_recovery();
+        let state = supervisor.host_recovery_state();
+        assert_eq!(state.status, "external");
+        assert!(state.summary.is_some());
+        assert!(state.updated_at.is_some());
     }
 
     #[test]

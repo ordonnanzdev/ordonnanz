@@ -6,6 +6,81 @@ import type { FlowSessionBytes } from "../daemonApi";
 export type PostQuantumClass = components["schemas"]["PostQuantumKeyExchange" | "PostQuantumAuthentication"];
 export type PostQuantumStatus = components["schemas"]["PostQuantumStatus"];
 
+export interface RecoveryStateView {
+  report_id: string;
+  outcome: string;
+  attempts: number;
+  pending_confirmations: number;
+  summary: string;
+}
+
+export interface PortOwnerView {
+  transport: "udp" | "tcp";
+  address: string;
+  pid: number;
+  process_name: string;
+  service_name?: string | null;
+  app_label?: string | null;
+}
+
+export interface RecoveryFinding {
+  scenario: string;
+  severity: "info" | "warning" | "error";
+  evidence: string;
+  owner?: PortOwnerView | null;
+  risk: "auto_safe" | "needs_confirmation" | "guide_only";
+  action: string;
+  confirmation_token?: string | null;
+}
+
+export interface RecoveryActionRecord {
+  scenario: string;
+  action: string;
+  status: "applied" | "skipped" | "failed" | "awaiting_confirmation";
+  detail: string;
+  at: number;
+}
+
+export interface RecoveryReport {
+  id: string;
+  trigger: "failed_connect" | "stalled_startup" | "host_unavailable";
+  platform: "windows" | "macos" | "linux";
+  profile?: string | null;
+  started_at: number;
+  finished_at?: number | null;
+  outcome: "recovered" | "retrying" | "failed" | "needs_confirmation" | "guide_only" | "skipped";
+  attempts: number;
+  findings: RecoveryFinding[];
+  pending_confirmations?: RecoveryFinding[];
+  actions?: RecoveryActionRecord[];
+  summary: string;
+}
+
+export interface RecoveryStatusResponse {
+  report?: RecoveryReport | null;
+}
+
+export interface HostRecoveryState {
+  status: string;
+  stage?: string | null;
+  attempts?: number;
+  summary?: string | null;
+  updated_at?: number | null;
+}
+
+export interface RecoveryBundle {
+  host: HostRecoveryState;
+  daemon?: RecoveryReport | null;
+}
+
+export interface PreflightReport {
+  platform: "windows" | "macos" | "linux";
+  mode: string;
+  status: "ready" | "fixable" | "needs_confirmation" | "guide_only";
+  findings: RecoveryFinding[];
+  alternatives?: string[];
+}
+
 export interface StatusResponse {
   startup_stage?: string | null;
   reconnect_pending?: boolean | null;
@@ -27,6 +102,7 @@ export interface StatusResponse {
   post_quantum?: PostQuantumStatus | null;
   version?: string;
   binary_bytes?: number;
+  recovery?: RecoveryStateView | null;
   tls_negotiations?: {
     outbound: string;
     key_exchange: "classical" | "hybrid";
@@ -199,6 +275,7 @@ export type BridgeCommand =
   | { command: "probe"; timeout_secs?: number | null }
   | { command: "logs"; follow?: boolean; since?: number | null }
   | { command: "events" }
+  | { command: "recovery" }
   | { command: "daemon"; method: string; path: string; body?: unknown };
 
 export type BridgeResponse =
@@ -213,4 +290,5 @@ export type BridgeResponse =
   | { kind: "probe"; data: ProbeResponse }
   | { kind: "logs"; data: LogEntry[] }
   | { kind: "events"; data: EventEntry[] }
+  | { kind: "recovery"; data: RecoveryBundle }
   | { kind: "daemon"; data: unknown };

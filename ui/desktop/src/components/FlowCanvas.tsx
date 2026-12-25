@@ -7,6 +7,7 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
+import { Icon } from "./Icon";
 
 export type FlowCanvasState = "active" | "configured" | "inactive" | "warning" | "danger";
 
@@ -303,7 +304,7 @@ export const FlowCanvas = ({
 
   return (
     <div className="flow-canvas" role="group" aria-label={ariaLabel}>
-      <div className="flow-canvas__toolbar">
+      <div className="ui-toolbar flow-canvas__toolbar">
         <div className="flow-canvas__legend" aria-label="Flow state legend">
           <span><i className="flow-swatch flow-swatch--active" aria-hidden="true" />Active</span>
           <span><i className="flow-swatch flow-swatch--configured" aria-hidden="true" />Configured</span>
@@ -311,9 +312,9 @@ export const FlowCanvas = ({
           <span><i className="flow-swatch flow-swatch--danger" aria-hidden="true" />Blocked / down</span>
         </div>
         <div className="flow-canvas__controls" role="group" aria-label="Flow canvas controls">
-          <button type="button" className="flow-canvas__control" aria-label="Zoom out" onClick={() => zoomBy(1 / 1.15)}>−</button>
+          <button type="button" className="flow-canvas__control" aria-label="Zoom out" onClick={() => zoomBy(1 / 1.15)}><Icon name="minus" size={16} /></button>
           <span className="flow-canvas__zoom" dir="ltr" aria-live="polite">{Math.round(view.scale * 100)}%</span>
-          <button type="button" className="flow-canvas__control" aria-label="Zoom in" onClick={() => zoomBy(1.15)}>+</button>
+          <button type="button" className="flow-canvas__control" aria-label="Zoom in" onClick={() => zoomBy(1.15)}><Icon name="plus" size={16} /></button>
           <button type="button" className="flow-canvas__control flow-canvas__control--text" onClick={handleFit}>Fit view</button>
           <button type="button" className="flow-canvas__control flow-canvas__control--text" onClick={resetView}>Reset view</button>
         </div>

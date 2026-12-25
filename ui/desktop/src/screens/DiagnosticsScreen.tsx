@@ -1,12 +1,24 @@
 import { useEffect, useState } from "react";
 import logo from "../assets/ordonnanz-logo-icon.png";
-import { networkApi, statusApi } from "../daemonApi";
-import type { EventEntry, LogEntry, StatusResponse } from "../bridge/types";
-import { TruncatedText } from "../components/TruncatedText";
-import { Badge, Button, ErrorBanner, Panel, StatusBadge } from "../components/ui";
+import { networkApi, recoveryApi, statusApi } from "../daemonApi";
+import type {
+  EventEntry,
+  LogEntry,
+  PreflightReport,
+  RecoveryReport,
+  StatusResponse,
+} from "../bridge/types";
+import {
+  RECOVERY_REVIEW_EVENT,
+  describeRecoveryFinding,
+} from "../components/RecoveryConfirmDialog";
+import { DialogPresence, Badge, Button, ErrorBanner, Panel, StatusBadge } from "../components/ui";
 
 import { DiagnosticsExportDialog } from "./DiagnosticsExportDialog";
 import { desktopBuild, desktopVersion } from "../buildInfo";
+import { useDesktopLayout } from "../desktopLayout";
+
+const bridgeHelp = "The desktop host uses a least-privilege bridge to the local ordonnanzd control socket. The webview has no shell, filesystem, network or process access.";
 
 export interface ConnectionFinding {
   severity: "ok" | "info" | "warn" | "error";
@@ -190,11 +202,17 @@ export const diagnoseConnection = (
 };
 
 export const DiagnosticsScreen = () => {
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [events, setEvents] = useState<EventEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [recoveryReport, setRecoveryReport] = useState<RecoveryReport | null>(null);
+  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -214,6 +232,14 @@ export const DiagnosticsScreen = () => {
         .catch(() => {
           if (alive) setError("The daemon did not answer the diagnostics request.");
         });
+      recoveryApi
+        .status()
+        .then((response) => {
+          if (alive) setRecoveryReport(response.report ?? null);
+        })
+        .catch(() => {
+          if (alive) setRecoveryReport(null);
+        });
     };
     load();
     const timer = setInterval(load, 3000);
@@ -222,6 +248,16 @@ export const DiagnosticsScreen = () => {
       clearInterval(timer);
     };
   }, []);
+
+  const runRecoveryDiagnosis = () => {
+    setRecoveryBusy(true);
+    setRecoveryError(null);
+    recoveryApi
+      .diagnose()
+      .then(setPreflight)
+      .catch(() => setRecoveryError("Auto Recovery diagnosis did not answer."))
+      .finally(() => setRecoveryBusy(false));
+  };
 
   const build = desktopBuild();
   const findings = diagnoseConnection(status, logs, events);
@@ -244,9 +280,81 @@ export const DiagnosticsScreen = () => {
   return (
     <div className="diagnostics-screen">
       <Panel
+        title="Auto Recovery"
+        shortcut="diagnostics.recovery"
+        guidance="Latest automatic diagnosis and repair report, plus a read-only check for known connection problems."
+        actions={
+          <Button size="sm" loading={recoveryBusy} onClick={runRecoveryDiagnosis}>
+            Run diagnosis
+          </Button>
+        }
+      >
+        {recoveryError && <ErrorBanner message={recoveryError} />}
+        {recoveryReport ? (
+          <div>
+            <p className="ui-field__hint">
+              Last result: <strong>{recoveryReport.outcome}</strong> — {recoveryReport.summary}
+            </p>
+            {(recoveryReport.findings ?? []).length > 0 && (
+              <ul className="diagnostics-findings">
+                {recoveryReport.findings.map((finding, index) => (
+                  <li key={`${finding.scenario}-${index}`} className="diagnostics-finding">
+                    <strong>{finding.scenario}</strong> · {finding.risk}
+                    <div className="ui-field__hint">{finding.evidence}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {(recoveryReport.pending_confirmations ?? []).map((finding, index) => {
+              const description = describeRecoveryFinding(finding, recoveryReport.platform);
+              return (
+                <div key={`confirm-${finding.scenario}-${index}`} className="diagnostics-finding">
+                  <strong>{description.kindLabel}: {description.ownerName}</strong>
+                  <div className="ui-field__hint">{description.summary}</div>
+                  {finding.confirmation_token && (
+                    <Button
+                      size="sm"
+                      onClick={() => window.dispatchEvent(new Event(RECOVERY_REVIEW_EVENT))}
+                    >
+                      Review and confirm
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="ui-field__hint">No automatic recovery report yet.</p>
+        )}
+        {preflight && (
+          <div>
+            <p className="ui-field__hint">
+              Read-only diagnosis for <strong>{preflight.mode}</strong>: {preflight.status}
+            </p>
+            {preflight.findings.map((finding, index) => {
+              const description = describeRecoveryFinding(finding, preflight.platform);
+              return (
+                <div key={`preflight-${finding.scenario}-${index}`} className="diagnostics-finding">
+                  <strong>{finding.owner ? `${description.kindLabel}: ${description.ownerName}` : finding.scenario}</strong> · {finding.risk}
+                  <div className="ui-field__hint">
+                    {finding.owner ? description.summary : finding.evidence}
+                  </div>
+                </div>
+              );
+            })}
+            {(preflight.alternatives ?? []).length > 0 && (
+              <p className="ui-field__hint">
+                Supported alternatives: {(preflight.alternatives ?? []).join(", ")}
+              </p>
+            )}
+          </div>
+        )}
+      </Panel>
+
+      <Panel
         title="Connection diagnostics"
         shortcut="diagnostics.connection"
-        description="Live fault detection and automatic reconnect evidence reported by the daemon."
+        guidance="Live fault detection and automatic reconnect evidence reported by the daemon."
         actions={status ? <StatusBadge status={status.state} /> : undefined}
       >
         {error && <ErrorBanner message={error} />}
@@ -263,16 +371,13 @@ export const DiagnosticsScreen = () => {
                   {{ ok: "OK", info: "Info", warn: "Warning", error: "Error" }[finding.severity]}
                 </Badge>
               </div>
-              <p className="ui-field__hint">
-                <TruncatedText text={finding.detail} maxChars={240} />
-              </p>
+              <p className="ui-field__hint">{finding.detail}</p>
             </li>
           ))}
         </ul>
         {status?.last_exit_reason && (
           <p className="ui-field__hint">
-            Last exit/reconnect reason:{" "}
-            <TruncatedText text={status.last_exit_reason} maxChars={200} />
+            Last exit/reconnect reason: {status.last_exit_reason}
           </p>
         )}
         {recentConnectionEvents.length > 0 && (
@@ -282,14 +387,16 @@ export const DiagnosticsScreen = () => {
               {recentConnectionEvents.map((event, index) => (
                 <li key={`${event.at}-${event.kind}-${index}`}>
                   <span className="diagnostics-event-kind">{event.kind}</span>{" "}
-                  <TruncatedText text={event.detail} maxChars={140} />
+                  {event.detail}
                 </li>
               ))}
             </ul>
           </div>
         )}
       </Panel>
-      <Panel title="About ordonnanz" shortcut="diagnostics.about" description="Private client for the ordonnanz server core.">
+      <div className="diagnostics-bottom-grid">
+      <Panel title="About ordonnanz" shortcut="diagnostics.about"
+        guidance={bridgeHelp}>
         <div className="about-brand">
           <img className="about-brand__logo" src={logo} alt="ordonnanz logo" />
           <div>
@@ -299,19 +406,17 @@ export const DiagnosticsScreen = () => {
             </p>
           </div>
         </div>
-        <p>
-          <TruncatedText
-            text="The desktop host uses a least-privilege bridge to the local ordonnanzd control socket. The webview has no shell, filesystem, network or process access."
-            maxChars={140}
-          />
-        </p>
       </Panel>
       <Panel title="Diagnostics and support" shortcut="diagnostics.support"
-        description="Review connection details and recent activity for troubleshooting."
+        guidance={compact ? "The report combines core, routing, events and connection details for troubleshooting."
+          : "Review connection details and recent activity for troubleshooting."}
         actions={<Button onClick={() => setExportOpen(true)}>Export diagnostics report</Button>}>
-        <p>Combine Core &amp; app, Routing and Events with connection and network details in one report.</p>
+        {!compact && <p>Combine Core &amp; app, Routing and Events with connection and network details in one report.</p>}
       </Panel>
-      {exportOpen && <DiagnosticsExportDialog onClose={() => setExportOpen(false)} />}
+      </div>
+      <DialogPresence present={exportOpen}>
+        {exportOpen && <DiagnosticsExportDialog onClose={() => setExportOpen(false)} />}
+      </DialogPresence>
     </div>
   );
 };

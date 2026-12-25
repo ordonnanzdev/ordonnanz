@@ -210,7 +210,11 @@ impl LinuxNetwork {
 
     /// Remove one direct-bypass policy rule. Missing rules are ignored.
     pub fn remove_direct_policy_rule(&self, ip: IpAddr) -> io::Result<()> {
-        run("ip", &direct_policy_rule_args("del", ip))
+        match run("ip", &direct_policy_rule_args("del", ip)) {
+            Ok(()) => Ok(()),
+            Err(error) if is_missing_resource_error(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Read the routes in an explicit routing table.
@@ -282,15 +286,25 @@ impl LinuxNetwork {
     }
 
     /// Remove the policy rules installed by [`LinuxNetwork::add_policy_rules`].
-    pub fn remove_policy_rules(&self, _mark: u32, _table: u32) {
-        let _ = run(
-            "ip",
-            &["rule", "del", "priority", &FWMARK_PRIORITY.to_string()],
-        );
-        let _ = run(
-            "ip",
-            &["rule", "del", "priority", &TABLE_PRIORITY.to_string()],
-        );
+    ///
+    /// # Errors
+    ///
+    /// Returns the `ip` failure for a real removal error; absent rules complete cleanup.
+    pub fn remove_policy_rules(&self, _mark: u32, _table: u32) -> io::Result<()> {
+        let mut errors = Vec::new();
+        for priority in [FWMARK_PRIORITY, TABLE_PRIORITY] {
+            let priority = priority.to_string();
+            if let Err(error) = run("ip", &["rule", "del", "priority", &priority]) {
+                if !is_missing_resource_error(&error) {
+                    errors.push(error.to_string());
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")))
+        }
     }
 
     /// Read the routes installed for one destination, or `None` when there are none.
@@ -404,6 +418,55 @@ impl LinuxNetwork {
     /// Returns the `nft` failure when the table does not exist.
     pub fn remove_table(&self) -> io::Result<()> {
         run("nft", &["delete", "table", "inet", TABLE])
+    }
+
+    /// Delete the product-owned firewall table when present.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `nft` failure except for an already absent table.
+    pub fn remove_table_if_present(&self) -> io::Result<()> {
+        match self.remove_table() {
+            Ok(()) => Ok(()),
+            Err(error) if is_missing_resource_error(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Flush every route in one explicit routing table owned by the product.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `ip` failure when the table cannot be flushed.
+    pub fn flush_route_table(&self, table: u32) -> io::Result<()> {
+        run(
+            "ip",
+            &[
+                "route".to_string(),
+                "flush".to_string(),
+                "table".to_string(),
+                table.to_string(),
+            ],
+        )
+    }
+
+    /// Remove every per-destination direct-bypass policy rule owned by the product.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `ip` failure for a real removal error; an absent rule completes cleanup.
+    pub fn remove_direct_policy_rules(&self) -> io::Result<()> {
+        let priority = DIRECT_RULE_PRIORITY.to_string();
+        for _ in 0..512 {
+            match run("ip", &["rule", "del", "priority", &priority]) {
+                Ok(()) => {}
+                Err(error) if is_missing_resource_error(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other(
+            "too many direct policy rules remained to remove",
+        ))
     }
 
     /// Read back the table this product owns, or `None` when it is absent.
@@ -606,6 +669,13 @@ fn family_flag(family: Family) -> &'static str {
     }
 }
 
+fn is_missing_resource_error(error: &io::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("no such file or directory")
+        || text.contains("no such process")
+        || text.contains("cannot find device")
+}
+
 fn run<S: AsRef<OsStr>>(program: &str, arguments: &[S]) -> io::Result<()> {
     let output = Command::new(program).args(arguments).output()?;
     if output.status.success() {
@@ -660,6 +730,20 @@ mod tests {
     fn interface() -> String {
         // Distinct from the TUN test's name so parallel binaries never collide.
         format!("ordnzn{}", std::process::id() % 10_000)
+    }
+
+    #[test]
+    fn missing_resource_errors_are_ignored_for_cleanup_only() {
+        for text in [
+            "Error: Could not process rule: No such file or directory",
+            "RTNETLINK answers: No such process",
+            "Cannot find device \"ordnzt0\"",
+        ] {
+            assert!(is_missing_resource_error(&io::Error::other(text)), "{text}");
+        }
+        assert!(!is_missing_resource_error(&io::Error::other(
+            "Operation not permitted"
+        )));
     }
 
     #[test]

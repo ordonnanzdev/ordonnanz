@@ -2,6 +2,7 @@ import { Fragment } from "react";
 import { Badge, Button, StatusBadge } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
 import { ActionPopover } from "../components/ActionPopover";
+import { Icon } from "../components/Icon";
 import { clearOutboundTest, outboundTestKey, runOutboundTest, useOutboundTests } from "../outboundTests";
 import {
   OUTBOUND_KIND_OPTIONS,
@@ -67,7 +68,7 @@ export const RoutingOutboundsTable = ({
       aria-label="Configured outbounds"
       tabIndex={0}
     >
-      <table className="routing-outbounds-table">
+      <table className="ui-table routing-outbounds-table">
         <caption className="ui-visually-hidden">Configured outbounds</caption>
         <colgroup><col /><col /><col /><col /><col /><col className="routing-row-actions" /></colgroup>
         <thead>
@@ -77,7 +78,7 @@ export const RoutingOutboundsTable = ({
             <th scope="col">Server</th>
             <th scope="col">Security &amp; transport</th>
             <th scope="col">Used by</th>
-            <th scope="col">Actions</th>
+            <th scope="col" className="ui-cell-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -130,11 +131,12 @@ export const RoutingOutboundsTable = ({
                       <Badge tone="warning">Unused</Badge>
                     )}
                   </td>
-                  <td>
+                  <td className="ui-cell-actions">
                     <ActionPopover rowActions label={"Actions for outbound " + (tag || String(index + 1))}>
                       <Button
                         size="sm"
                         variant="secondary"
+                        icon={<Icon name="pencil" size={15} />}
                         disabled={disabled}
                         aria-label={"Edit outbound " + (tag || String(index + 1))}
                         onClick={() => onEdit(index)}
@@ -144,6 +146,7 @@ export const RoutingOutboundsTable = ({
                       <Button
                         size="sm"
                         variant="secondary"
+                        icon={<Icon name="activity" size={15} />}
                         loading={busy}
                         disabled={disabled || busy || !canTest}
                         aria-label={"Test outbound " + (tag || String(index + 1))}
@@ -152,11 +155,14 @@ export const RoutingOutboundsTable = ({
                         Test
                       </Button>
                       {rowTest && !busy && <Button size="sm"
+                        icon={<Icon name="refresh" size={15} />}
                         aria-label={"Clear test result for outbound " + (tag || String(index + 1))}
                         onClick={() => clearOutboundTest(serverAddress, port)}>Clear test result</Button>}
+                      <hr className="ui-action-popover__separator" role="separator" />
                       <Button
                         size="sm"
                         variant="danger"
+                        icon={<Icon name="trash" size={15} />}
                         disabled={disabled || groups.length > 0}
                         title={groups.length ? "Remove this outbound from its groups first." : undefined}
                         aria-label={"Remove outbound " + (tag || String(index + 1))}

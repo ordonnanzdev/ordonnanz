@@ -1,9 +1,18 @@
+import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n";
-import { ThemeProvider } from "../theme";
+import { ThemeProvider as DesktopThemeProvider } from "../theme";
+import { DesktopLayoutProvider } from "../desktopLayout";
+import type { ReactNode } from "react";
 import { UiModeProvider } from "../uiMode";
 import { RoutingScreen, bypassJobLabel, summarizeRouting } from "./RoutingScreen";
+import { RoutingWorkspace } from "./RoutingWorkspace";
+import { RoutingCoreVisualEditor } from "./RoutingCoreEditor";
+
+const ThemeProvider = ({ children }: { children: ReactNode }) => (
+  <DesktopThemeProvider><DesktopLayoutProvider initialLayout="detailed">{children}</DesktopLayoutProvider></DesktopThemeProvider>
+);
 
 const source = `{
   // route comment
@@ -57,6 +66,40 @@ describe("routing profiles editor", () => {
     expect(summary?.rules[0].summary).toContain("domain_suffix=.local.example");
     expect(summary?.rules[1].summary).toContain("network=tcp");
     expect(summarizeRouting("{ broken")).toBeNull();
+  });
+
+  it("renders Routing Workspace with shared icon tabs and kept panels", () => {
+    const html = renderToStaticMarkup(
+      <ThemeProvider>
+        <I18nProvider>
+          <UiModeProvider initialMode="basic">
+            <RoutingWorkspace tab="dns" onChange={() => undefined} onOpenConnection={() => undefined} />
+          </UiModeProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    expect(html).toContain('aria-label="Routing"');
+    expect(html).toContain('aria-orientation="horizontal"');
+    const tabList = html.slice(html.indexOf('role="tablist"'), html.indexOf('class="ui-tabs__panels"'));
+    expect(tabList).toContain('data-icon="waypoints"');
+    expect(tabList).toContain('data-icon="globe"');
+    expect(tabList).toMatch(/role="tab"[^>]*aria-selected="false"[^>]*>.*?Routing<\/button>/s);
+    expect(tabList).toMatch(/role="tab"[^>]*aria-selected="true"[^>]*>.*?DNS<\/button>/s);
+    expect(html.match(/class="ui-tabs__panel"/g)?.length).toBe(2);
+  });
+
+  it("uses named help and omits idle progress and the duplicate rule list in Compact", () => {
+    const html = renderToStaticMarkup(
+      <DesktopThemeProvider>
+        <I18nProvider><RoutingScreen initialSource={source} initialPresets={[]} /></I18nProvider>
+      </DesktopThemeProvider>,
+    );
+    expect(html).toContain('aria-label="Google Ads"');
+    expect(html).toContain('aria-label="Routing rules"');
+    expect(html).toContain("Direct rules bypass the VPN.");
+    expect(html).not.toContain("No bypass download running.");
+    expect(html).not.toContain('<ol class="routing-rules">');
+    expect(html).not.toContain('aria-label="How routing rules are evaluated"');
   });
 
   it("renders routing editor, rule summary, validation status and apply action", () => {
@@ -136,6 +179,8 @@ describe("routing profiles editor", () => {
     );
     expect(html).toContain("Visual editor");
     expect(html).toContain("Advanced JSON");
+    expect(html).toContain('role="tablist" aria-label="Routing editor mode" aria-orientation="horizontal"');
+    expect(html).toContain('aria-selected="true"');
     expect(html).toContain("Routing flow preview");
     expect(html).toContain("Routing Core flow preview");
     expect(html).toContain("Routing Core");
@@ -185,6 +230,23 @@ describe("routing profiles editor", () => {
     expect(html).toContain("Validate route");
     expect(html).toContain("Apply");
     expect(html).not.toContain("Routing JSONC document");
+  });
+
+  it("explains that Optimizer owns saved direct domain rules and how to return them to normal routing", () => {
+    const html = renderToStaticMarkup(
+      <ThemeProvider>
+        <RoutingCoreVisualEditor
+          config={{ config_version: 1, outbounds: [], route: { rules: [], final: "proxy" } }}
+          dirty={false}
+          optimizerDirectDomains={[{ host: "steamcontent.com", subdomains: true }]}
+          onChange={() => undefined}
+        />
+      </ThemeProvider>,
+    );
+    expect(html).toContain("Optimizer controls direct routing for");
+    expect(html).toContain("steamcontent.com + *.steamcontent.com");
+    expect(html).toContain("restored automatically if their rules are removed or changed");
+    expect(html).toContain("remove or disable its direct domain rule in Optimizer → Service routes");
   });
 
   it("explains that an empty outbound list creates no proxy path and offers the guided add action", () => {
@@ -359,5 +421,19 @@ describe("routing profiles editor", () => {
     expect(html).toContain("Open Advanced JSON");
     expect(html).toContain("ORD1001");
     expect(html).toContain("invalid JSON");
+  });
+
+  it("keeps the feedback live region in place but hides it when empty without reserving space", () => {
+    const css = readFileSync(new URL("./routing.css", import.meta.url), "utf8");
+    expect(css).toContain(".routing-feedback:empty { display: none; }");
+    expect(css).not.toMatch(/\.routing-feedback \{[^}]*min-block-size/);
+    const html = renderToStaticMarkup(
+      <ThemeProvider>
+        <I18nProvider>
+          <RoutingScreen initialSource={source} />
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    expect(html).toContain('<div class="routing-feedback" aria-live="polite"></div>');
   });
 });

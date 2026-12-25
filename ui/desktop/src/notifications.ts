@@ -29,6 +29,8 @@ export const inbox = {
   },
   snapshot: () => items,
   read: () => replace(items.map(item => ({ ...item, read: true }))),
+  setRead: (id: number, read: boolean) =>
+    replace(items.map(item => item.id === id ? { ...item, read } : item)),
   remove: (id: number) => replace(items.filter(item => item.id !== id)),
   clear: () => replace([]),
 };

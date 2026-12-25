@@ -6,7 +6,10 @@ import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../theme";
 import {
   CoreUpdateNotice,
+  CoreUpdateRecovery,
   coreUpdateButtonLabel,
+  coreUpdateNotificationText,
+  coreUpdateOutcomeFailed,
   coreUpdateOutcomeText,
   coreUpdateProgressText,
 } from "./CoreUpdateNotice";
@@ -46,7 +49,7 @@ describe("core update notice", () => {
     expect(html).toContain("0.2.0");
     expect(html).toContain(formatBytes(2048, "en"));
     expect(html).toContain(formatBytes(4 * 1024 * 1024, "en"));
-    expect(html).toContain("disconnected first and reconnected");
+    expect(html).toContain("stays up when live update is supported");
     expect(html).toContain("Update core and reconnect");
   });
 
@@ -99,9 +102,10 @@ describe("core update notice", () => {
   it("describes apply progress and reconnect outcomes honestly", () => {
     expect(coreUpdateButtonLabel(true)).toBe("Update core and reconnect");
     expect(coreUpdateButtonLabel(false)).toBe("Update core");
-    expect(coreUpdateProgressText(true)).toContain("Disconnecting safely");
+    expect(coreUpdateProgressText(true)).toContain("keeping the connection up");
     expect(coreUpdateProgressText(false)).toContain("Stopping the old core");
-    const current = { updated: true, was_connected: false, reconnected: false, installed_core_updated: false, reconnect_error: null };
+    const current = { updated: true, live_updated: false, was_connected: false, reconnected: false, installed_core_updated: false, reconnect_error: null };
+    expect(coreUpdateOutcomeText({ ...current, live_updated: true })).toContain("updated live without disconnecting");
     expect(coreUpdateOutcomeText(current)).toContain("remained off");
     expect(coreUpdateOutcomeText({ ...current, was_connected: true, reconnected: true })).toContain("restored");
     expect(
@@ -110,4 +114,86 @@ describe("core update notice", () => {
     expect(coreUpdateOutcomeText({ ...current, updated: false })).toContain("already up to date");
     expect(coreUpdateOutcomeText({ ...current, installed_core_updated: true })).toContain("Installed core commands");
   });
+
+  it("treats a live update as a success rather than a reconnect error", () => {
+    const live = {
+      updated: true,
+      live_updated: true,
+      was_connected: true,
+      reconnected: false,
+      installed_core_updated: true,
+      reconnect_error: null,
+    } satisfies CoreUpdateOutcome;
+    expect(coreUpdateOutcomeFailed(live)).toBe(false);
+    expect(coreUpdateNotificationText(live)).toBe("Core updated live without disconnecting.");
+    expect(coreUpdateNotificationText(live)).not.toContain("reconnecting did not complete");
+
+    const reconnectFailure = {
+      ...live,
+      live_updated: false,
+      installed_core_updated: false,
+    } satisfies CoreUpdateOutcome;
+    expect(coreUpdateOutcomeFailed(reconnectFailure)).toBe(true);
+    expect(coreUpdateNotificationText(reconnectFailure)).toBe(
+      "Core updated, but reconnecting did not complete.",
+    );
+    expect(
+      coreUpdateNotificationText({ ...reconnectFailure, reconnected: true }),
+    ).toBe("Core updated and the previous connection was restored.");
+    expect(
+      coreUpdateNotificationText({ ...reconnectFailure, was_connected: false }),
+    ).toBe("Core updated.");
+    expect(
+      coreUpdateNotificationText({ ...live, updated: false }),
+    ).toBe("The core is already up to date.");
+  });
+
+  it("shows only the matching operating system's core update recovery steps", () => {
+    const windows = renderToStaticMarkup(<CoreUpdateRecovery platform="windows" />);
+    expect(windows).toContain("If the core update did not finish");
+    expect(windows).toContain("%LOCALAPPDATA%");
+    expect(windows).toContain("Windows Security");
+    expect(windows).not.toContain("Applications");
+    expect(windows).not.toContain("distribution package");
+    expect(windows).not.toContain("~/.local/bin");
+
+    const macos = renderToStaticMarkup(<CoreUpdateRecovery platform="macos" />);
+    expect(macos).toContain("Move ordonnanz to Applications");
+    expect(macos).toContain("~/.local/bin");
+    expect(macos).not.toContain("Windows Security");
+    expect(macos).not.toContain("distribution package");
+    expect(macos).not.toContain("%LOCALAPPDATA%");
+
+    const linux = renderToStaticMarkup(<CoreUpdateRecovery platform="linux" />);
+    expect(linux).toContain("distribution package");
+    expect(linux).toContain("ordonnanzd user service");
+    expect(linux).toContain("~/.local/bin");
+    expect(linux).not.toContain("Windows Security");
+    expect(linux).not.toContain("Applications");
+    expect(linux).not.toContain("%LOCALAPPDATA%");
+
+    const other = renderToStaticMarkup(<CoreUpdateRecovery platform="other" />);
+    expect(other).toContain("Quit and reopen ordonnanz");
+    expect(other).not.toContain("%LOCALAPPDATA%");
+    expect(other).not.toContain("distribution package");
+  });
+
+  it.each([
+    ["windows", "%LOCALAPPDATA%", "distribution package"],
+    ["macos", "Move ordonnanz to Applications", "%LOCALAPPDATA%"],
+    ["linux", "distribution package", "Windows Security"],
+  ] as const)(
+    "shows platform-specific recovery guidance after a failed update on %s",
+    (platform, marker, otherPlatformMarker) => {
+      const html = render({
+        initial: stale,
+        connected: true,
+        platform,
+        initialOutcomeError: "The old core did not exit.",
+      });
+      expect(html).toContain("The old core did not exit.");
+      expect(html).toContain(marker);
+      expect(html).not.toContain(otherPlatformMarker);
+    },
+  );
 });

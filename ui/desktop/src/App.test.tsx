@@ -18,6 +18,7 @@ describe("desktop shell", () => {
     expect(html).toContain("Profiles");
     expect(html).toContain('data-theme-pack="daylight"');
     expect(html).toContain('id="main-content"');
+    expect(html).toContain('class="screen-view"');
     expect(html).toContain("Loading connection status");
   });
 

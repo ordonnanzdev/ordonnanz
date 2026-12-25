@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { describeError, verifyToken, type ApiConfig } from "../api";
+import { SecretInput } from "./SecretInput";
 
 interface TokenGateProps {
   defaultBaseUrl: string;
@@ -64,12 +65,10 @@ export const TokenGate = ({ defaultBaseUrl, onSignIn }: TokenGateProps) => {
 
         <div className="field">
           <label htmlFor="token">API token</label>
-          <input
+          <SecretInput
             id="token"
+            label="API token"
             name="token"
-            type="password"
-            autoComplete="off"
-            spellCheck={false}
             value={token}
             onChange={(event) => setToken(event.target.value)}
             placeholder="Paste the token secret"

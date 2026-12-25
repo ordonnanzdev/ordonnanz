@@ -1,8 +1,15 @@
+import { Icon, type IconName } from "./Icon";
 import { TruncatedText } from "./TruncatedText";
+import { createPortal } from "react-dom";
+import { useDesktopLayout } from "../desktopLayout";
+import { useAnchoredPopover } from "./useAnchoredPopover";
 import {
+  createContext,
+  useContext,
   useEffect,
   useId,
   useRef,
+  useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -11,6 +18,7 @@ import {
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
 } from "react";
+import { DIALOG_EXIT_MS, reducedMotionActive } from "./motion";
 
 const cx = (...values: Array<string | false | null | undefined>): string =>
   values.filter(Boolean).join(" ");
@@ -48,7 +56,7 @@ export const Button = ({
     {...rest}
   >
     {loading ? <Spinner label="Working" inline /> : icon}
-    <span>{children}</span>
+    {children != null && <span>{children}</span>}
   </button>
 );
 
@@ -73,10 +81,48 @@ export const IconButton = ({ label, icon, className, type = "button", shortcut, 
   </button>
 );
 
+/** Present contextual help in a popover in either desktop layout. */
+export const ContextHelpPopover = ({ label, children }: { label: string; children: ReactNode }) => {
+  const { layout } = useDesktopLayout();
+  const { id, popup, container, closing, open, triggerProps } = useAnchoredPopover(false, true);
+  const content = (
+    <div id={id} ref={popup} className={cx("ui-action-popover", "ui-help-popover", layout === "detailed" && "ui-help-popover--detailed")} role="note"
+      aria-labelledby={`${id}-heading`} hidden={!container}
+      aria-hidden={closing ? true : undefined}
+      inert={closing ? true : undefined}
+      data-closing={closing ? "true" : undefined}>
+      <strong id={`${id}-heading`} className="ui-help-popover__heading">{label}</strong>
+      <div id={`${id}-body`} className="ui-help-popover__body">{children}</div>
+    </div>
+  );
+  return (
+    <>
+      <button
+        {...triggerProps}
+        type="button"
+        className="ui-context-help"
+        aria-label={label}
+        aria-describedby={open ? `${id}-body` : undefined}
+        title={label}
+      >
+        <span aria-hidden="true">!</span>
+      </button>
+      {container ? createPortal(content, container) : content}
+    </>
+  );
+};
+
+/** Present optional help with the same circled-! affordance in either desktop layout. */
+export const ContextHelp = ({ label, children }: { label: string; children: ReactNode }) => (
+  <ContextHelpPopover label={label}>{children}</ContextHelpPopover>
+);
+
 export interface PanelProps {
   id?: string;
   title?: ReactNode;
   description?: ReactNode;
+  /** Background explanation shown on demand in Compact. */
+  guidance?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
   className?: string;
@@ -89,6 +135,7 @@ export const Panel = ({
   id,
   title,
   description,
+  guidance,
   actions,
   children,
   className,
@@ -96,8 +143,12 @@ export const Panel = ({
   shortcut,
 }: PanelProps) => {
   const headingId = useId();
-  const renderedTitle =
-    typeof title === "string" ? <TruncatedText text={title} maxChars={64} /> : title;
+  const helpLabel = typeof title === "string"
+    ? (title.startsWith("About ") ? title : `About ${title}`)
+    : "About this section";
+  const guidanceContent = typeof guidance === "string"
+    ? <p className="ui-field__hint">{guidance}</p>
+    : guidance;
   return (
     <section
       id={id}
@@ -108,20 +159,15 @@ export const Panel = ({
       {(title || actions) && (
         <header className="ui-panel__header">
           <div>
-            {title && (
-              <h2 id={headingId} className="ui-panel__title">
-                {renderedTitle}
-              </h2>
-            )}
-            {description && (
-              <p className="ui-panel__description">
-                {typeof description === "string" ? (
-                  <TruncatedText text={description} maxChars={120} />
-                ) : (
-                  description
+            {(title || guidance) && (
+              <div className="ui-panel__heading-with-help">
+                {title && (
+                  <h2 id={headingId} className="ui-panel__title">{title}</h2>
                 )}
-              </p>
+                {guidance && <ContextHelp label={helpLabel}>{guidanceContent}</ContextHelp>}
+              </div>
             )}
+            {description && <p className="ui-panel__description">{description}</p>}
           </div>
           {actions && <div className="ui-panel__actions">{actions}</div>}
         </header>
@@ -130,6 +176,26 @@ export const Panel = ({
     </section>
   );
 };
+
+/** Align leading context and trailing actions inside one shared toolbar row. */
+export const Toolbar = ({
+  label,
+  children,
+  actions,
+  className,
+  role = "group",
+}: {
+  label: string;
+  children?: ReactNode;
+  actions?: ReactNode;
+  className?: string;
+  role?: "group" | "toolbar";
+}) => (
+  <div className={cx("ui-toolbar", className)} role={role} aria-label={label}>
+    {children && <div className="ui-toolbar__leading">{children}</div>}
+    {actions && <div className="ui-toolbar__actions ui-actions-end">{actions}</div>}
+  </div>
+);
 
 export const Badge = ({
   tone = "neutral",
@@ -149,7 +215,7 @@ const statusTones: ReadonlyMap<string, Tone> = new Map<string, Tone>([
   ...["active", "completed", "configured", "connected", "enabled", "imported", "installed", "ok", "pass",
     "reachable", "ready", "saved", "supported", "up", "updated", "valid"].map((state) => [state, "success"] as const),
   ...["blocked", "error", "fail", "failed", "invalid", "offline", "unavailable"].map((state) => [state, "danger"] as const),
-  ...["pending", "queued", "running", "starting", "stopping", "unimplemented", "unknown", "unsaved",
+  ...["pending", "queued", "running", "starting", "stopping", "reconnecting", "unimplemented", "unknown", "unsaved",
     "unsupported"].map((state) => [state, "warning"] as const),
   ...["cancelled", "disabled", "disconnected", "down", "idle", "inactive", "missing", "never updated",
     "not configured", "skipped", "unchanged"].map((state) => [state, "neutral"] as const),
@@ -170,51 +236,65 @@ export interface FieldProps {
   label: string;
   htmlFor?: string;
   hint?: ReactNode;
+  /** Keep action requirements and safety warnings visible in Compact. */
+  essentialHint?: boolean;
   error?: ReactNode;
   required?: boolean;
   children: ReactNode;
   className?: string;
 }
 
-export const Field = ({ label, htmlFor, hint, error, required, children, className }: FieldProps) => (
-  <div className={cx("ui-field", Boolean(error) && "ui-field--error", className)}>
+export const Field = ({ label, htmlFor, hint, essentialHint, error, required, children, className }: FieldProps) => {
+  const labelContent = (
     <label className="ui-field__label" htmlFor={htmlFor}>
       {label}
       {required && <span aria-hidden="true"> *</span>}
     </label>
-    {children}
-    {hint && !error && (
-      <p className="ui-field__hint">
-        {typeof hint === "string" ? <TruncatedText text={hint} maxChars={120} /> : hint}
-      </p>
-    )}
-    {error && (
-      <p className="ui-field__error" role="alert">
-        {typeof error === "string" ? <TruncatedText text={error} maxChars={120} /> : error}
-      </p>
-    )}
-  </div>
-);
+  );
+  const hintContent = hint && !error ? (
+    <p className="ui-field__hint" id={htmlFor ? `${htmlFor}-hint` : undefined}>
+      {hint}
+    </p>
+  ) : null;
+  const optionalHelp = hintContent && !essentialHint;
+  return (
+    <div className={cx("ui-field", Boolean(error) && "ui-field--error", className)}>
+      {optionalHelp ? <div className="ui-help-row">
+        {labelContent}
+        <ContextHelp label={`Help for ${label}`}>{hintContent}</ContextHelp>
+      </div> : labelContent}
+      {children}
+      {!optionalHelp && hintContent}
+      {error && (
+        <p className="ui-field__error" role="alert" id={htmlFor ? `${htmlFor}-error` : undefined}>
+          {error}
+        </p>
+      )}
+    </div>
+  );
+};
 
 export interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
   label: string;
   hint?: ReactNode;
+  essentialHint?: boolean;
   error?: ReactNode;
   ltr?: boolean;
   /** Page-shortcut target key rendered as `data-shortcut`. */
   shortcut?: string;
 }
 
-export const TextField = ({ label, hint, error, ltr, id, required, className, shortcut, ...rest }: TextFieldProps) => {
+export const TextField = ({ label, hint, essentialHint, error, ltr, id, required, className, shortcut, ...rest }: TextFieldProps) => {
   const generated = useId();
   const inputId = id ?? `field-${generated}`;
   const describedBy = error
     ? `${inputId}-error`
-    : hint
+    : hint && essentialHint
       ? `${inputId}-hint`
       : undefined;
   return (
-    <Field label={label} htmlFor={inputId} hint={hint} error={error} required={required} className={className}>
+    <Field label={label} htmlFor={inputId} hint={hint} essentialHint={essentialHint}
+      error={error} required={required} className={className}>
       <input
         id={inputId}
         className="ui-input"
@@ -232,6 +312,7 @@ export const TextField = ({ label, hint, error, ltr, id, required, className, sh
 export interface TextAreaFieldProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   label: string;
   hint?: ReactNode;
+  essentialHint?: boolean;
   error?: ReactNode;
   ltr?: boolean;
   /** Page-shortcut target key rendered as `data-shortcut`. */
@@ -241,6 +322,7 @@ export interface TextAreaFieldProps extends TextareaHTMLAttributes<HTMLTextAreaE
 export const TextAreaField = ({
   label,
   hint,
+  essentialHint,
   error,
   ltr,
   id,
@@ -251,13 +333,20 @@ export const TextAreaField = ({
 }: TextAreaFieldProps) => {
   const generated = useId();
   const inputId = id ?? `field-${generated}`;
+  const describedBy = error
+    ? `${inputId}-error`
+    : hint && essentialHint
+      ? `${inputId}-hint`
+      : undefined;
   return (
-    <Field label={label} htmlFor={inputId} hint={hint} error={error} required={required} className={className}>
+    <Field label={label} htmlFor={inputId} hint={hint} essentialHint={essentialHint}
+      error={error} required={required} className={className}>
       <textarea
         id={inputId}
         className="ui-input ui-textarea"
         dir={ltr ? "ltr" : undefined}
         aria-invalid={error ? true : undefined}
+        aria-describedby={describedBy}
         data-shortcut={shortcut}
         required={required}
         {...rest}
@@ -269,6 +358,7 @@ export const TextAreaField = ({
 export interface SelectFieldProps extends SelectHTMLAttributes<HTMLSelectElement> {
   label: string;
   hint?: ReactNode;
+  essentialHint?: boolean;
   error?: ReactNode;
   children: ReactNode;
   /** Page-shortcut target key rendered as `data-shortcut`. */
@@ -278,6 +368,7 @@ export interface SelectFieldProps extends SelectHTMLAttributes<HTMLSelectElement
 export const SelectField = ({
   label,
   hint,
+  essentialHint,
   error,
   children,
   id,
@@ -288,9 +379,16 @@ export const SelectField = ({
 }: SelectFieldProps) => {
   const generated = useId();
   const inputId = id ?? `field-${generated}`;
+  const describedBy = error
+    ? `${inputId}-error`
+    : hint && essentialHint
+      ? `${inputId}-hint`
+      : undefined;
   return (
-    <Field label={label} htmlFor={inputId} hint={hint} error={error} required={required} className={className}>
-      <select id={inputId} className="ui-input ui-select" aria-invalid={error ? true : undefined} data-shortcut={shortcut} required={required} {...rest}>
+    <Field label={label} htmlFor={inputId} hint={hint} essentialHint={essentialHint}
+      error={error} required={required} className={className}>
+      <select id={inputId} className="ui-input ui-select" aria-invalid={error ? true : undefined}
+        aria-describedby={describedBy} data-shortcut={shortcut} required={required} {...rest}>
         {children}
       </select>
     </Field>
@@ -302,33 +400,32 @@ export const Switch = ({
   onChange,
   label,
   hint,
+  essentialHint,
   disabled,
   shortcut,
-  showState = false,
 }: {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label: string;
   hint?: string;
+  essentialHint?: boolean;
   disabled?: boolean;
-  showState?: boolean;
   /** Page-shortcut target key rendered as `data-shortcut`. */
   shortcut?: string;
 }) => {
   const id = useId();
+  const { switchLabels } = useDesktopLayout();
+  const labelContent = <label id={`${id}-label`} className="ui-switch__label" htmlFor={`${id}-switch`}>{label}</label>;
+  const stateLabel = <span className="ui-switch__state" aria-hidden="true">{checked ? "On" : "Off"}</span>;
+  const hintContent = hint && <p className="ui-field__hint">{hint}</p>;
   return (
     <div className="ui-switch-row">
-      <div>
-        <label id={`${id}-label`} className="ui-switch__label" htmlFor={`${id}-switch`}>
-          {label}
-        </label>
-        {hint && (
-          <p className="ui-field__hint">
-            <TruncatedText text={hint} maxChars={120} />
-          </p>
-        )}
-      </div>
+      {hintContent && !essentialHint ? <div className="ui-help-row">
+        {labelContent}
+        <ContextHelp label={`Help for ${label}`}>{hintContent}</ContextHelp>
+      </div> : <div>{labelContent}{hintContent}</div>}
       <span className="ui-switch-control">
+        {switchLabels === "left" && stateLabel}
         <button
           id={`${id}-switch`}
           type="button"
@@ -340,9 +437,11 @@ export const Switch = ({
           disabled={disabled}
           onClick={() => onChange(!checked)}
         >
-          <span className="ui-switch__thumb" aria-hidden="true" />
+          <span className="ui-switch__track" aria-hidden="true">
+            <span className="ui-switch__thumb" />
+          </span>
         </button>
-        {showState && <span className="ui-switch__state" aria-hidden="true">{checked ? "On" : "Off"}</span>}
+        {switchLabels === "right" && stateLabel}
       </span>
     </div>
   );
@@ -355,20 +454,30 @@ export interface TabItem {
   disabled?: boolean;
   /** Page-shortcut target key rendered as `data-shortcut` on the tab button. */
   shortcut?: string;
+  /** Optional grouping label for vertical section rails. */
+  group?: string;
+  /** Optional semantic icon for section navigation. */
+  icon?: IconName;
 }
 
-/** Move focus and selection within a horizontal tab list. */
+/** Move focus and selection within a horizontal or vertical tab list. */
 export const moveTabSelection = (event: ReactKeyboardEvent<HTMLElement>) => {
   const { key, currentTarget, target } = event;
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+  const orientation = currentTarget.getAttribute?.("aria-orientation") === "vertical"
+    ? "vertical"
+    : "horizontal";
+  const previousKey = orientation === "vertical" ? "ArrowUp" : "ArrowLeft";
+  const nextKey = orientation === "vertical" ? "ArrowDown" : "ArrowRight";
+  if (key !== previousKey && key !== nextKey && key !== "Home" && key !== "End") return;
   const tabs = Array.from(currentTarget.querySelectorAll<HTMLButtonElement>(
     '[role="tab"]:not(:disabled):not([aria-disabled="true"])',
   ));
   const index = tabs.findIndex((tab) => tab === target);
   if (index < 0) return;
-  const rtl = getComputedStyle(currentTarget).direction === "rtl";
-  const step = (key === "ArrowRight") !== rtl ? 1 : -1;
+  const rtl = orientation === "horizontal" && getComputedStyle(currentTarget).direction === "rtl";
+  const forward = key === nextKey;
+  const step = (forward !== rtl) ? 1 : -1;
   const next = key === "Home" ? tabs[0] : key === "End" ? tabs.at(-1)
     : tabs[(index + step + tabs.length) % tabs.length];
   if (!next) return;
@@ -383,54 +492,105 @@ export const Tabs = ({
   onChange,
   ariaLabel = "Sections",
   keepMounted = false,
+  orientation = "horizontal",
 }: {
   tabs: TabItem[];
   active: string;
   onChange: (id: string) => void;
   ariaLabel?: string;
   keepMounted?: boolean;
+  orientation?: "horizontal" | "vertical";
 }) => {
   const id = useId();
   const activeTab = tabs.find((tab) => tab.id === active) ?? tabs[0];
+  const vertical = orientation === "vertical";
+  const groups: Array<{ label?: string; tabs: TabItem[] }> = [];
+  for (const tab of tabs) {
+    const previous = groups.at(-1);
+    if (previous && previous.label === tab.group) previous.tabs.push(tab);
+    else groups.push({ label: tab.group, tabs: [tab] });
+  }
+  const renderTab = (tab: TabItem) => {
+    const selected = tab.id === activeTab?.id;
+    return (
+      <button
+        key={tab.id}
+        type="button"
+        role="tab"
+        id={`${id}-${tab.id}-tab`}
+        aria-selected={selected}
+        aria-controls={`${id}-${tab.id}-panel`}
+        tabIndex={selected ? 0 : -1}
+        disabled={tab.disabled}
+        data-shortcut={tab.shortcut}
+        className={cx("ui-tabs__tab", selected && "ui-tabs__tab--active")}
+        onClick={() => onChange(tab.id)}
+      >
+        {tab.icon && <Icon name={tab.icon} size={18} />}
+        {tab.label}
+      </button>
+    );
+  };
   return (
-    <div className="ui-tabs">
-      <div className="ui-tabs__list" role="tablist" aria-label={ariaLabel} onKeyDown={moveTabSelection}>
-        {tabs.map((tab) => {
-          const selected = tab.id === activeTab?.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              id={`${id}-${tab.id}-tab`}
-              aria-selected={selected}
-              aria-controls={`${id}-${tab.id}-panel`}
-              tabIndex={selected ? 0 : -1}
-              disabled={tab.disabled}
-              data-shortcut={tab.shortcut}
-              className={cx("ui-tabs__tab", selected && "ui-tabs__tab--active")}
-              onClick={() => onChange(tab.id)}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </div>
-      {tabs.map((tab) => {
-        const selected = tab.id === activeTab?.id;
-        return (
-          <div
-            key={tab.id}
-            role="tabpanel"
-            id={`${id}-${tab.id}-panel`}
-            aria-labelledby={`${id}-${tab.id}-tab`}
-            className="ui-tabs__panel"
-            hidden={!selected}
+    <div className={cx("ui-tabs", vertical && "ui-tabs--vertical")}>
+      {vertical && (
+        <div className="ui-tabs__picker">
+          <label className="ui-field__label" htmlFor={`${id}-section-select`}>Section</label>
+          <select
+            id={`${id}-section-select`}
+            className="ui-input ui-select"
+            aria-label={`${ariaLabel} selector`}
+            data-ui-tab-picker=""
+            value={activeTab?.id ?? ""}
+            onChange={(event) => onChange(event.target.value)}
           >
-            {selected || keepMounted ? tab.content : null}
+            {groups.map((group, index) => group.label ? (
+              <optgroup key={`${group.label}-${index}`} label={group.label}>
+                {group.tabs.map((tab) => (
+                  <option key={tab.id} value={tab.id} disabled={tab.disabled} data-tab-shortcut={tab.shortcut}>{tab.label}</option>
+                ))}
+              </optgroup>
+            ) : group.tabs.map((tab) => (
+              <option key={tab.id} value={tab.id} disabled={tab.disabled} data-tab-shortcut={tab.shortcut}>{tab.label}</option>
+            )))}
+          </select>
+        </div>
+      )}
+      <div className="ui-tabs__body">
+        {vertical ? (
+          <div className="ui-tabs__rail">
+            <div className="ui-tabs__list" role="tablist" aria-label={ariaLabel} aria-orientation="vertical" onKeyDown={moveTabSelection}>
+              {groups.map((group, index) => (
+                <div className="ui-tabs__group" role="presentation" key={`${group.label ?? "group"}-${index}`}>
+                  {group.label && <p className="ui-tabs__group-label">{group.label}</p>}
+                  {group.tabs.map(renderTab)}
+                </div>
+              ))}
+            </div>
           </div>
-        );
-      })}
+        ) : (
+          <div className="ui-tabs__list" role="tablist" aria-label={ariaLabel} aria-orientation="horizontal" onKeyDown={moveTabSelection}>
+            {tabs.map(renderTab)}
+          </div>
+        )}
+        <div className="ui-tabs__panels">
+          {tabs.map((tab) => {
+            const selected = tab.id === activeTab?.id;
+            return (
+              <div
+                key={tab.id}
+                role="tabpanel"
+                id={`${id}-${tab.id}-panel`}
+                aria-labelledby={`${id}-${tab.id}-tab`}
+                className="ui-tabs__panel"
+                hidden={!selected}
+              >
+                {selected || keepMounted ? tab.content : null}
+              </div>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 };
@@ -443,9 +603,48 @@ export const DialogActions = ({ dismiss, actions }: { dismiss?: ReactNode; actio
   </div>
 );
 
+/** Return the next focusable dialog stop while wrapping Tab and Shift+Tab. */
+export const nextDialogTabIndex = (
+  currentIndex: number,
+  count: number,
+  backwards: boolean,
+): number => {
+  if (count <= 0) return -1;
+  if (currentIndex < 0) return backwards ? count - 1 : 0;
+  const step = backwards ? -1 : 1;
+  return (currentIndex + step + count) % count;
+};
+
+// Conditional owners may clear their model immediately (including after a successful
+// operation). Keep only the last committed element tree for the bounded visual exit.
+// The Dialog consumes this context and becomes inert immediately; no business callback
+// is delayed by the motion.
+const DialogExitContext = createContext(false);
+
+export const DialogPresence = ({ present, children }: { present: boolean; children: ReactNode }) => {
+  const parentExiting = useContext(DialogExitContext);
+  const [retained, setRetained] = useState<ReactNode>(present ? children : null);
+  if (present && retained !== children) setRetained(children);
+  useEffect(() => {
+    if (present || retained == null) return;
+    if (reducedMotionActive()) {
+      setRetained(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setRetained(null), DIALOG_EXIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [present, retained]);
+  return (
+    <DialogExitContext.Provider value={parentExiting || !present}>
+      {present ? children : retained}
+    </DialogExitContext.Provider>
+  );
+};
+
 export const Dialog = ({
-  open,
+  open: requestedOpen,
   title,
+  guidance,
   children,
   footer,
   onClose,
@@ -454,17 +653,43 @@ export const Dialog = ({
 }: {
   open: boolean;
   title: string;
+  guidance?: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
   onClose: () => void;
   size?: "default" | "wide";
   className?: string;
 }) => {
+  const ownerExiting = useContext(DialogExitContext);
+  const open = requestedOpen && !ownerExiting;
   const titleId = useId();
+  const { layout } = useDesktopLayout();
   const dialogRef = useRef<HTMLDivElement>(null);
   const backdropPressRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const [displayed, setDisplayed] = useState(open);
+  const view = { title, guidance, children, footer, size, className };
+  const [lastView, setLastView] = useState<typeof view | null>(open ? view : null);
+  if (open && (!lastView || lastView.title !== title || lastView.guidance !== guidance
+    || lastView.children !== children || lastView.footer !== footer
+    || lastView.size !== size || lastView.className !== className)) {
+    setLastView(view);
+  }
+  const visibleView = !open && lastView ? lastView : view;
+  useEffect(() => {
+    if (open) {
+      setDisplayed(true);
+      return;
+    }
+    if (!displayed) return;
+    const timer = window.setTimeout(
+      () => { setDisplayed(false); setLastView(null); },
+      reducedMotionActive() ? 0 : DIALOG_EXIT_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [open, displayed]);
+  const closing = !open && displayed;
   useEffect(() => {
     if (!open) return;
     const previouslyFocused =
@@ -486,20 +711,14 @@ export const Dialog = ({
           'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
         ),
       ).filter((element) => element.getAttribute("aria-hidden") !== "true" && element.getClientRects().length > 0);
+      event.preventDefault();
       if (focusable.length === 0) {
-        event.preventDefault();
         root.focus();
         return;
       }
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && (document.activeElement === first || document.activeElement === root)) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
+      const currentIndex = focusable.indexOf(document.activeElement as HTMLElement);
+      const nextIndex = nextDialogTabIndex(currentIndex, focusable.length, event.shiftKey);
+      focusable[Math.max(0, nextIndex)]?.focus();
     };
     document.addEventListener("keydown", onKey);
     dialogRef.current?.focus();
@@ -508,10 +727,21 @@ export const Dialog = ({
       previouslyFocused?.focus();
     };
   }, [open]);
-  if (!open) return null;
+  if (!open && !displayed) return null;
+  const guidanceText = visibleView.guidance && <p className="ui-field__hint">{visibleView.guidance}</p>;
+  const heading = (
+    <div className={cx("ui-dialog__heading", Boolean(guidanceText) && "ui-help-row")}>
+      <h2 id={titleId}>{visibleView.title}</h2>
+      {guidanceText && <ContextHelp label={`About ${visibleView.title}`}>{guidanceText}</ContextHelp>}
+    </div>
+  );
   return (
     <div
       className="ui-dialog-backdrop"
+      data-layout={layout}
+      data-closing={closing ? "true" : undefined}
+      aria-hidden={closing ? true : undefined}
+      inert={closing ? true : undefined}
       role="presentation"
       onPointerDown={(event) => {
         backdropPressRef.current = event.target === event.currentTarget;
@@ -525,21 +755,21 @@ export const Dialog = ({
     >
       <div
         ref={dialogRef}
-        data-ui-dialog=""
-        className={cx("ui-dialog", size === "wide" && "ui-dialog--wide", className)}
+        data-ui-dialog={closing ? undefined : ""}
+        className={cx("ui-dialog", visibleView.size === "wide" && "ui-dialog--wide", visibleView.className)}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
       >
         <header className="ui-dialog__header">
-          <h2 id={titleId}>
-            <TruncatedText text={title} maxChars={64} />
-          </h2>
-          <IconButton label="Close dialog" icon={<span aria-hidden="true">×</span>} onClick={onClose} />
+          {heading}
+          <IconButton label="Close dialog" icon={<Icon name="x" size={18} />} onClick={onClose} />
         </header>
-        <div className="ui-dialog__body">{children}</div>
-        {footer && <footer className="ui-dialog__footer">{footer}</footer>}
+        <div className="ui-dialog__body">
+          {visibleView.children}
+        </div>
+        {visibleView.footer && <footer className="ui-dialog__footer">{visibleView.footer}</footer>}
       </div>
     </div>
   );
@@ -555,31 +785,15 @@ export const EmptyState = ({
   action?: ReactNode;
 }) => (
   <div className="ui-empty">
-    <p className="ui-empty__title">
-      <TruncatedText text={title} maxChars={64} />
-    </p>
-    {description && (
-      <p className="ui-empty__description">
-        {typeof description === "string" ? (
-          <TruncatedText text={description} maxChars={120} />
-        ) : (
-          description
-        )}
-      </p>
-    )}
+    <p className="ui-empty__title">{title}</p>
+    {description && <p className="ui-empty__description">{description}</p>}
     {action && <div className="ui-empty__action">{action}</div>}
   </div>
 );
 
 export const ErrorBanner = ({ message, action }: { message: ReactNode; action?: ReactNode }) => (
   <div className="ui-error-banner" role="alert">
-    <div>
-      {typeof message === "string" ? (
-        <TruncatedText text={message} maxChars={110} />
-      ) : (
-        message
-      )}
-    </div>
+    <div>{message}</div>
     {action}
   </div>
 );

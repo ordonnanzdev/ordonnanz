@@ -1,0 +1,49 @@
+.discovery-tip {
+  display: flex;
+  align-items: flex-start;
+  container-type: inline-size;
+  gap: var(--space-3);
+  min-inline-size: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 5%, transparent);
+  animation: ui-reveal var(--motion-fast) var(--motion-ease);
+}
+.discovery-tip__icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  inline-size: 32px;
+  block-size: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  color: var(--link);
+}
+.discovery-tip__body { flex: 1 1 auto; min-inline-size: 0; display: flex; flex-direction: column; gap: var(--space-1); }
+.discovery-tip__heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); }
+.discovery-tip__heading strong { font-size: var(--ui-text-sm, 13px); }
+.discovery-tip__kind { color: var(--text-muted); font-size: var(--ui-text-xs, 11px); font-weight: 500; }
+.discovery-tip p { margin: 0; overflow-wrap: anywhere; line-height: 1.45; }
+.discovery-tip__detail { color: var(--text-muted); font-size: var(--ui-text-sm, 13px); }
+.discovery-tip__actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-block-start: var(--space-1); }
+.discovery-tip__actions .ui-button { min-block-size: 30px; }
+.discovery-tip__spacer { flex: 1 1 auto; }
+/* A short optional tip should not take a full extra toolbar row in Compact. */
+@container (min-width: 760px) {
+  [data-layout="compact"] .discovery-tip__body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 46%); column-gap: var(--space-3); align-items: center; }
+  [data-layout="compact"] .discovery-tip__heading,
+  [data-layout="compact"] .discovery-tip__body > p { grid-column: 1; }
+  [data-layout="compact"] .discovery-tip__actions { grid-column: 2; grid-row: 1 / span 2; margin-block-start: 0; justify-content: flex-end; }
+  [data-layout="compact"] .discovery-tip__spacer { display: none; }
+}
+@media (max-width: 640px) {
+  .discovery-tip { padding: var(--space-3); gap: var(--space-2); }
+  .discovery-tip__icon { inline-size: 28px; block-size: 28px; }
+  .discovery-tip__spacer { display: none; }
+}
+@media (pointer: coarse), (max-width: 720px) {
+  .discovery-tip__actions .ui-button { min-block-size: 44px; }
+}

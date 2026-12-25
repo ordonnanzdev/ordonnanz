@@ -5,6 +5,8 @@ import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../theme";
 import type { TestListResponse } from "../daemonApi";
 import { TestingScreen, isTerminalTest, outcomeSummary, testKindLabel } from "./TestingScreen";
+import { NetworkTestingScreen } from "./NetworkTestingScreen";
+import { DesktopLayoutProvider } from "../desktopLayout";
 
 const initial: TestListResponse = {
   concurrency: 4,
@@ -60,6 +62,28 @@ describe("profile testing UX", () => {
     expect(html).toContain("Cancel");
     expect(html).toContain("Result: job #3");
     expect(html).toContain("bounded concurrency (4)");
+  });
+
+  it("renders Network Testing with the shared rounded horizontal tab strip and both kept panels", () => {
+    const html = renderToStaticMarkup(
+      <ThemeProvider>
+        <I18nProvider>
+          <DesktopLayoutProvider>
+            <NetworkTestingScreen tab="connection" onChange={() => undefined} />
+          </DesktopLayoutProvider>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+    expect(html).toContain('role="tablist" aria-label="Network Testing" aria-orientation="horizontal"');
+    expect(html).toContain('class="ui-tabs__list"');
+    const tabList = html.slice(html.indexOf('role="tablist"'), html.indexOf('class="ui-tabs__panels"'));
+    expect(tabList).toContain('data-icon="activity"');
+    expect(tabList).toContain('data-icon="route"');
+    expect(tabList).toContain('aria-selected="true"');
+    expect(tabList).toContain('aria-selected="false"');
+    expect(html).toContain("Loading network tests…");
+    expect(html).toContain("Destination domain or IP");
+    expect(html).toContain('role="tabpanel"');
   });
 
   it("renders a selected failed/unknown services result with service statuses", () => {

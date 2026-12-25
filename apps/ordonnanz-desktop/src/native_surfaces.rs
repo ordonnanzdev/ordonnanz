@@ -1205,6 +1205,7 @@ mod tests {
             post_quantum: None,
             version: String::new(),
             binary_bytes: 0,
+            recovery: None,
         }
     }
 

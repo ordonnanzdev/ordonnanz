@@ -1,0 +1,156 @@
+.app-shell[data-layout="compact"] {
+  --compact-inset: var(--space-4);
+  background: var(--bg);
+}
+[data-layout="compact"] .app-shell__sidebar {
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-2) var(--space-4);
+}
+[data-layout="compact"] .app-shell__brand { gap: var(--space-2); padding-block: 0 var(--space-2); border-block-end: 1px solid var(--border); }
+[data-layout="compact"] .app-shell__brand-logo { inline-size: 34px; block-size: 34px; }
+[data-layout="compact"] .app-shell__brand-tag { display: none; }
+[data-layout="compact"] .app-shell__nav { gap: var(--space-2); }
+[data-layout="compact"] .app-shell__list { gap: 1px; }
+[data-layout="compact"] .app-nav-item { min-block-size: 34px; padding-block: var(--space-1); }
+[data-layout="compact"] .app-nav-item--active .app-nav-item__icon { color: var(--link); }
+[data-layout="compact"] .app-shell__header {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 10;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--compact-inset);
+  border-block-end-color: var(--border);
+  background: var(--bg);
+}
+[data-layout="compact"] .app-shell__title-row { align-items: center; }
+[data-layout="compact"] .app-shell__header h1 { margin: 0; font-size: clamp(1.125rem, calc(var(--ui-font-size) * 1.43), 1.625rem); }
+[data-layout="compact"] .app-shell__header-side { justify-content: flex-end; }
+[data-layout="compact"] .core-status__generation { display: none; }
+[data-layout="compact"] .app-shell__main { padding: var(--space-3) var(--compact-inset) var(--space-6); gap: var(--space-3); }
+
+[data-layout="compact"] .app-shell__main .ui-panel {
+  padding: clamp(var(--space-2), calc(var(--ui-font-size) * 0.86), var(--space-4));
+  gap: var(--space-2);
+  border-radius: var(--radius-md);
+}
+[data-layout="compact"] .ui-panel__header { align-items: center; gap: var(--space-2); }
+[data-layout="compact"] .ui-panel__header > div:first-child { flex-basis: 10rem; }
+[data-layout="compact"] .ui-panel__title { font-size: clamp(0.875rem, calc(var(--ui-font-size) * 1.07), 1.15rem); }
+[data-layout="compact"] .ui-panel__body { gap: var(--space-2); }
+.ui-help-row,
+[data-layout="compact"] .ui-panel__heading-with-help { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--space-1); }
+.ui-context-help {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  inline-size: 24px;
+  block-size: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+  vertical-align: middle;
+}
+.ui-context-help:hover, .ui-context-help[aria-expanded="true"] { background: var(--selected); color: var(--text); }
+.ui-context-help:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ui-context-help > span {
+  display: grid;
+  place-items: center;
+  inline-size: 16px;
+  block-size: 16px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+.ui-help-popover {
+  z-index: 60;
+  inline-size: min(320px, calc(100vw - 16px));
+  padding: var(--space-3);
+  color: var(--text);
+  text-align: start;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.ui-help-popover[hidden] { display: none; }
+.ui-help-popover__heading { font-size: var(--ui-text-sm, 13px); font-weight: 650; }
+.ui-help-popover__body > :first-child { margin-block-start: 0; }
+.ui-help-popover__body > :last-child { margin-block-end: 0; }
+
+[data-layout="compact"] .ui-tabs { gap: var(--space-2); }
+@media (min-width: 901px) {
+  [data-layout="compact"] .ui-tabs--vertical .ui-tabs__body { gap: var(--space-3); }
+}
+[data-layout="compact"] .ui-button--md { padding: var(--space-1) var(--space-2); min-block-size: clamp(32px, calc(var(--ui-font-size) * 2.2), 40px); }
+[data-layout="compact"] .ui-input:not(.ui-textarea) { block-size: clamp(34px, calc(var(--ui-font-size) * 2.45), 44px); min-block-size: clamp(34px, calc(var(--ui-font-size) * 2.45), 44px); }
+[data-layout="compact"] .ui-textarea { min-block-size: 88px; }
+[data-layout="compact"] .ui-empty {
+  align-items: flex-start;
+  text-align: start;
+  padding: var(--space-2) var(--space-3);
+  gap: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+}
+[data-layout="compact"] .ui-empty__description { max-inline-size: 100%; }
+[data-layout="compact"] .settings-toolbar {
+  padding: 0 0 var(--space-2);
+  border: 0;
+  border-radius: 0;
+}
+[data-layout="compact"] .connection-tests-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+  gap: var(--space-2);
+}
+[data-layout="compact"] .connection-test-card {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+[data-layout="compact"] .connection-test-card > .ui-button { inline-size: 100%; }
+[data-layout="compact"] .app-shell__main table :is(th, td) { padding-block: var(--space-1); }
+[data-layout="compact"] .app-shell__main table thead { background: var(--bg); }
+
+@media (max-width: 720px) {
+  [data-layout="compact"] .app-shell__title-row { align-items: flex-start; }
+  [data-layout="compact"] .app-shell__header-side { width: 100%; justify-content: flex-end; }
+}
+@media (pointer: coarse), (max-width: 720px) {
+  [data-layout="compact"] .ui-tabs__tab,
+  [data-layout="compact"] .ui-button--md,
+  [data-layout="compact"] .ui-input:not(.ui-textarea),
+  [data-layout="compact"] .app-nav-item,
+  [data-layout="compact"] .app-shell__shortcuts-button,
+  [data-layout="compact"] .app-shell__menu { min-block-size: 44px; }
+  [data-layout="compact"] .app-shell__menu { inline-size: 44px; }
+}
+@media (max-width: 480px) {
+  .app-shell[data-layout="compact"] { --compact-inset: var(--space-3); }
+  [data-layout="compact"] .app-shell__header { position: static; }
+}
+
+@media (pointer: coarse), (max-width: 720px) {
+  .app-shell[data-layout] button:not(.ui-switch),
+  .app-shell[data-layout] select,
+  .app-shell[data-layout] input:not([type="checkbox"]):not([type="radio"]),
+  .app-shell[data-layout] a.ui-button,
+  .app-shell[data-layout] a.app-shell__shortcuts-button,
+  .app-shell[data-layout] .app-shell__shortcuts-button,
+  .app-shell[data-layout] .ui-action-popover [role="menuitem"],
+  .app-shell[data-layout] .ui-action-popover__link,
+  .app-shell[data-layout] .ui-action-popover__item { min-block-size: 44px; }
+  .app-shell[data-layout] .ui-icon-button,
+  .app-shell[data-layout] .ui-context-help,
+  .app-shell[data-layout] .app-shell__menu,
+  .app-shell[data-layout] .notice-bell,
+  .app-shell[data-layout] .flow-canvas__control { inline-size: 44px; min-inline-size: 44px; }
+  .app-shell[data-layout] .ui-switch-row { padding-block: var(--space-2); }
+}

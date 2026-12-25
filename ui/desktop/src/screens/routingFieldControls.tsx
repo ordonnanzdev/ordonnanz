@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useState } from "react";
+import { Icon } from "../components/Icon";
 import type { JsonObject } from "../profileConfig";
 import {
   ROUTING_PROTOCOL_SUGGESTIONS,
@@ -95,7 +96,7 @@ export const RoutingTokenField = ({
                   aria-label={"Remove " + token + " from " + label}
                   disabled={disabled}
                   onClick={() => remove(token)}
-                >×</button>
+                ><Icon name="x" size={14} /></button>
               </li>
             ))}
           </ul>

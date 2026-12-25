@@ -22,9 +22,11 @@ import "./screens/dns.css";
 import "./screens/permissions.css";
 import "./screens/onboarding.css";
 import "./components/jsonc-editor.css";
+import "./components/compact.css";
 import { App } from "./App";
 import { ThemeProvider } from "./theme";
 import { I18nProvider } from "./i18n";
+import { DesktopLayoutProvider } from "./desktopLayout";
 
 const container = document.getElementById("root");
 if (!container) {
@@ -35,7 +37,9 @@ createRoot(container).render(
   <StrictMode>
     <ThemeProvider persistKey="ordonnanz.desktop.theme">
       <I18nProvider>
-        <App />
+        <DesktopLayoutProvider>
+          <App />
+        </DesktopLayoutProvider>
       </I18nProvider>
     </ThemeProvider>
   </StrictMode>,

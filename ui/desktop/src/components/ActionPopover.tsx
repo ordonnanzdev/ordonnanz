@@ -1,6 +1,29 @@
-import { useId, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  Children,
+  cloneElement,
+  isValidElement,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
+import { Icon } from "./Icon";
 import { Button, IconButton } from "./ui";
+import { nextMenuIndex, useAnchoredPopover } from "./useAnchoredPopover";
+
+const menuItemSelector =
+  '[role="menuitem"]:not([disabled]):not([aria-disabled="true"]), button:not(:disabled), a[href]';
+
+const decorateMenuItems = (children: ReactNode): ReactNode =>
+  Children.map(children, (child) => {
+    if (!isValidElement(child)) return child;
+    if (child.type === Button || child.type === "a") {
+      const element = child as ReactElement<{ role?: string }>;
+      return cloneElement(element, { role: element.props.role ?? "menuitem" });
+    }
+    return child;
+  });
 
 export function ActionPopover({ label, shortcut, rowActions = false, children }: {
   label: string;
@@ -8,100 +31,61 @@ export function ActionPopover({ label, shortcut, rowActions = false, children }:
   rowActions?: boolean;
   children: ReactNode;
 }) {
-  const id = useId();
-  const trigger = useRef<HTMLButtonElement>(null);
-  const popup = useRef<HTMLDivElement>(null);
-  const [container, setContainer] = useState<HTMLElement | null>(null);
-  const triggerProps = {
-    ref: trigger,
-    shortcut,
-    "aria-expanded": container !== null,
-    "aria-controls": container ? id : undefined,
-    onClick: (event: MouseEvent<HTMLButtonElement>) => {
-      if (container) {
-        event.currentTarget.focus({ preventScroll: true });
-        setContainer(null);
-      } else {
-        setContainer(event.currentTarget.closest<HTMLElement>(".i18n-root") ?? document.body);
-      }
-    },
+  const { id, popup, container, closing, triggerProps, closeFromAction } = useAnchoredPopover(true, false, true);
+
+  const moveFocus = (event: KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (target instanceof Element && target.closest("input, select, textarea")) return;
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp"
+      && event.key !== "Home" && event.key !== "End") return;
+    const items = Array.from(popup.current?.querySelectorAll<HTMLElement>(menuItemSelector) ?? [])
+      .filter((item) => item.getClientRects().length > 0);
+    if (!items.length) return;
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    const next = nextMenuIndex(current, items.length, event.key);
+    if (next === null) return;
+    event.preventDefault();
+    items[next]?.focus();
   };
 
-  useLayoutEffect(() => {
-    const anchor = trigger.current;
-    const menu = popup.current;
-    if (!container || !anchor || !menu) return;
-
-    const edge = 8;
-    const gap = 4;
-    const align = () => {
-      const bounds = anchor.getBoundingClientRect();
-      if (bounds.bottom <= 0 || bounds.top >= window.innerHeight ||
-          bounds.right <= 0 || bounds.left >= window.innerWidth) {
-        setContainer(null);
-        return;
-      }
-      const belowTop = Math.max(edge, bounds.bottom + gap);
-      const aboveBottom = Math.min(window.innerHeight - edge, bounds.top - gap);
-      const spaceBelow = window.innerHeight - edge - belowTop;
-      const spaceAbove = aboveBottom - edge;
-      const fullHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
-      const opensBelow = fullHeight <= spaceBelow || spaceBelow >= spaceAbove;
-
-      // Keep the trigger clickable and scroll the menu when neither side fits.
-      menu.style.maxHeight = `${Math.max(0, opensBelow ? spaceBelow : spaceAbove)}px`;
-      menu.style.top = opensBelow ? `${belowTop}px` : "auto";
-      menu.style.bottom = opensBelow ? "auto" : `${window.innerHeight - aboveBottom}px`;
-      const direction = getComputedStyle(anchor).direction;
-      const start = direction === "rtl" ? bounds.right - menu.offsetWidth : bounds.left;
-      menu.style.left = `${Math.max(edge, Math.min(start, window.innerWidth - menu.offsetWidth - edge))}px`;
-    };
-    const closeOutside = (event: Event) => {
-      if (event.target instanceof Node && !anchor.contains(event.target) && !menu.contains(event.target)) {
-        setContainer(null);
-      }
-    };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.stopPropagation();
-      event.preventDefault();
-      anchor.focus();
-      setContainer(null);
-    };
-    const scroll = (event: Event) => {
-      if (!(event.target instanceof Node) || !menu.contains(event.target)) align();
-    };
-
-    align();
-    menu.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
-    document.addEventListener("pointerdown", closeOutside);
-    document.addEventListener("focusin", closeOutside);
-    document.addEventListener("keydown", escape, true);
-    window.addEventListener("scroll", scroll, true);
-    window.addEventListener("resize", align);
-    return () => {
-      document.removeEventListener("pointerdown", closeOutside);
-      document.removeEventListener("focusin", closeOutside);
-      document.removeEventListener("keydown", escape, true);
-      window.removeEventListener("scroll", scroll, true);
-      window.removeEventListener("resize", align);
-    };
-  }, [container]);
+  const activateMenu = (event: MouseEvent<HTMLDivElement>) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if (target.closest("[data-menu-keep-open], input, select, textarea, [role='switch'], [role='checkbox']")) {
+      return;
+    }
+    if (target.closest("button:not(:disabled), a[href], [role='menuitem']:not([aria-disabled='true'])")) {
+      closeFromAction();
+    }
+  };
 
   return <>
     {rowActions ? (
-      <IconButton {...triggerProps} label={label} icon={<span aria-hidden="true">⋮</span>} />
+      <IconButton
+        {...triggerProps}
+        aria-haspopup="menu"
+        shortcut={shortcut}
+        label={label}
+        className="ui-action-trigger"
+        icon={<Icon name="actionsMenu" size={18} />}
+      />
     ) : (
-      <Button {...triggerProps}>{label}</Button>
+      <Button {...triggerProps} className="ui-action-trigger" aria-haspopup="menu" shortcut={shortcut}>{label}</Button>
     )}
     {container && createPortal(
-      <div id={id} ref={popup} role="group" aria-label={label} className="ui-action-popover"
-        onClick={(event) => {
-          if (!(event.target instanceof Element) || !event.target.closest("button:not(:disabled)")) return;
-          trigger.current?.focus({ preventScroll: true });
-          setContainer(null);
-        }}>
-        {children}
+      <div
+        id={id}
+        ref={popup}
+        role="menu"
+        aria-label={label}
+        aria-hidden={closing ? true : undefined}
+        inert={closing ? true : undefined}
+        data-closing={closing ? "true" : undefined}
+        className="ui-action-popover ui-action-popover--menu"
+        onKeyDown={moveFocus}
+        onClick={activateMenu}
+      >
+        {decorateMenuItems(children)}
       </div>,
       container,
     )}

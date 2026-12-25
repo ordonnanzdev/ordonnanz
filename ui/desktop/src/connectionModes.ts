@@ -119,6 +119,49 @@ export const nativeMacSetupIssue = (
   return "Network Extension setup is not complete yet. Open Permissions, run the native macOS VPN setup first, then return here.";
 };
 
+export interface ModeDecision {
+  id: string;
+  offered: boolean;
+  selectable: boolean;
+  issue: string | null;
+  alternatives: string[];
+}
+
+/**
+ * Combined platform, capability and native-extension decision for one connection mode.
+ * Platform-only modes are never offered on another OS; unavailable modes keep an explicit
+ * reason and list supported alternatives without silently switching the selected mode.
+ */
+export const connectionModeDecision = (
+  id: string,
+  platform: DesktopPlatform = currentPlatform(),
+  capabilities: CapabilityView[],
+  nativeStatus: NativeExtensionStatus | null = null,
+): ModeDecision => {
+  const options = connectionModeOptionsForPlatform(platform);
+  const alternatives = options
+    .filter((option) => option.id !== id && connectionModeCapabilityIssue(option.id, capabilities) === null)
+    .map((option) => option.id);
+  if (!options.some((option) => option.id === id)) {
+    return {
+      id,
+      offered: false,
+      selectable: false,
+      issue:
+        id === "native"
+          ? "Native macOS VPN is only available on macOS."
+          : "This connection mode is not offered on this platform.",
+      alternatives,
+    };
+  }
+  const issue =
+    connectionModeCapabilityIssue(id, capabilities) ??
+    (platform === "macos" && id === "native"
+      ? nativeMacSetupIssue(true, nativeStatus)
+      : null);
+  return { id, offered: true, selectable: issue === null, issue, alternatives };
+};
+
 export const modeCapabilityProblemSuffix = "is unavailable in this daemon session.";
 
 export const connectionModeCapabilityIssue = (

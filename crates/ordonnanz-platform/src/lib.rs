@@ -8,10 +8,25 @@
 //! route and firewall application, DNS capture and state recording. Only apps choose a
 //! concrete implementation.
 
+/// Built-in private, loopback, link-local and shared IPv4/IPv6 ranges handled by the
+/// direct-private-network preference on every platform.
+pub const PRIVATE_NETWORK_CIDRS: [&str; 9] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+];
+
 pub mod attribution;
 pub mod linux_resolver;
 pub mod linux_system_proxy;
 pub mod ne_ipc;
+pub mod network_map;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod helper_client;

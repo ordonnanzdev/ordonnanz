@@ -110,6 +110,8 @@ describe("profile editor dialog and import/export UX", () => {
     expect(html).toContain("Edit profile: work");
     expect(html).toContain("Normal");
     expect(html).toContain("Advanced JSON");
+    expect(html).toContain('role="tablist" aria-label="Editor mode" aria-orientation="horizontal"');
+    expect(html).toContain('aria-selected="true"');
     expect(html).not.toContain("JSONC configuration (.ordn)");
     expect(html).toContain("Protocol type");
     expect(html).toContain("UUID");
@@ -158,7 +160,10 @@ describe("profile editor dialog and import/export UX", () => {
       "advanced",
     );
     expect(advanced).toContain("JSONC configuration (.ordn)");
-    expect(advanced).toContain("// comment");
+    expect(advanced).toContain("4 line(s) · JSONC");
+    expect(advanced).toContain("Show JSONC secrets");
+    expect(advanced).toContain("Raw JSONC is masked by default");
+    expect(advanced).not.toContain("// comment");
     expect(advanced).not.toContain("Protocol type");
 
     const malformed = render({ initialSource: "{ // broken" }, "basic");

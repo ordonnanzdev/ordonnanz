@@ -4,6 +4,9 @@ Kotlin + Jetpack Compose shell over the generated UniFFI bindings in `../generat
 
 - `service/OrdonnanzVpnService.kt` is the `VpnService`; it builds a fail-closed full-tunnel
   interface, detaches the TUN fd once and hands it to Rust through `attach_tun_fd`.
+- `model/VpnPlan.kt` excludes built-in non-loopback private IPv4/IPv6 ranges so local devices
+  stay reachable: Android 13+ uses `VpnService.Builder.excludeRoute`, while older supported
+  releases install the equivalent public CIDR complement routes.
 - `service/TunnelController.kt` owns the single `Core` instance and exposes
   `StateFlow<TunnelUiState>` to the Activity, notification and Quick Settings tile.
 - `MainActivity.kt` requests VPN permission with `VpnService.prepare`, imports share links

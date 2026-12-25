@@ -644,6 +644,7 @@ fn windows_tun_session_carries_flows_observes_ledger_and_restores_host_state() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .unwrap_or_else(|error| panic!("up failed: {error}\n{}", daemon.logs()));
     assert_eq!(status.state, "active", "probes passed before activation");
@@ -789,7 +790,10 @@ fn windows_tun_session_carries_flows_observes_ledger_and_restores_host_state() {
 
     // Normal disconnect restores every host change captured at start.
     let down = client
-        .down(&DownRequest { force: Some(false) })
+        .down(&DownRequest {
+            force: Some(false),
+            reconcile: None,
+        })
         .unwrap_or_else(|error| panic!("down failed: {error}\n{}", daemon.logs()));
     assert_eq!(down.state, "idle");
     let restored = host_state();
@@ -809,6 +813,7 @@ fn windows_tun_session_carries_flows_observes_ledger_and_restores_host_state() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .unwrap_or_else(|error| panic!("second up failed: {error}\n{}", daemon.logs()));
     assert_eq!(second_up.state, "active");
@@ -869,6 +874,7 @@ fn windows_probe_failure_is_not_reported_active_and_restores_host_state() {
     let result = client.up(&UpRequest {
         profile: Some("work".to_string()),
         wait: Some(true),
+        ..UpRequest::default()
     });
     assert!(
         result.is_err(),

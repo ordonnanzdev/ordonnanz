@@ -6,7 +6,8 @@
 //! outbound IPv4/IPv6 ALE connect authorizations and permits only loopback, DHCP, traffic
 //! through the Wintun adapter (by interface LUID) and explicit server/direct permits; Windows
 //! Firewall profile defaults are never modified. Backend operations are transactional and
-//! roll back on any partial failure.
+//! roll back on any partial failure; recovery may commit known filter removal when unknown
+//! residual allow filters keep the empty sublayer in use.
 
 use std::io;
 use std::net::SocketAddr;
@@ -169,6 +170,7 @@ mod native {
     const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
     const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
     const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
+    const FWP_E_IN_USE: u32 = 0x8032_000A;
 
     const SUBLAYER_KEY: GUID = GUID::from_u128(0x7a6e_6164_6e6f_7264_0000_0000_0000_0001);
     const GUARD_V4_KEY: GUID = GUID::from_u128(0x7a6e_6164_6e6f_7264_0000_0000_0000_0002);
@@ -346,7 +348,10 @@ mod native {
     fn delete_sublayer(engine: HANDLE) -> io::Result<()> {
         // SAFETY: engine is live and SUBLAYER_KEY is a valid GUID pointer.
         let status = unsafe { FwpmSubLayerDeleteByKey0(engine, &SUBLAYER_KEY) };
-        if status == 0 || status == FWP_E_SUBLAYER_NOT_FOUND {
+        // FWP_E_IN_USE means an unknown residual permit/bypass filter still references the
+        // sublayer. All blocking guard and strict-route keys were already deleted, so commit
+        // their removal instead of rolling the guard back on this fail-closed recovery path.
+        if status == 0 || status == FWP_E_SUBLAYER_NOT_FOUND || status == FWP_E_IN_USE {
             Ok(())
         } else {
             Err(fwpm_error("FwpmSubLayerDeleteByKey0", status))
@@ -393,6 +398,13 @@ mod native {
             second = second.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
         GUID::from_u128((u128::from(first) << 64) | u128::from(second))
+    }
+
+    fn delete_private_direct_filters(engine: HANDLE) -> io::Result<()> {
+        for prefix in crate::PRIVATE_NETWORK_CIDRS {
+            delete_filter_key(engine, &bypass_key(prefix))?;
+        }
+        Ok(())
     }
 
     fn parse_bypass_prefix(prefix: &str) -> io::Result<(IpAddr, u8)> {
@@ -815,6 +827,7 @@ mod native {
                 for prefix in stale_prefixes {
                     delete_filter_key(engine.0, &bypass_key(prefix))?;
                 }
+                delete_private_direct_filters(engine.0)?;
                 for key in FIXED_FILTER_KEYS {
                     delete_filter_key(engine.0, &key)?;
                 }
@@ -1204,6 +1217,7 @@ mod native {
                         delete_filter_key(engine.0, &bypass_key(&prefix))?;
                     }
                 }
+                delete_private_direct_filters(engine.0)?;
                 delete_sublayer(engine.0)?;
                 Ok(())
             })();

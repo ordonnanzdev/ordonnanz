@@ -536,6 +536,19 @@ mod tests {
     }
 
     #[test]
+    fn auto_recovery_round_trips_through_connection_section_backup() {
+        let mut current = SettingsDocument::default();
+        current.connection.auto_recovery = false;
+        let mut backup = sample_backup();
+        backup.settings.connection.auto_recovery = true;
+        let mut sections = backup.sections.clone();
+        sections.push("connection".to_string());
+        backup.sections = sections;
+        let restored = apply_backup_sections(&current, backup).expect("restore connection backup");
+        assert!(restored.connection.auto_recovery);
+    }
+
+    #[test]
     fn selective_filter_keeps_only_requested_sections_and_restore_merges() {
         let backup = sample_backup();
         let sections = vec!["appearance".to_string(), "logging".to_string()];

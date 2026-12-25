@@ -2,6 +2,7 @@ import { notify } from "../notifications";
 import { useEffect, useRef, useState } from "react";
 import {
   profilesApi,
+  recoveryApi,
   settingsApi,
   statusApi,
   type CapabilityView,
@@ -33,6 +34,18 @@ import { TruncatedText } from "../components/TruncatedText";
 import { PostQuantumConnection } from "../postQuantum";
 import { useI18n } from "../i18n";
 import {
+  describeRecoveryFinding,
+  RECOVERY_DISMISS_EVENT,
+  RECOVERY_REVIEW_EVENT,
+  setRecoverySessionActive,
+} from "../components/RecoveryConfirmDialog";
+import {
+  RecoverySessionDialog,
+  type RecoveryLogTone,
+  type RecoverySessionState,
+} from "../components/RecoverySessionDialog";
+import {
+  DialogPresence,
   Badge,
   Button,
   Dialog,
@@ -52,8 +65,25 @@ import { ProfileImportDialog } from "./ProfileImportDialog";
 import { ProfileTestsDialog } from "./ProfileTestsDialog";
 import { describeFailure } from "./SettingsScreen";
 import { useUiMode } from "../uiMode";
+import { useDesktopLayout } from "../desktopLayout";
 import type { ScreenId } from "../navigation";
 import { CoreUpdateNotice } from "./CoreUpdateNotice";
+import { PROFILES_CHANGED_EVENT } from "../components/SidebarProfiles";
+import {
+  TRAFFIC_RATE_STALE_MS,
+  expireTrafficRates,
+  readTrafficCounters,
+  resolveRouteFlow,
+  routeFlowNote,
+  routePacketCount,
+  sampleTrafficRates,
+  trafficRatesEqual,
+  type ConnectionRouteKind,
+  type TrafficRates,
+  type TrafficSampler,
+} from "../connectionTraffic";
+export type { ConnectionRouteKind } from "../connectionTraffic";
+import { Icon, type IconName } from "../components/Icon";
 import {
   connectionModeCapabilityIssue,
   connectionModeForPlatform,
@@ -63,6 +93,8 @@ import {
   nativeMacSetupReady,
 } from "../connectionModes";
 import { currentPlatform } from "../platform";
+import { preferredConnectionProfile } from "../connectionProfile";
+export { preferredConnectionProfile } from "../connectionProfile";
 import {
   dismissTip,
   readDismissedTips,
@@ -80,6 +112,7 @@ export interface ConnectionScreenProps {
   initialMode?: string;
   initialDismissedTips?: string[];
   initialCoreUpdate?: CoreUpdateStatus;
+  requestedProfile?: { name: string; nonce: number } | null;
   onOpenPermissions?: () => void;
   onNavigate?: (screen: ScreenId) => void;
 }
@@ -115,6 +148,21 @@ export const connectionPhase = (status: StatusResponse, busyAction: ConnectionAc
   return "idle";
 };
 
+export type RecoveryReconnectPlan =
+  | { reconnect: false }
+  | { reconnect: true; profile?: string };
+
+/** Emergency recovery reconnects Optimizer or the remembered/selected profile after cleanup. */
+export const planRecoveryReconnect = (
+  status: StatusResponse,
+  selectedProfile: string,
+  optimizerMode: boolean,
+): RecoveryReconnectPlan => {
+  if (optimizerMode) return { reconnect: true };
+  const profile = status.profile ?? (selectedProfile.trim() || status.last_profile || null);
+  return profile ? { reconnect: true, profile } : { reconnect: false };
+};
+
 export const connectionHeadline = (phase: ConnectionPhase): string => {
   switch (phase) {
     case "active":
@@ -128,6 +176,149 @@ export const connectionHeadline = (phase: ConnectionPhase): string => {
     default:
       return "Ready to connect";
   }
+};
+
+export const connectionRouteKind = (modeId: string): ConnectionRouteKind => {
+  if (modeId === "optimizer") return "direct";
+  const option = connectionModeOption(modeId);
+  if (option.usesTun) return "tunnel";
+  if (option.usesLocalProxy) return "proxy";
+  return "unknown";
+};
+
+export const connectionRouteCaption = ({
+  kind,
+  phase,
+  waitingToReconnect,
+  unreachable,
+}: {
+  kind: ConnectionRouteKind;
+  phase: ConnectionPhase;
+  waitingToReconnect: boolean;
+  unreachable: boolean;
+}): string => {
+  if (phase === "error" || unreachable) {
+    return waitingToReconnect
+      ? "Reconnecting automatically; the route is not active yet."
+      : "The route is not active because the connection needs attention.";
+  }
+  if (phase === "starting") return "Connecting: waiting for the core to finish setting up the route.";
+  if (phase === "stopping") return "Disconnecting: restoring system network state.";
+  if (phase !== "active") return "Not connected. No traffic is routed through a tunnel.";
+  switch (kind) {
+    case "direct":
+      return "Optimizer only routes every flow directly without a VPN tunnel.";
+    case "proxy":
+      return "Proxy-only mode: apps that use the local proxy follow the route through the tunnel; other apps connect directly.";
+    case "tunnel":
+      return "Tunnel route is active for device traffic.";
+    default:
+      return "Route state is unknown: the core did not report how this mode routes traffic.";
+  }
+};
+
+const routePackets = (count: number) => (
+  Array.from({ length: count }, (_, index) => <span className="connection-route__packet" key={index} />)
+);
+
+const ConnectionRoute = ({
+  kind,
+  phase,
+  waitingToReconnect,
+  unreachable,
+  rates,
+  activeConnections,
+}: {
+  kind: ConnectionRouteKind;
+  phase: ConnectionPhase;
+  waitingToReconnect: boolean;
+  unreachable: boolean;
+  rates: TrafficRates | null;
+  activeConnections?: number;
+}) => {
+  const routeRef = useRef<HTMLDivElement>(null);
+  const [offscreen, setOffscreen] = useState(false);
+  useEffect(() => {
+    const node = routeRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[entries.length - 1];
+        if (entry) setOffscreen(!entry.isIntersecting);
+      },
+      { threshold: 0.05 },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  const state = unreachable || phase === "error"
+    ? "error"
+    : phase === "active"
+      ? "active"
+      : phase === "starting"
+        ? "starting"
+        : phase === "stopping"
+          ? "stopping"
+          : "idle";
+  const caption = connectionRouteCaption({ kind, phase, waitingToReconnect, unreachable });
+  const activeRoute = state === "active" && !unreachable;
+  const reconnecting = waitingToReconnect && !activeRoute && state !== "stopping";
+  const flow = resolveRouteFlow(kind, phase, rates, activeRoute);
+  const flowNote = routeFlowNote(flow, activeRoute);
+  const upCount = routePacketCount(flow.rates.up, activeConnections);
+  const downCount = routePacketCount(flow.rates.down, activeConnections);
+  const node = (id: string, icon: IconName, label: string, active = false) => (
+    <div key={id} className={`connection-route__node${active ? " connection-route__node--active" : ""}`}>
+      <span className="connection-route__icon">
+        <Icon name={icon} size={22} />
+      </span>
+      <span className="connection-route__label">{label}</span>
+    </div>
+  );
+  const link = (id: string) => (
+    <span key={id} className="connection-route__link" aria-hidden="true">
+      <span className="connection-route__flow">
+        <span className="connection-route__lane connection-route__lane--up" data-band={flow.upBand} data-packet-count={upCount}>{routePackets(upCount)}</span>
+        <span className="connection-route__lane connection-route__lane--down" data-band={flow.downBand} data-packet-count={downCount}>{routePackets(downCount)}</span>
+      </span>
+    </span>
+  );
+  return (
+    <div
+      ref={routeRef}
+      className={`connection-route connection-route--${kind} connection-route--${state}${reconnecting ? " connection-route--reconnecting" : ""}`}
+      role="group"
+      aria-label="Connection route"
+      title={activeRoute ? flow.description : undefined}
+      data-flow-moving={activeRoute && flow.moving ? "true" : "false"}
+      data-flow-scope={flow.scope}
+      data-up-band={flow.upBand}
+      data-down-band={flow.downBand}
+      data-flow-paused={offscreen ? "true" : undefined}
+    >
+      <div className="connection-route__track">
+        {node("device", "monitor", "This device", activeRoute)}
+        {kind === "direct" ? (
+          link("direct")
+        ) : (
+          <>
+            {link("vpn")}
+            {node("tunnel", "shield", "VPN tunnel", activeRoute)}
+            {link("internet")}
+          </>
+        )}
+        {node("internet", "globe", "Internet", activeRoute)}
+      </div>
+      <div className="connection-route__flow-meta" data-active={activeRoute ? "true" : "false"}>
+        <span className="connection-route__legend">
+          <span><i className="connection-route__swatch connection-route__swatch--up" aria-hidden="true" />Upload</span>
+          <span><i className="connection-route__swatch connection-route__swatch--down" aria-hidden="true" />Download</span>
+        </span>
+        <span className="connection-route__flow-note">{flowNote}</span>
+      </div>
+      <p className="connection-route__caption">{caption}</p>
+    </div>
+  );
 };
 
 const startupMessage = (stage?: string | null): string => {
@@ -166,17 +357,6 @@ const idleStatus: StatusResponse = {
   generation: 0,
 };
 
-export const preferredConnectionProfile = (
-  status: StatusResponse,
-  profiles: ProfileView[],
-): string => {
-  const validNames = new Set(profiles.filter((profile) => profile.valid).map((profile) => profile.name));
-  if (status.profile && validNames.has(status.profile)) return status.profile;
-  const last = status.last_profile ?? null;
-  if (last && validNames.has(last)) return last;
-  return profiles.find((profile) => profile.valid)?.name ?? "";
-};
-
 export const ConnectionScreen = ({
   initialStatus,
   initialProfiles,
@@ -187,12 +367,23 @@ export const ConnectionScreen = ({
   initialMode,
   initialDismissedTips,
   initialCoreUpdate,
+  requestedProfile,
   onOpenPermissions,
   onNavigate,
 }: ConnectionScreenProps) => {
   const { t, formatBytes, formatDuration } = useI18n();
   const { isAdvanced } = useUiMode();
+  const {
+    layout,
+    connectionDetailsOpen,
+    setConnectionDetailsOpen,
+    connectionDetailsPinned,
+    setConnectionDetailsPinned,
+  } = useDesktopLayout();
+  const compact = layout === "compact";
   const platform = currentPlatform();
+  const recoveryPlatform: RecoverySessionState["platform"] =
+    platform === "windows" || platform === "macos" ? platform : "linux";
   const isMac = platform === "macos";
   const modeOptions = connectionModeOptionsForPlatform(platform);
   const initialIdle = initialStatus ?? idleStatus;
@@ -246,6 +437,16 @@ export const ConnectionScreen = ({
   const [advancedTestUrl, setAdvancedTestUrl] = useState(lastAdvancedUrl ?? DEFAULT_CONNECTION_TEST_URL);
   const [maxConnections, setMaxConnections] = useState(384);
   const [nativeStatus, setNativeStatus] = useState<NativeExtensionStatus | null>(null);
+  const [trafficRates, setTrafficRates] = useState<TrafficRates | null>(null);
+  const [trafficSamples, setTrafficSamples] = useState<Array<{ up: number; down: number }>>([]);
+  const trafficSamplerRef = useRef<TrafficSampler | null>(null);
+  const trafficExpiryTimerRef = useRef<number | null>(null);
+  const profileRequestRef = useRef<number | null>(null);
+  const [recoverySession, setRecoverySession] = useState<RecoverySessionState | null>(null);
+  const recoverySessionRef = useRef<RecoverySessionState | null>(null);
+  const recoveryLogId = useRef(0);
+  const recoveryAutoCloseRef = useRef<number | null>(null);
+  const recoveryErrorSinceRef = useRef<number | null>(null);
 
   const refresh = async () => {
     const id = actionId.current;
@@ -378,6 +579,75 @@ export const ConnectionScreen = ({
   }, [active, phase]);
 
   useEffect(() => {
+    if (!requestedProfile || profileRequestRef.current === requestedProfile.nonce || loading) return;
+    const target = profiles.find((profile) => profile.name === requestedProfile.name && profile.valid);
+    if (!target) {
+      if (profiles.length > 0) profileRequestRef.current = requestedProfile.nonce;
+      return;
+    }
+    if (busyAction !== null || status.state === "starting" || status.state === "stopping") {
+      profileRequestRef.current = requestedProfile.nonce;
+      return;
+    }
+    setChosenGroup(target.group);
+    setSelectedProfile(target.name);
+    profileRequestRef.current = requestedProfile.nonce;
+  }, [requestedProfile, loading, profiles, busyAction, status.state]);
+
+  useEffect(() => {
+    const clearTrafficExpiry = () => {
+      if (trafficExpiryTimerRef.current !== null) {
+        window.clearTimeout(trafficExpiryTimerRef.current);
+        trafficExpiryTimerRef.current = null;
+      }
+    };
+    if (!active) {
+      clearTrafficExpiry();
+      trafficSamplerRef.current = null;
+      setTrafficRates(null);
+      setTrafficSamples([]);
+      return clearTrafficExpiry;
+    }
+    const sample = sampleTrafficRates(
+      trafficSamplerRef.current,
+      readTrafficCounters(status),
+      { since: status.since, generation: status.generation },
+      Date.now(),
+    );
+    trafficSamplerRef.current = sample.sampler;
+    setTrafficRates((previous) => trafficRatesEqual(previous, sample.rates) ? previous : sample.rates);
+    setTrafficSamples((samples) => {
+      const next = sample.rates.total;
+      if (sample.reset) return [{ up: next.up, down: next.down }];
+      const last = samples[samples.length - 1];
+      if (last && last.up === next.up && last.down === next.down) return samples;
+      return [...samples, { up: next.up, down: next.down }].slice(-60);
+    });
+    clearTrafficExpiry();
+    if (
+      sample.rates.total.up > 0 || sample.rates.total.down > 0
+      || (sample.rates.proxy !== null && (sample.rates.proxy.up > 0 || sample.rates.proxy.down > 0))
+      || (sample.rates.direct !== null && (sample.rates.direct.up > 0 || sample.rates.direct.down > 0))
+    ) {
+      trafficExpiryTimerRef.current = window.setTimeout(() => {
+        trafficExpiryTimerRef.current = null;
+        trafficSamplerRef.current = null;
+        setTrafficRates((previous) => previous ? expireTrafficRates(previous) : previous);
+        setTrafficSamples((samples) => [...samples, { up: 0, down: 0 }].slice(-60));
+      }, TRAFFIC_RATE_STALE_MS);
+    }
+    return clearTrafficExpiry;
+  }, [
+    active,
+    connectionMode,
+    status.bytes_up,
+    status.bytes_down,
+    status.since,
+    status.generation,
+    status.session_bytes_by_decision,
+  ]);
+
+  useEffect(() => {
     if (!isMac) return;
     let alive = true;
     const loadNativeStatus = () => {
@@ -401,6 +671,211 @@ export const ConnectionScreen = ({
     startTest(kind, advancedTestUrl);
   };
 
+  const clearRecoveryAutoClose = () => {
+    if (recoveryAutoCloseRef.current !== null) {
+      window.clearTimeout(recoveryAutoCloseRef.current);
+      recoveryAutoCloseRef.current = null;
+    }
+  };
+
+  const updateRecovery = (update: (previous: RecoverySessionState) => RecoverySessionState) => {
+    const previous = recoverySessionRef.current;
+    if (!previous) return;
+    const next = update(previous);
+    recoverySessionRef.current = next;
+    setRecoverySession(next);
+  };
+
+  const patchRecovery = (patch: Partial<RecoverySessionState>) => {
+    updateRecovery((previous) => ({ ...previous, ...patch }));
+  };
+
+  const appendRecoveryLog = (message: string, tone: RecoveryLogTone = "info") => {
+    updateRecovery((previous) => ({
+      ...previous,
+      logs: [
+        ...previous.logs,
+        { id: ++recoveryLogId.current, at: Date.now(), tone, message },
+      ],
+    }));
+  };
+
+  const closeRecoverySession = (notice?: string) => {
+    clearRecoveryAutoClose();
+    setRecoverySessionActive(false);
+    const current = recoverySessionRef.current;
+    if (current) {
+      const next = { ...current, open: false, busy: false };
+      recoverySessionRef.current = next;
+      setRecoverySession(next);
+    }
+    if (notice) notify(notice);
+  };
+
+  const scheduleRecoveryClose = (notice: string, delay = 1000) => {
+    clearRecoveryAutoClose();
+    recoveryAutoCloseRef.current = window.setTimeout(() => {
+      recoveryAutoCloseRef.current = null;
+      closeRecoverySession(notice);
+    }, delay);
+  };
+
+  const finishRecoverySuccess = (profileLabel?: string | null) => {
+    const current = recoverySessionRef.current;
+    if (!current?.open || ["complete", "cancelled", "failed"].includes(current.stage)) return;
+    const label = profileLabel || current.report?.profile || null;
+    appendRecoveryLog(label ? `Connection active: ${label}.` : "Connection active.", "success");
+    patchRecovery({
+      stage: "complete",
+      statusText: "Recovery complete",
+      detail: label
+        ? `${label} is connected. Recovery logs are recorded in Logs & events.`
+        : "The connection is active. Recovery logs are recorded in Logs & events.",
+      finding: null,
+      busy: false,
+      error: "",
+    });
+    scheduleRecoveryClose(
+      label
+        ? `Recovered and connected to ${label}. Recovery logs are saved in Logs & Events.`
+        : "Recovered and connected. Recovery logs are saved in Logs & Events.",
+    );
+  };
+
+  const failRecoverySession = (statusText: string, detail: string, errorMessage?: string) => {
+    const current = recoverySessionRef.current;
+    if (!current?.open || ["complete", "cancelled", "failed"].includes(current.stage)) return;
+    const message = errorMessage || detail;
+    appendRecoveryLog(`${statusText}: ${message}`, "error");
+    clearRecoveryAutoClose();
+    patchRecovery({
+      stage: "failed",
+      statusText,
+      detail,
+      error: message,
+      finding: null,
+      busy: false,
+    });
+  };
+
+  const beginRecoverySession = () => {
+    clearRecoveryAutoClose();
+    const initial: RecoverySessionState = {
+      open: true,
+      stage: "starting",
+      statusText: "Starting emergency recovery",
+      detail: "Ordonnanz is preparing to stop the current session and clean up helper state.",
+      logs: [{
+        id: ++recoveryLogId.current,
+        at: Date.now(),
+        tone: "info",
+        message: "Emergency recovery requested.",
+      }],
+      report: null,
+      finding: null,
+      platform: recoveryPlatform,
+      busy: false,
+      error: "",
+    };
+    recoveryErrorSinceRef.current = null;
+    recoverySessionRef.current = initial;
+    setRecoverySession(initial);
+    setRecoverySessionActive(true);
+  };
+
+  const cancelRecoveryConfirmation = () => {
+    const current = recoverySessionRef.current;
+    if (!current) return;
+    const token = current.finding?.confirmation_token;
+    if (token) {
+      window.dispatchEvent(new CustomEvent(RECOVERY_DISMISS_EVENT, { detail: { token } }));
+    }
+    appendRecoveryLog("Recovery cancelled before applying the confirmed repair.", "warn");
+    patchRecovery({
+      stage: "cancelled",
+      statusText: "Recovery cancelled",
+      detail: "No repair was applied. Recovery logs are recorded in Logs & events.",
+      finding: null,
+      busy: false,
+      error: "",
+    });
+    scheduleRecoveryClose("Recovery cancelled. Recovery logs are saved in Logs & Events.");
+  };
+
+  const confirmRecoveryFinding = async () => {
+    const current = recoverySessionRef.current;
+    const finding = current?.finding;
+    const token = finding?.confirmation_token;
+    if (!current?.open || !finding || !token || current.busy) return;
+    const description = describeRecoveryFinding(finding, current.platform);
+    appendRecoveryLog(
+      `Applying confirmed action: ${description.confirmLabel} — ${description.ownerName}`,
+      "info",
+    );
+    patchRecovery({
+      busy: true,
+      stage: "repairing",
+      statusText: "Applying your confirmed repair",
+      detail: description.willHappen,
+      error: "",
+    });
+    try {
+      const result = await recoveryApi.confirm(token, finding.scenario);
+      const failedAction = [...(result.actions ?? [])]
+        .reverse()
+        .find((action) => action.status === "failed");
+      appendRecoveryLog(
+        `Recovery report: ${result.outcome} — ${result.summary}`,
+        result.outcome === "failed" ? "error" : "success",
+      );
+      if (result.outcome === "failed") {
+        const message = `Ordonnanz could not finish stopping ${description.ownerName}. ${
+          failedAction?.detail ?? result.summary
+        }`;
+        patchRecovery({
+          stage: "failed",
+          statusText: "The confirmed repair failed",
+          detail: result.summary,
+          report: result,
+          finding: null,
+          busy: false,
+          error: message,
+        });
+        appendRecoveryLog(message, "error");
+        return;
+      }
+      recoveryErrorSinceRef.current = null;
+      patchRecovery({
+        report: result,
+        finding: null,
+        busy: false,
+        stage: "verifying",
+        statusText: "Checking the connection",
+        detail: "The repair was applied. Ordonnanz is retrying the connection and waiting for its safeguards to pass.",
+        error: "",
+      });
+      appendRecoveryLog("Confirmed repair applied. Waiting for the connection to become active.", "info");
+    } catch (failure) {
+      const message = failure instanceof Error
+        ? failure.message
+        : "Check the helper service and try again.";
+      appendRecoveryLog(`Confirmed repair request failed: ${message}`, "error");
+      patchRecovery({
+        busy: false,
+        stage: "confirming",
+        statusText: "Your confirmation is still needed",
+        detail: "The confirmed repair request did not complete. Check the helper service and try again.",
+        error: `Ordonnanz could not stop ${description.ownerName}. ${message}`,
+      });
+    }
+  };
+
+  const startEmergencyRecovery = () => {
+    if (pending.current || busyAction !== null) return;
+    beginRecoverySession();
+    void act("recover");
+  };
+
   const act = async (kind: ConnectionAction, profile?: string, force = false) => {
     if (pending.current === "recover" || (pending.current && kind === "up")
       || (pending.current === "down" && kind === "down")) return;
@@ -410,6 +885,26 @@ export const ConnectionScreen = ({
     if (kind === "recover") setLoading(false);
     setBusyAction(kind);
     setError(null);
+    if (kind === "recover") {
+      appendRecoveryLog("Stopping the current session and clearing saved reconnect state.", "info");
+      patchRecovery({
+        stage: "stopping",
+        statusText: "Stopping the session",
+        detail: "Ordonnanz is tearing down the current session and reconciling helper state before reconnecting.",
+      });
+    } else if (kind === "up" && recoverySessionRef.current?.open) {
+      recoveryErrorSinceRef.current = null;
+      appendRecoveryLog(
+        profile ? `Starting connection attempt for ${profile}.` : "Starting Optimizer connection attempt.",
+        "info",
+      );
+      patchRecovery({
+        stage: "reconnecting",
+        statusText: profile ? `Reconnecting ${profile}` : "Reconnecting Optimizer",
+        detail: "Starting the connection and checking its safeguards. If it fails, Auto Recovery diagnoses the problem and retries.",
+        error: "",
+      });
+    }
     try {
       const response = await (kind === "recover" ? statusApi.recover()
         : kind === "up" ? statusApi.up(profile) : statusApi.down(force));
@@ -417,14 +912,50 @@ export const ConnectionScreen = ({
       setStatus(response);
       setUnreachable(false);
       if (kind !== "up" && response.state === "idle") {
-        notify(kind === "recover" ? "Core is idle. Check your network before reconnecting." : "Disconnected.");
-        if (kind === "recover") retry();
+        if (kind === "recover") {
+          appendRecoveryLog("Session stopped and helper state reconciled.", "success");
+          const plan = planRecoveryReconnect(status, selectedProfile, optimizerMode);
+          if (plan.reconnect) {
+            pending.current = null;
+            setBusyAction(null);
+            void act("up", plan.profile);
+          } else {
+            failRecoverySession(
+              "Choose a profile to reconnect",
+              "Emergency recovery stopped the session, but no profile is selected for reconnection. Choose a profile, then connect again.",
+              "No profile is selected for reconnection.",
+            );
+            retry();
+          }
+        } else {
+          notify("Disconnected.");
+        }
       } else if (kind === "up" && response.state === "active") {
-        notify(profile ? `Profile ${profile} is active.` : "Optimizer session is active.");
+        if (recoverySessionRef.current?.open) {
+          finishRecoverySuccess(profile ?? response.profile);
+        } else {
+          notify(profile ? `Profile ${profile} is active.` : "Optimizer session is active.");
+        }
       }
     } catch (failure) {
       if (id !== actionId.current) return;
-      setError(describeFailure(failure));
+      const described = describeFailure(failure);
+      setError(described);
+      if (recoverySessionRef.current?.open) {
+        if (kind === "recover") {
+          failRecoverySession(
+            "Emergency recovery could not start",
+            "The core did not complete the recovery request. Check the helper service and try again.",
+            described,
+          );
+        } else if (kind === "up") {
+          failRecoverySession(
+            "Recovery could not reconnect",
+            "The connection attempt did not start. Check the network, profile and helper service, then try again.",
+            described,
+          );
+        }
+      }
       await refresh().catch(() => {
         if (id === actionId.current) setUnreachable(true);
       });
@@ -435,6 +966,124 @@ export const ConnectionScreen = ({
       }
     }
   };
+
+  useEffect(() => () => {
+    if (recoveryAutoCloseRef.current !== null) {
+      window.clearTimeout(recoveryAutoCloseRef.current);
+      recoveryAutoCloseRef.current = null;
+    }
+    setRecoverySessionActive(false);
+  }, []);
+
+  useEffect(() => {
+    const session = recoverySession;
+    if (!session?.open || !["reconnecting", "verifying"].includes(session.stage)) return;
+    let alive = true;
+    let checking = false;
+    const check = async () => {
+      if (!alive || checking) return;
+      const current = recoverySessionRef.current;
+      if (!current?.open || !["reconnecting", "verifying"].includes(current.stage)) return;
+      if (status.state === "active") {
+        appendRecoveryLog("Connection active; tunnel and safeguards passed.", "success");
+        finishRecoverySuccess(status.profile ?? selectedProfile ?? undefined);
+        return;
+      }
+      if (status.state !== "error") {
+        recoveryErrorSinceRef.current = null;
+        return;
+      }
+      const pendingCount = status.recovery?.pending_confirmations ?? 0;
+      if (pendingCount > 0) {
+        checking = true;
+        try {
+          const response = await recoveryApi.status();
+          if (!alive) return;
+          const report = response.report ?? null;
+          const pending = report?.pending_confirmations?.find((finding) => finding.confirmation_token);
+          if (pending) {
+            const prior = recoverySessionRef.current;
+            if (prior?.finding?.confirmation_token === pending.confirmation_token) return;
+            const reportPlatform = report?.platform ?? recoveryPlatform;
+            const description = describeRecoveryFinding(pending, reportPlatform);
+            patchRecovery({
+              stage: "confirming",
+              statusText: "Your confirmation is needed",
+              detail: description.summary,
+              finding: pending,
+              report,
+              platform: reportPlatform,
+              busy: false,
+              error: "",
+            });
+            appendRecoveryLog(
+              `Confirmation requested: ${description.kindLabel}: ${description.ownerName}. ${description.summary}`,
+              "warn",
+            );
+            return;
+          }
+          if (report && status.state === "error"
+            && ["failed", "guide_only", "skipped"].includes(report.outcome)) {
+            failRecoverySession(
+              "Recovery needs attention",
+              report.summary,
+              report.summary,
+            );
+            return;
+          }
+          patchRecovery({ report });
+        } catch {
+          // The next poll retries while the confirmation report is being written.
+        } finally {
+          checking = false;
+        }
+        return;
+      }
+      const outcome = status.recovery?.outcome;
+      if (outcome && ["failed", "guide_only", "skipped"].includes(outcome)) {
+        failRecoverySession(
+          "Recovery needs attention",
+          status.recovery?.summary ?? "Auto Recovery could not finish automatically. Review Diagnostics and Logs & events, then try again.",
+          status.recovery?.summary ?? status.last_exit_reason ?? undefined,
+        );
+        return;
+      }
+      if (outcome !== "retrying" && outcome !== "needs_confirmation") {
+        if (recoveryErrorSinceRef.current === null) {
+          recoveryErrorSinceRef.current = Date.now();
+        }
+        if (Date.now() - recoveryErrorSinceRef.current >= 2500) {
+          failRecoverySession(
+            "Recovery could not reconnect",
+            "The connection is still failing. Review Diagnostics and Logs & events for the latest details, then try again.",
+            status.last_exit_reason ?? undefined,
+          );
+        }
+      }
+    };
+    void check();
+    const timer = window.setInterval(() => {
+      if (alive && shouldPoll()) void check();
+    }, 500);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+    // Recovery helpers read stable refs/setters; this effect follows session and core state changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    recoverySession?.open,
+    recoverySession?.stage,
+    status.state,
+    status.recovery?.report_id,
+    status.recovery?.outcome,
+    status.recovery?.pending_confirmations,
+    status.recovery?.summary,
+    status.profile,
+    status.last_exit_reason,
+    selectedProfile,
+    recoveryPlatform,
+  ]);
 
   const disconnect = (force: boolean) => {
     setConfirmDisconnect(false);
@@ -476,6 +1125,7 @@ export const ConnectionScreen = ({
       .then(([, nextProfiles, nextGroups]) => {
         setProfiles(nextProfiles);
         setGroups(nextGroups.groups);
+        if (typeof window !== "undefined") window.dispatchEvent(new Event(PROFILES_CHANGED_EVENT));
         notify("Connection status refreshed.");
       })
       .catch((failure) => setError(describeFailure(failure)));
@@ -553,9 +1203,50 @@ export const ConnectionScreen = ({
         : "Preparing the selected profile and requesting a connection"
     : startupMessage(status.startup_stage);
   const startedAt = connectStarted ?? status.since ?? clockSeconds;
-  const displayedProfile = optimizerMode
-    ? null
-    : busyAction === "up" ? selectedProfile : status.profile;
+  const startupStuck = starting && connectStarted !== null && clockSeconds - connectStarted >= 20;
+  const recoveryWarranted = phase === "error" || waitingToReconnect || switchGuardHeld || unreachable
+    || busyAction === "recover" || startupStuck
+    || Boolean(status.recovery && ["needs_confirmation", "guide_only", "failed"].includes(status.recovery.outcome));
+  const badgeStatus = waitingToReconnect ? "Reconnecting"
+    : active ? "Connected"
+      : phase === "idle" ? "Disconnected"
+        : starting ? "Connecting"
+          : stopping ? "Disconnecting" : "Error";
+  const badgeTone: "success" | "danger" | "warning" | "neutral" = active
+    ? "success" : phase === "error" ? "danger" : starting || stopping ? "warning" : "neutral";
+  const identityProfile = optimizerMode ? null
+    : active || waitingToReconnect ? status.profile ?? selectedProfile
+      : starting ? lockedProfile ?? selectedProfile
+        : selectedProfile;
+  const identityGroup = identityProfile
+    ? profiles.find((profile) => profile.name === identityProfile)?.group ?? selectedGroup
+    : selectedGroup;
+  const identityTitle = optimizerMode ? "Optimizer only" : identityProfile || "No profile selected";
+  const identityDetail = optimizerMode
+    ? "No VPN profile or server is used in this mode."
+    : identityProfile
+      ? `${active ? "Active profile" : starting ? "Connecting profile" : "Selected profile"} · ${identityGroup} group`
+      : "Choose a validated profile to connect.";
+  const routeKind = connectionRouteKind(connectionMode);
+  const latencyMs = testResults.url?.result?.latency_ms;
+  const latencyText = typeof latencyMs === "number" ? `${latencyMs} ms` : null;
+  const formatRate = (bytes: number | null | undefined) => bytes == null ? "—" : `${formatBytes(bytes)}/s`;
+  const liveUpRate = active ? trafficRates?.total.up ?? 0 : 0;
+  const liveDownRate = active ? trafficRates?.total.down ?? 0 : 0;
+  const liveDuration = active && status.since ? formatDuration(Math.max(0, clockSeconds - status.since)) : "—";
+  const maxTrafficSample = Math.max(1, ...trafficSamples.map((sample) => Math.max(sample.up, sample.down)));
+  const trafficPoints = (key: "up" | "down") => trafficSamples.map((sample, index) => {
+    const x = trafficSamples.length === 1 ? 100 : (index / (trafficSamples.length - 1)) * 100;
+    const y = 100 - (sample[key] / maxTrafficSample) * 100;
+    return `${x.toFixed(2)},${y.toFixed(2)}`;
+  }).join(" ");
+  const profileTestDisabled = !testProfile || !webUrl || unreachable || starting || stopping
+    || modeBusy || runningAll || activeTestKind !== null;
+  const runProfileTest = () => {
+    if (profileTestDisabled || !testProfile) return;
+    if (active) setProfileToTest(testProfile);
+    else startTest("url", testUrl, { profile: testProfile, active });
+  };
 
   const closeProfileDialog = () => {
     if (profileBusy) return;
@@ -568,6 +1259,7 @@ export const ConnectionScreen = ({
     const [nextProfiles, nextGroups] = await Promise.all([profilesApi.list(), profilesApi.groups()]);
     setProfiles(nextProfiles);
     setGroups(nextGroups.groups);
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(PROFILES_CHANGED_EVENT));
     return nextProfiles;
   };
 
@@ -604,92 +1296,30 @@ export const ConnectionScreen = ({
     }
   };
 
-  return (
-    <div className="connection-screen">
-      <LiveRegion message={starting ? startupText : headline} />
-      {unreachable && <p role="alert">Core unavailable. Connection and network settings are unconfirmed.</p>}
-      {error && !busyAction && <ErrorBanner message={error} action={<Button size="sm" onClick={retry} shortcut="connection.retry">Retry</Button>} />}
-
+  const connectionPanel = (
       <Panel
-        title={t("connection.title")}
-        description={headline}
-        actions={<>
-          <StatusBadge status={waitingToReconnect ? "reconnecting" : phase} />
-          <Button size="sm" shortcut="connection.refresh" disabled={busyAction !== null || profileBusy} onClick={refreshStatus}>{t("common.refresh")}</Button>
-        </>}
+        className="connection-hero-panel"
         shortcut="connection.status"
       >
-        <div className="connection-groups">
-          <SelectField
-            label="Groups"
-            shortcut="connection.group"
-            value={selectedGroup}
-            disabled={groupLocked || profileBusy || unreachable}
-            onChange={(event) => {
-              setChosenGroup(event.target.value);
-              setSelectedProfile("");
-            }}
-            hint={subscriptionManaged ? "Refresh this group from its subscription link in Profiles." : "Choose a group to see its profiles."}
-          >
-            {[...groupOptions.values()].map((group) => (
-              <option key={group.name} value={group.name}>
-                {group.name} · {group.subscription_managed ? "Subscription" : "Local"}
-              </option>
-            ))}
-          </SelectField>
-          <SelectField
-            label={active || waitingToReconnect ? "Profile to use" : t("connection.profile")}
-            shortcut="connection.profile"
-            value={displayedSelection?.name ?? ""}
-            disabled={groupLocked || validProfiles.length === 0 || profileBusy || unreachable}
-            onChange={(event) => setSelectedProfile(event.target.value)}
-            hint={optimizerMode
-              ? "Optimizer only routes directly and needs no VPN profile or server."
-              : groupLocked ? "A connection change is in progress." : active || waitingToReconnect
-              ? "Choose another profile, then select Switch profile."
-              : status.last_profile && status.last_profile === displayedSelection?.name
-                ? `Last connected profile remembered: ${status.last_profile}.`
-                : "Choose a validated profile from this group."}
-          >
-            <option value="">Select a profile…</option>
-            {validProfiles.map((profile) => (
-              <option key={profile.name} value={profile.name}>{profile.name} ({profile.outbound ?? "outbound"})</option>
-            ))}
-          </SelectField>
-        </div>
-        {!subscriptionManaged && (
-          <div className="connection-profile-actions">
-            <Button shortcut="connection.import" disabled={unreachable || profileBusy} onClick={() => setProfileDialog("import")}>Import profile</Button>
-            <Button shortcut="connection.export" disabled={unreachable || profileBusy || !displayedSelection} onClick={() => void exportProfile()}>Export profile</Button>
-          </div>
-        )}
-        {validProfiles.length === 0 && (
-          <EmptyState
-            title="No valid profiles"
-            description={optimizerMode
-              ? "Optimizer only needs no VPN profile. Import one only if you also want a VPN connection."
-              : subscriptionManaged ? "Refresh this group from its subscription link in Profiles." : "Import a share link or configuration into this group to connect."}
-          />
-        )}
         <div className="connection-hero">
           <div className="connection-hero__summary">
-            <p className="connection-phase">
-              {starting ? startupText : headline}
+            <div className="connection-hero__identity">
+              <StatusBadge status={badgeStatus} tone={badgeTone} />
+              <p className="connection-identity__name">
+                <TruncatedText text={identityTitle} maxChars={56} dir="ltr" />
+              </p>
+            </div>
+            <p className="connection-identity__meta">{identityDetail}</p>
+            <p className="connection-phase" aria-hidden={phase === "active" ? true : undefined}>
+              {phase === "active" ? "" : starting ? (
+                <>
+                  {startupText}{" "}
+                  <span className="ui-field__hint">
+                    Elapsed <span dir="ltr">{formatDuration(Math.max(0, clockSeconds - startedAt))}</span>
+                  </span>
+                </>
+              ) : headline}
             </p>
-            {starting && (
-              <p className="ui-field__hint">
-                Elapsed <span dir="ltr">{formatDuration(Math.max(0, clockSeconds - startedAt))}</span>
-              </p>
-            )}
-            {displayedProfile && (
-              <p className="ui-field__hint">
-                {active ? "Active profile" : "Profile"}{" "}
-                <strong>
-                  <TruncatedText text={displayedProfile} maxChars={48} dir="ltr" />
-                </strong>
-                {active && status.generation > 0 ? ` · generation ${status.generation}` : ""}
-              </p>
-            )}
             {optimizerMode && (starting || active) && (
               <p className="ui-field__hint">
                 {active
@@ -699,7 +1329,7 @@ export const ConnectionScreen = ({
             )}
             {status.last_exit_reason && phase === "error" && (
               <p className="connection-error" role="alert">
-                <TruncatedText text={status.last_exit_reason} maxChars={120} />
+                {status.last_exit_reason}
               </p>
             )}
             {status.last_exit_reason && phase === "idle" && (
@@ -721,6 +1351,7 @@ export const ConnectionScreen = ({
             )}
           </div>
           <div className="connection-hero__actions">
+            <Button size="sm" icon={<Icon name="refresh" size={15} />} shortcut="connection.refresh" disabled={busyAction !== null || profileBusy} onClick={refreshStatus}>{t("common.refresh")}</Button>
             {switchGuardHeld && !waitingToReconnect && (
               <Button variant="danger" onClick={() => disconnect(false)}>
                 {t("common.disconnect")}
@@ -775,21 +1406,117 @@ export const ConnectionScreen = ({
             )}
           </div>
         </div>
-
-        {active && !unreachable && <PostQuantumConnection status={status.post_quantum} />}
-
-        <div className="connection-recovery">
-          <p className="ui-field__hint">
-            If connecting or disconnecting gets stuck, stop the session and restart the core if needed.
-          </p>
-          <Button variant="danger" size="sm" loading={busyAction === "recover"} onClick={() => void act("recover")}>
-            {busyAction === "recover" ? "Recovering…" : "Emergency recovery"}
-          </Button>
+        <ConnectionRoute kind={routeKind} phase={phase} waitingToReconnect={waitingToReconnect} unreachable={unreachable} rates={active ? trafficRates : null} activeConnections={status.active_connections} />
+        <details
+          className="connection-disclosure connection-profile-disclosure"
+          open={!compact || validProfiles.length === 0 ? true : undefined}
+        >
+          <summary className="connection-disclosure__summary">
+            <span>Profile and group</span>
+            <strong>{optimizerMode ? "Not used in Optimizer only" : displayedSelection?.name ?? "Choose a profile"}</strong>
+          </summary>
+        <div className="connection-profile-controls ui-action-surface">
+          <div className="connection-groups">
+            <SelectField
+              label="Groups"
+              shortcut="connection.group"
+              value={selectedGroup}
+              essentialHint={subscriptionManaged}
+              disabled={groupLocked || profileBusy || unreachable}
+              onChange={(event) => {
+                setChosenGroup(event.target.value);
+                setSelectedProfile("");
+              }}
+              hint={subscriptionManaged ? "Refresh this group from its subscription link in Profiles."
+                : layout === "detailed" ? "Choose a group to see its profiles." : undefined}
+            >
+              {[...groupOptions.values()].map((group) => (
+                <option key={group.name} value={group.name}>
+                  {group.name} · {group.subscription_managed ? "Subscription" : "Local"}
+                </option>
+              ))}
+            </SelectField>
+            <SelectField
+              label={active || waitingToReconnect ? "Profile to use" : t("connection.profile")}
+              shortcut="connection.profile"
+              value={displayedSelection?.name ?? ""}
+              disabled={groupLocked || validProfiles.length === 0 || profileBusy || unreachable}
+              onChange={(event) => setSelectedProfile(event.target.value)}
+              essentialHint={optimizerMode || groupLocked || active || waitingToReconnect}
+              hint={optimizerMode
+                ? "Optimizer only routes directly and needs no VPN profile or server."
+                : groupLocked ? "A connection change is in progress." : active || waitingToReconnect
+                ? "Choose another profile, then select Switch profile."
+                : status.last_profile && status.last_profile === displayedSelection?.name
+                  ? `Last connected profile remembered: ${status.last_profile}.`
+                  : layout === "detailed" ? "Choose a validated profile from this group." : undefined}
+            >
+              <option value="">Select a profile…</option>
+              {validProfiles.map((profile) => (
+                <option key={profile.name} value={profile.name}>{profile.name} ({profile.outbound ?? "outbound"})</option>
+              ))}
+            </SelectField>
+          </div>
+          {!subscriptionManaged && !compact && (
+            <div className="connection-profile-actions ui-action-footer ui-actions-end" role="group" aria-label="Profile transfer">
+              <Button shortcut="connection.import" icon={<Icon name="plus" size={15} />} disabled={unreachable || profileBusy} onClick={() => setProfileDialog("import")}>Import profile</Button>
+              <Button shortcut="connection.export" disabled={unreachable || profileBusy || !displayedSelection} onClick={() => void exportProfile()}>Export profile</Button>
+            </div>
+          )}
         </div>
+        </details>
+        {validProfiles.length === 0 && (
+          <EmptyState
+            title="No valid profiles"
+            description={optimizerMode
+              ? "Optimizer only needs no VPN profile. Import one only if you also want a VPN connection."
+              : subscriptionManaged ? "Refresh this group from its subscription link in Profiles." : "Import a share link or configuration into this group to connect."}
+          />
+        )}
+        {status.recovery &&
+          ["needs_confirmation", "guide_only", "failed"].includes(status.recovery.outcome) && (
+            <div className="connection-recovery" role="status">
+              <p className="ui-field__hint">{status.recovery.summary}</p>
+              {status.recovery.pending_confirmations > 0 && (
+                <>
+                  <p className="ui-field__hint">
+                    {status.recovery.pending_confirmations} recovery finding
+                    {status.recovery.pending_confirmations === 1 ? "" : "s"} waiting for your confirmation.
+                  </p>
+                  <Button
+                    size="sm"
+                    onClick={() => window.dispatchEvent(new Event(RECOVERY_REVIEW_EVENT))}
+                  >
+                    Review and confirm
+                  </Button>
+                </>
+              )}
+            </div>
+          )}
+      </Panel>
+  );
 
+  const connectionModePanel = (
+      <Panel
+        className="connection-mode-panel"
+        title={compact ? undefined : "Connection mode"}
+        tone="raised"
+        description={layout === "detailed"
+          ? "Choose how device traffic is captured. Mode changes are available while disconnected."
+          : undefined}
+      >
+        <details
+          className="connection-disclosure connection-mode-disclosure"
+          open={!compact || recoveryWarranted || Boolean(selectedModeIssue) || showNativeSetupTip ? true : undefined}
+        >
+          <summary className="connection-disclosure__summary">
+            <span>Connection mode</span>
+            <strong>{selectedMode.label}</strong>
+          </summary>
         <div className="connection-mode">
           <SelectField
-            label="Connection mode"
+            label="Mode"
+            essentialHint={active || Boolean(selectedModeIssue) || connectionMode === "optimizer" || connectionMode === "native"}
             shortcut="connection.mode"
             value={connectionMode}
             disabled={modeLocked}
@@ -797,7 +1524,8 @@ export const ConnectionScreen = ({
             hint={
               active
                 ? "Disconnect before changing connection mode."
-                : selectedModeIssue ?? selectedMode.description
+                : selectedModeIssue ?? (layout === "detailed" || connectionMode === "optimizer" || connectionMode === "native"
+                  ? selectedMode.description : undefined)
             }
           >
             {modeOptions.map((option) => {
@@ -816,7 +1544,7 @@ export const ConnectionScreen = ({
           </SelectField>
           {selectedModeIssue && (
             <p className="ui-field__error" role="alert">
-              <TruncatedText text={selectedModeIssue} maxChars={140} />
+              {selectedModeIssue}
             </p>
           )}
           {showNativeSetupTip && nativeSetupIssue && (
@@ -824,7 +1552,7 @@ export const ConnectionScreen = ({
               <div className="connection-tip__body">
                 <strong>Native macOS VPN profile (TUN) needs setup first</strong>
                 <p className="ui-field__hint connection-tip__text">
-                  <TruncatedText text={nativeSetupIssue} maxChars={200} />
+                  {nativeSetupIssue}
                 </p>
                 {tunHelperAvailable && (
                   <p className="ui-field__hint connection-tip__text">
@@ -864,7 +1592,7 @@ export const ConnectionScreen = ({
               <div className="connection-tip__body">
                 <strong>{currentModeTip.title}</strong>
                 <p className="ui-field__hint connection-tip__text">
-                  {currentModeTip.body}
+                  {layout === "compact" ? currentModeTip.compactBody : currentModeTip.body}
                 </p>
               </div>
               <Button size="sm" shortcut="connection.hide-tip" onClick={() => hideModeTip(currentModeTip)}>
@@ -872,7 +1600,17 @@ export const ConnectionScreen = ({
               </Button>
             </div>
           )}
+          <div className="connection-recovery">
+            <p className="ui-field__hint">
+              {layout === "compact" ? "Use recovery if the session gets stuck; it cleans up and reconnects."
+                : "If connecting or disconnecting gets stuck, recovery stops the session, restarts the core if needed and reconnects the same profile."}
+            </p>
+            <Button variant="danger" size="sm" loading={busyAction === "recover"} onClick={startEmergencyRecovery}>
+              {busyAction === "recover" ? "Recovering…" : "Emergency recovery"}
+            </Button>
+          </div>
         </div>
+        </details>
 
         {invalidProfiles.length > 0 && isAdvanced && (
           <div className="connection-invalid-profiles" role="note">
@@ -900,8 +1638,27 @@ export const ConnectionScreen = ({
           </p>
         )}
       </Panel>
+  );
 
-      <Panel title="Test" shortcut="connection.profile-test">
+  const testPanel = (
+      <Panel
+        className="connection-test-panel"
+        title="Network testing"
+        tone="raised"
+        description={layout === "detailed" ? "Test your connection and profile performance." : undefined}
+        actions={!compact && onNavigate
+          ? <Button size="sm" icon={<Icon name="activity" size={15} />} onClick={() => onNavigate("route-tester")}>Open Network Testing</Button>
+          : undefined}
+        shortcut="connection.profile-test"
+      >
+        <details
+          className="connection-disclosure connection-testing-disclosure"
+          open={!compact ? true : undefined}
+        >
+          <summary className="connection-disclosure__summary">
+            <span>Profile test and connection tests</span>
+            <span className="ui-field__hint">Optional</span>
+          </summary>
         <div className="connection-profile-test">
           <TextField
             label="Profile test URL"
@@ -913,24 +1670,21 @@ export const ConnectionScreen = ({
           <Button
             shortcut="connection.profile-test-run"
             loading={testingProfile}
-            disabled={!testProfile || !webUrl || unreachable || starting || stopping ||
-              modeBusy || runningAll || activeTestKind !== null}
-            onClick={() => {
-              if (!testProfile) return;
-              if (active) setProfileToTest(testProfile);
-              else startTest("url", testUrl, { profile: testProfile, active });
-            }}
+            disabled={profileTestDisabled}
+            onClick={runProfileTest}
           >
             Test URL &amp; ping
           </Button>
         </div>
-        <p className="ui-field__hint">
-          {!testProfile ? "Select a valid profile to test." : !webUrl
-            ? "Enter an HTTP or HTTPS address without login details."
-            : <>Test <bdi>{testProfile}</bdi> without switching your connection.
-              {active ? " Choose how to reach the profile server before sending test traffic."
-                : " TCP ping measures how long the profile takes to open. URL time includes the website’s reply."}</>}
-        </p>
+        {(!testProfile || !webUrl || layout === "detailed") && (
+          <p className="ui-field__hint">
+            {!testProfile ? "Select a valid profile to test." : !webUrl
+              ? "Enter an HTTP or HTTPS address without login details."
+              : <>Test <bdi>{testProfile}</bdi> without switching your connection.
+                {active ? " Choose how to reach the profile server before sending test traffic."
+                  : " TCP ping measures how long the profile takes to open. URL time includes the website’s reply."}</>}
+          </p>
+        )}
         <div role="status" className="connection-test-result__detail">
           {profileCheck && <>
             {previousProfileCheck && <span>Last test for <bdi>{profileCheck.profile}</bdi> · </span>}
@@ -948,11 +1702,13 @@ export const ConnectionScreen = ({
           open={advancedTestsOpen}
           onToggle={(event) => setAdvancedTestsOpen(event.currentTarget.open)}
         >
-          <summary>Advanced · Connection tests</summary>
+          <summary>{layout === "compact" ? "Connection tests" : "Advanced · Connection tests"}</summary>
           {advancedTestsOpen && (
             <Panel
-              title="Connection tests"
-              description="Quick checks through the active connection. Each test explains what it measures and shows a plain-language result."
+              title={layout === "detailed" ? "Connection tests" : undefined}
+              guidance={layout === "detailed"
+                ? "Quick checks through the active connection. Each test explains what it measures and shows a plain-language result."
+                : undefined}
               actions={<>
                 {(testError || Object.keys(testResults).length > 0) && activeTestKind === null && !runningAll &&
                   <Button size="sm" onClick={() => clearConnectionTestResults()}>Clear results</Button>}
@@ -969,13 +1725,15 @@ export const ConnectionScreen = ({
             >
               {testError && <ErrorBanner message={testError} />}
               <TestUrlField
-                label="Test URL or UDP echo endpoint"
+                label={layout === "compact" ? "Test URL / UDP endpoint" : "Test URL or UDP echo endpoint"}
                 shortcut="connection.test-url"
                 presetShortcut="connection.test-preset"
                 value={advancedTestUrl}
                 onChange={setAdvancedTestUrl}
+                essentialHint
                 hint={
-                  <span>
+                  layout === "compact" ? "HTTP(S) or udp://host:port."
+                  : <span>
                     URL / Ping uses http:// or https://. TCP speed tests use built-in HTTP test
                     endpoints. UDP speed tests use the built-in STUN round-trip by default; enter
                     udp://host:port to use a custom UDP echo server.
@@ -984,7 +1742,8 @@ export const ConnectionScreen = ({
               />
               {!active && (
                 <p className="ui-field__hint" role="status">
-                  Connect to run the full suite. The Profile test URL field works while disconnected.
+                  {layout === "compact" ? "Connect to run these tests."
+                    : "Connect to run the full suite. The Profile test URL field works while disconnected."}
                 </p>
               )}
               {runningAll && (
@@ -993,7 +1752,7 @@ export const ConnectionScreen = ({
                   {activeTestKind
                     ? `: ${CONNECTION_QUICK_TESTS.find((test) => test.kind === activeTestKind)?.label ?? activeTestKind}`
                     : "…"}
-                  . This keeps running if you switch screens.
+                  {layout === "detailed" && ". This keeps running if you switch screens."}
                 </p>
               )}
               <div className="connection-tests-grid">
@@ -1015,7 +1774,8 @@ export const ConnectionScreen = ({
                       >
                         {test.label}
                       </Button>
-                      <p className="ui-field__hint connection-test-card__description">{test.description}</p>
+                      {layout === "detailed" &&
+                        <p className="ui-field__hint connection-test-card__description">{test.description}</p>}
                       {job && (
                         <div className="connection-test-result" role="status">
                           <StatusBadge status={job.status} />
@@ -1032,7 +1792,7 @@ export const ConnectionScreen = ({
                   );
                 })}
               </div>
-              <div className="connection-test-tip" role="note">
+              {layout === "detailed" && <div className="connection-test-tip" role="note">
                 <strong>New to network tests?</strong>
                 <p>
                   Start with <strong>URL / Ping</strong> to confirm your connection answers. TCP
@@ -1044,13 +1804,141 @@ export const ConnectionScreen = ({
                   every test one by one and keeps going if you switch screens. Running tests never
                   changes your connection.
                 </p>
-              </div>
+              </div>}
             </Panel>
           )}
         </details>
+        </details>
       </Panel>
+  );
 
-      <div className="connection-metrics">
+  const liveTrafficPanel = (
+      <Panel
+        className="connection-live-traffic-panel"
+        title="Live traffic"
+        tone="raised"
+        guidance="Speed is calculated from the core's session byte counters while this screen collects samples. Latency comes from the last URL / Ping test."
+        shortcut="connection.live-traffic"
+        actions={<Badge tone={active ? "success" : "neutral"}>{active ? "Live" : "Idle"}</Badge>}
+      >
+        <div className="connection-live-traffic">
+          <div
+            className="connection-live-traffic__chart"
+            data-traffic-state={active ? "active" : "idle"}
+            role="img"
+            aria-label={active
+              ? "Live traffic samples collected while this screen is open"
+              : "No live traffic while disconnected"}
+          >
+            {active && trafficSamples.length >= 2 ? (
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                <polyline className="connection-live-chart__line connection-live-chart__line--down" points={trafficPoints("down")} />
+                <polyline className="connection-live-chart__line connection-live-chart__line--up" points={trafficPoints("up")} />
+              </svg>
+            ) : (
+              <div className="connection-live-traffic__placeholder">
+                <Icon name="activity" size={28} />
+                <p>{active ? "Waiting for traffic samples…" : "Connect to see live traffic"}</p>
+              </div>
+            )}
+          </div>
+          <p className="connection-live-traffic__legend">
+            <span><i className="connection-live-chart__swatch connection-live-chart__swatch--down" aria-hidden="true" />Download</span>
+            <span><i className="connection-live-chart__swatch connection-live-chart__swatch--up" aria-hidden="true" />Upload</span>
+            {trafficSamples.length > 0 && (
+              <span className="ui-field__hint">
+                Last {trafficSamples.length} sample{trafficSamples.length === 1 ? "" : "s"}
+              </span>
+            )}
+          </p>
+          <dl className="connection-live-metrics">
+            <div>
+              <dt>Download</dt>
+              <dd dir="ltr">{formatRate(liveDownRate)}</dd>
+            </div>
+            <div>
+              <dt>Upload</dt>
+              <dd dir="ltr">{formatRate(liveUpRate)}</dd>
+            </div>
+            <div>
+              <dt>Duration</dt>
+              <dd dir="ltr">{liveDuration}</dd>
+            </div>
+            <div>
+              <dt>Latency</dt>
+              <dd dir="ltr">{latencyText ?? "—"}</dd>
+            </div>
+          </dl>
+        </div>
+      </Panel>
+  );
+
+  const sessionDetailsInspector = (
+      <aside
+        id="connection-session-details"
+        className="connection-inspector"
+        aria-label="Session details"
+        hidden={!connectionDetailsOpen}
+      >
+        <header className="connection-inspector__header">
+          <div>
+            <h2 className="connection-inspector__title">Session details</h2>
+            <p className="ui-field__hint">
+              {active ? "Live session values reported by the core." : "Lifetime totals remain visible while disconnected."}
+            </p>
+          </div>
+          <div className="connection-inspector__actions">
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={connectionDetailsPinned ? "Unpin session details" : "Pin session details"}
+              aria-pressed={connectionDetailsPinned}
+              onClick={() => setConnectionDetailsPinned(!connectionDetailsPinned)}
+            >
+              {connectionDetailsPinned ? "Pinned" : "Pin"}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label="Close session details"
+              onClick={() => setConnectionDetailsOpen(false)}
+            >
+              Close
+            </Button>
+          </div>
+        </header>
+        <section className="connection-inspector__section" aria-label="Connection security">
+          <h3 className="connection-inspector__heading">Connection security</h3>
+          {active && !unreachable ? (
+            <PostQuantumConnection status={status.post_quantum} />
+          ) : (
+            <>
+              <dl className="connection-security">
+                <div>
+                  <dt>{t("pq.keyExchange")}</dt>
+                  <dd>—</dd>
+                </div>
+                <div>
+                  <dt>{t("pq.authentication")}</dt>
+                  <dd>—</dd>
+                </div>
+              </dl>
+              <p className="ui-field__hint">Connect to verify key exchange and peer authentication.</p>
+            </>
+          )}
+          {status.tls_negotiations && status.tls_negotiations.length > 0 && (
+            <dl className="connection-metrics__grid">
+              {status.tls_negotiations.map((negotiation) => (
+                <KeyValue key={negotiation.outbound} label={`TLS ${negotiation.outbound}`}>
+                  <span dir="ltr">
+                    {negotiation.key_exchange}
+                    {negotiation.reality_pqv_verified ? " · REALITY verified" : ""}
+                  </span>
+                </KeyValue>
+              ))}
+            </dl>
+          )}
+        </section>
         <Panel title="Traffic" tone="raised" shortcut="connection.traffic">
           <div className="connection-traffic-routes">
             {(["proxy", "direct"] as const).map((outcome) => {
@@ -1059,7 +1947,8 @@ export const ConnectionScreen = ({
               return (
                 <section key={outcome} className="connection-traffic-route" aria-label={title}>
                   <h3>{title}</h3>
-                  <p className="ui-field__hint">{outcome === "proxy" ? "Through the proxy" : "Direct to the destination"}</p>
+                  {layout === "detailed" &&
+                    <p className="ui-field__hint">{outcome === "proxy" ? "Through the proxy" : "Direct to the destination"}</p>}
                   <dl className="connection-metrics__grid">
                     <KeyValue label="Uploaded"><span dir="ltr">{bytes ? formatBytes(bytes.up) : "—"}</span></KeyValue>
                     <KeyValue label="Downloaded"><span dir="ltr">{bytes ? formatBytes(bytes.down) : "—"}</span></KeyValue>
@@ -1125,28 +2014,63 @@ export const ConnectionScreen = ({
             </dl>
           </Panel>
         )}
-      </div>
+      </aside>
+  );
 
-      {isAdvanced && (tunCapability || systemProxyCapability) && (
-        <Panel title="Backend readiness" shortcut="connection.readiness" description="Capability flags reported by the daemon for this build/platform.">
-          <ul className="connection-capabilities">
-            {[tunCapability, systemProxyCapability].filter(Boolean).map((capability) => (
-              <li key={capability!.key}>
-                <StatusBadge status={capability!.supported ? "supported" : "unimplemented"} />
-                <span className="ui-code" dir="ltr">
-                  <TruncatedText text={capability!.key} maxChars={40} dir="ltr" />
-                </span>
-                <TruncatedText text={capability!.detail} maxChars={120} />
-              </li>
-            ))}
-          </ul>
-          {!active && onOpenPermissions && (
-            <div>
-              <Button shortcut="connection.permissions" onClick={onOpenPermissions}>Review permissions and onboarding</Button>
-            </div>
-          )}
-        </Panel>
-      )}
+  return (
+    <div className="connection-screen" data-connection-state={phase}>
+      <LiveRegion message={starting ? startupText : headline} />
+      {unreachable && <p role="alert">Core unavailable. Connection and network settings are unconfirmed.</p>}
+      {error && !busyAction && <ErrorBanner message={error} action={<Button size="sm" onClick={retry} shortcut="connection.retry">Retry</Button>} />}
+      <div className="connection-layout">
+        <div className="connection-layout__hero">{connectionPanel}</div>
+        <div className={`connection-layout__body${connectionDetailsOpen ? " connection-layout__body--details-open" : ""}`}>
+          <div className="connection-main">
+            {liveTrafficPanel}
+            {compact && (
+              <div className="connection-quick-actions ui-action-surface" role="group" aria-label="Connection actions">
+                <Button size="sm" icon={<Icon name="activity" size={15} />} loading={testingProfile}
+                  disabled={profileTestDisabled} onClick={runProfileTest}>Test URL &amp; ping</Button>
+                {onNavigate && (
+                  <Button size="sm" icon={<Icon name="route" size={15} />}
+                    onClick={() => onNavigate("route-tester")}>Open Network Testing</Button>
+                )}
+                {!subscriptionManaged && (
+                  <div className="connection-quick-actions__profile ui-actions-end">
+                    <Button size="sm" disabled={unreachable || profileBusy || !displayedSelection}
+                      onClick={() => void exportProfile()}>Export profile</Button>
+                    <Button size="sm" icon={<Icon name="plus" size={14} />}
+                      disabled={unreachable || profileBusy} onClick={() => setProfileDialog("import")}>Import profile</Button>
+                  </div>
+                )}
+              </div>
+            )}
+            {testPanel}
+            {connectionModePanel}
+            {isAdvanced && (tunCapability || systemProxyCapability) && (
+              <Panel title="Backend readiness" shortcut="connection.readiness" guidance="Capability flags reported by the daemon for this build/platform.">
+                <ul className="connection-capabilities">
+                  {[tunCapability, systemProxyCapability].filter(Boolean).map((capability) => (
+                    <li key={capability!.key}>
+                      <StatusBadge status={capability!.supported ? "supported" : "unimplemented"} />
+                      <span className="ui-code" dir="ltr">
+                        <TruncatedText text={capability!.key} maxChars={40} dir="ltr" />
+                      </span>
+                      <TruncatedText text={capability!.detail} maxChars={120} />
+                    </li>
+                  ))}
+                </ul>
+                {!active && onOpenPermissions && (
+                  <div>
+                    <Button shortcut="connection.permissions" onClick={onOpenPermissions}>Review permissions and onboarding</Button>
+                  </div>
+                )}
+              </Panel>
+            )}
+          </div>
+          {sessionDetailsInspector}
+        </div>
+      </div>
 
       <CoreUpdateNotice
         initial={initialCoreUpdate}
@@ -1154,13 +2078,17 @@ export const ConnectionScreen = ({
         refreshKey={`${status.state}:${status.profile ?? ""}`}
       />
 
-      {profileToTest && (
-        <ProfileTestsDialog stayOpen profiles={[profileToTest]} defaultUrl={testUrl} onClose={() => setProfileToTest(null)} />
-      )}
-      {profileDialog === "import" && (
-        <ProfileImportDialog group={selectedGroup} onImported={importedProfile}
-          onSubscriptionAdded={addedSubscription} onClose={closeProfileDialog} />
-      )}
+      <DialogPresence present={Boolean(profileToTest)}>
+        {profileToTest && (
+          <ProfileTestsDialog stayOpen profiles={[profileToTest]} defaultUrl={testUrl} onClose={() => setProfileToTest(null)} />
+        )}
+      </DialogPresence>
+      <DialogPresence present={profileDialog === "import"}>
+        {profileDialog === "import" && (
+          <ProfileImportDialog group={selectedGroup} onImported={importedProfile}
+            onSubscriptionAdded={addedSubscription} onClose={closeProfileDialog} />
+        )}
+      </DialogPresence>
       <Dialog
         open={profileDialog === "export"}
         title="Export profile"
@@ -1187,6 +2115,16 @@ export const ConnectionScreen = ({
           before connecting. Traffic stops flowing until you reconnect.
         </p>
       </Dialog>
+
+      {recoverySession && (
+        <RecoverySessionDialog
+          session={recoverySession}
+          showLogs={isAdvanced}
+          onConfirm={() => void confirmRecoveryFinding()}
+          onCancelConfirmation={cancelRecoveryConfirmation}
+          onClose={() => closeRecoverySession("Recovery logs are saved in Logs & Events.")}
+        />
+      )}
     </div>
   );
 };

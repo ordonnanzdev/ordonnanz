@@ -24,6 +24,7 @@ interface TauriInternals {
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: TauriInternals;
+    isTauri?: boolean;
   }
 }
 
@@ -104,6 +105,8 @@ export const daemonRequest = async <T>(
 export const connectionNotifications = (enabled: boolean): Promise<string[]> =>
   invokeHost("connection_notifications", { enabled });
 
+export const openDocumentation = (): Promise<void> => invokeHost("open_documentation");
+
 export const daemonStatus = (): Promise<StatusResponse> => invokeHost("daemon_status");
 
 export type ReleaseCheck =
@@ -142,6 +145,7 @@ export interface CoreUpdateStatus {
 
 export interface CoreUpdateOutcome {
   updated: boolean;
+  live_updated: boolean;
   was_connected: boolean;
   reconnected: boolean;
   installed_core_updated: boolean;

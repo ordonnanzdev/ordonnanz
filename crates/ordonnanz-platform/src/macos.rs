@@ -716,12 +716,25 @@ const PF_ANCHOR_STATEMENT: &str = "anchor \"ordonnanz\"";
 /// every other service on that address (for example a provider panel) instead of letting it
 /// reach the tunnel. Only the configured server addresses receive that address-wide pass.
 pub fn pf_rules(interface: &str, permits: &[SocketAddr]) -> String {
+    pf_rules_with_private_direct(interface, permits, false)
+}
+
+fn pf_rules_with_private_direct(
+    interface: &str,
+    permits: &[SocketAddr],
+    private_direct: bool,
+) -> String {
     let mut rules =
         String::from("table <ordonnanz_direct> persist\nblock drop all\npass on lo0 all\n");
     rules.push_str(&format!(
         "pass out on {interface} all keep state (if-bound)\n"
     ));
     rules.push_str("pass out quick proto { tcp udp } to <ordonnanz_direct> keep state\n");
+    if private_direct {
+        for cidr in crate::PRIVATE_NETWORK_CIDRS {
+            rules.push_str(&format!("pass out quick to {cidr} keep state\n"));
+        }
+    }
     for permit in permits {
         rules.push_str(&format!(
             "pass out quick proto {{ tcp udp }} to {} keep state\n",
@@ -1002,6 +1015,7 @@ pub struct MacosPlatform<R = SystemRunner> {
     persistent_kill_switch: bool,
     defer_direct_during_switch: bool,
     allow_all_direct: bool,
+    private_direct: bool,
 }
 
 impl MacosPlatform<SystemRunner> {
@@ -1036,6 +1050,7 @@ impl<R: CommandRunner> MacosPlatform<R> {
             persistent_kill_switch: false,
             defer_direct_during_switch: false,
             allow_all_direct: false,
+            private_direct: false,
         }
     }
 
@@ -1052,6 +1067,27 @@ impl<R: CommandRunner> MacosPlatform<R> {
     /// Permit all outbound traffic on the physical interface for Optimizer-only mode.
     pub fn set_allow_all_direct(&mut self, enabled: bool) {
         self.allow_all_direct = enabled;
+    }
+
+    /// Permit built-in private IPv4/IPv6 ranges through the PF guard without adding routes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a PF error when the active anchor cannot be replaced; the previous setting is
+    /// restored.
+    pub fn set_private_direct(&mut self, enabled: bool) -> Result<(), PlatformError> {
+        if self.private_direct == enabled {
+            return Ok(());
+        }
+        self.private_direct = enabled;
+        if !self.state.drop_rule && !self.holding_profile_switch {
+            return Ok(());
+        }
+        if let Err(error) = self.replace_pf_anchor() {
+            self.private_direct = !enabled;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Set or clear the physical default-route gateway used for the server permit route.
@@ -1450,7 +1486,11 @@ impl<R: CommandRunner> MacosPlatform<R> {
             "pass quick on lo0 all\n".to_string()
         } else {
             let interface = self.interface()?;
-            let rules = pf_rules(&interface, &self.state.permits);
+            let include_private = self.private_direct
+                && !self.persistent_kill_switch
+                && !self.defer_direct_during_switch;
+            let rules =
+                pf_rules_with_private_direct(&interface, &self.state.permits, include_private);
             let rules = if self.defer_direct_during_switch {
                 rules.replace(DIRECT_RULE, "")
             } else {
@@ -2104,6 +2144,95 @@ mod tests {
     }
 
     #[test]
+    fn private_direct_pf_rules_cover_builtin_ranges_and_respect_switches() {
+        let rules = pf_rules_with_private_direct("utun7", &[], true);
+        for cidr in crate::PRIVATE_NETWORK_CIDRS {
+            assert!(
+                rules.contains(&format!("pass out quick to {cidr} keep state\n")),
+                "missing private permit for {cidr}: {rules}"
+            );
+        }
+        let without = pf_rules_with_private_direct("utun7", &[], false);
+        assert!(!without.contains("192.168.0.0/16"));
+        assert!(!without.contains("fc00::/7"));
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut platform = MacosPlatform::with_runner(RecordingRunner {
+            calls: Arc::clone(&calls),
+            services: "",
+        });
+        platform.set_interface("utun9");
+        platform.set_physical_interface("en0");
+        platform.install_drop_rule().expect("guard");
+        platform
+            .set_private_direct(true)
+            .expect("enable private direct");
+        let enabled = calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .rev()
+            .find_map(|call| call.stdin.clone())
+            .expect("PF rules");
+        assert!(enabled.contains("pass out quick to 10.0.0.0/8 keep state\n"));
+        assert!(enabled.contains("pass out quick to fe80::/10 keep state\n"));
+
+        platform.configure_persistent_kill_switch(true);
+        platform.replace_pf_anchor().expect("kill switch anchor");
+        let killed = calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .rev()
+            .find_map(|call| call.stdin.clone())
+            .expect("PF rules");
+        assert!(
+            !killed.contains("192.168.0.0/16"),
+            "kill switch must block direct private traffic: {killed}"
+        );
+        assert!(killed.ends_with("block drop quick all label \"ordonnanz-kill-switch\"\n"));
+
+        platform.configure_persistent_kill_switch(false);
+        platform
+            .set_private_direct(false)
+            .expect("disable private direct");
+        let disabled = calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .rev()
+            .find_map(|call| call.stdin.clone())
+            .expect("PF rules");
+        assert!(!disabled.contains("192.168.0.0/16"));
+
+        platform
+            .set_private_direct(true)
+            .expect("re-enable private direct");
+        platform.defer_profile_switch_direct();
+        platform.replace_pf_anchor().expect("deferred anchor");
+        let deferred = calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .rev()
+            .find_map(|call| call.stdin.clone())
+            .expect("PF rules");
+        assert!(!deferred.contains("192.168.0.0/16"));
+        assert!(!deferred.contains("to <ordonnanz_direct>"));
+        platform
+            .finish_profile_switch_direct(&[])
+            .expect("publish private direct");
+        let published = calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .rev()
+            .find_map(|call| call.stdin.clone())
+            .expect("PF rules");
+        assert!(published.contains("pass out quick to 192.168.0.0/16 keep state\n"));
+    }
+
+    #[test]
     fn persistent_kill_switch_limits_idle_dns_to_the_reserved_socket() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut platform = MacosPlatform::with_runner(RecordingRunner {
@@ -2548,6 +2677,7 @@ default            192.168.50.1       UGScIg                en1
         assert!(rules.contains("pass on lo0 all\n"));
         assert!(rules.contains("pass out on utun7 all keep state (if-bound)\n"));
         assert!(rules.contains("pass out quick proto { tcp udp } to 203.0.113.9 keep state\n"));
+        assert!(!rules.contains("192.168.0.0/16"));
         assert!(pf_main_has_anchor(
             "anchor \"com.apple/*\"\nanchor \"ordonnanz\"\n"
         ));

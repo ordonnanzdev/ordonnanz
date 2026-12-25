@@ -1,6 +1,5 @@
 .i18n-root { min-height: 100%; }
 [dir="rtl"] .app-shell__list, [dir="rtl"] .ui-kv { text-align: start; }
 [dir="rtl"] .ui-code, [dir="rtl"] code, [dir="rtl"] .ltr-value { direction: ltr; unicode-bidi: isolate; }
-[dir="rtl"] .ui-tabs__list { flex-direction: row; }
-[dir="rtl"] .ui-dialog__footer, [dir="rtl"] .app-shell__actions { justify-content: flex-start; }
+[dir="rtl"] .ui-tabs:not(.ui-tabs--vertical) .ui-tabs__list { flex-direction: row; }
 .input-rtl { text-align: start; }

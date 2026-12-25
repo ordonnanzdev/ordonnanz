@@ -39,6 +39,8 @@ pub mod policy;
 #[cfg(not(target_os = "android"))]
 pub mod rate;
 #[cfg(not(target_os = "android"))]
+pub mod recovery;
+#[cfg(not(target_os = "android"))]
 pub mod resources;
 #[cfg(not(target_os = "android"))]
 pub mod restore;

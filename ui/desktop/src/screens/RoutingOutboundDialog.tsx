@@ -3,6 +3,7 @@ import { outboundLacksHybrid, profilePolicy, SECURITY_TIPS, SecurityTip } from "
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { SecretInput } from "../components/SecretInput";
 import {
+  ContextHelp,
   Badge,
   Button,
   Dialog,
@@ -493,6 +494,7 @@ export const RoutingOutboundDialog = ({
       size="wide"
       className="routing-outbound-dialog"
       title={index === null ? "Add outbound" : "Edit outbound" + (existingTag ? ": " + existingTag : "")}
+      guidance="An outbound names a proxy path. Choose its server and transport, then optionally add a rule. Nothing is applied yet. Apply the draft in Routing Core to activate it."
       onClose={onClose}
       footer={<DialogActions dismiss={
         <Button onClick={onClose} disabled={busy}>Cancel</Button>
@@ -502,21 +504,15 @@ export const RoutingOutboundDialog = ({
           </Button>
       } />}
     >
-      <p className="ui-field__hint">
-        An outbound is a named proxy path. Choose where it connects, how it is secured, and
-        optionally route matching destinations or all unmatched traffic through it. Nothing is
-        applied yet — you still apply the routing configuration from Routing Core.
-      </p>
-
       {hasErrors && (
         <ErrorBanner message="Fix the highlighted fields below before saving this outbound." />
       )}
 
       <section className="routing-outbound-dialog__section" aria-labelledby={baseId + "-destination-title"}>
         <header className="routing-outbound-dialog__section-head">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3 id={baseId + "-destination-title"}>1. Where it connects</h3>
-            <p className="ui-field__hint">Server destination and the credentials your provider gave you.</p>
+            <ContextHelp label="About the server fields"><p className="ui-field__hint">Server destination and the credentials your provider gave you.</p></ContextHelp>
           </div>
           <div className="routing-outbound-dialog__chips">
             <Badge tone="accent">{outboundKindLabel(kind)}</Badge>
@@ -536,9 +532,9 @@ export const RoutingOutboundDialog = ({
 
       <section className="routing-outbound-dialog__section" aria-labelledby={baseId + "-security-title"}>
         <header className="routing-outbound-dialog__section-head">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3 id={baseId + "-security-title"}>2. Security and transport</h3>
-            <p className="ui-field__hint">How the connection is encrypted and framed. Keep defaults unless your provider specifies otherwise.</p>
+            <ContextHelp label="About security and transport"><p className="ui-field__hint">How the connection is encrypted and framed. Keep defaults unless your provider specifies otherwise.</p></ContextHelp>
           </div>
           <div className="routing-outbound-dialog__chips">
             <Badge tone={tlsModeOf(draft) === "none" ? "neutral" : "success"}>{tlsLabel(draft)}</Badge>
@@ -556,9 +552,9 @@ export const RoutingOutboundDialog = ({
 
       <section className="routing-outbound-dialog__section" aria-labelledby={baseId + "-routing-title"}>
         <header className="routing-outbound-dialog__section-head">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3 id={baseId + "-routing-title"}>3. Routing</h3>
-            <p className="ui-field__hint">Decide what traffic uses this outbound. You can also change this later in the rules list.</p>
+            <ContextHelp label="About outbound rules"><p className="ui-field__hint">Decide what traffic uses this outbound. You can also change this later in the rules list.</p></ContextHelp>
           </div>
         </header>
         <Switch
@@ -569,6 +565,7 @@ export const RoutingOutboundDialog = ({
           }}
           disabled={busy}
           label="Use as final fallback for unmatched traffic"
+          essentialHint
           hint={
             makeFinal
               ? "Unmatched traffic will use " + (tag.trim() || "this outbound") + " instead of " + currentFinal + "."
@@ -601,7 +598,7 @@ export const RoutingOutboundDialog = ({
           }}
           disabled={busy}
           label="Add a routing rule for this outbound"
-          hint="Appends one rule that sends matching traffic to this outbound. Earlier rules win; reorder if needed."
+          essentialHint hint="Appends one rule that sends matching traffic to this outbound. Earlier rules win; reorder if needed."
         />
         {ruleEnabled && (
           <div className="routing-outbound-dialog__rule" role="group" aria-label="New routing rule">
@@ -642,12 +639,15 @@ export const RoutingOutboundDialog = ({
 
       <section className="routing-outbound-dialog__section" aria-labelledby={baseId + "-live-title"}>
         <header className="routing-outbound-dialog__section-head">
-          <div>
+          <div className="ui-panel__heading-with-help">
             <h3 id={baseId + "-live-title"}>4. Live test</h3>
-            <p className="ui-field__hint">
-              Test the server’s TCP endpoint in the background or run the daemon checker on the draft.
-              Find the server result in the Outbounds table when that endpoint is configured.
-            </p>
+            <ContextHelp label="About the outbound checks">
+              <p className="ui-field__hint">
+                Test the server’s TCP endpoint in the background or run the daemon checker on the draft.
+                Server TCP only proves the daemon can open a TCP connection. Credentials and the proxy
+                handshake are checked when you connect.
+              </p>
+            </ContextHelp>
           </div>
           <div className="routing-outbound-dialog__actions">
             <Button size="sm" loading={serverTest?.running} disabled={busy} onClick={testServer}>
@@ -675,13 +675,13 @@ export const RoutingOutboundDialog = ({
         {(testResult || checkResult) && (
           <div className="routing-live-test" role="status" aria-live="polite">
             <div className="log-table-wrap" role="region" aria-label="Outbound test results" tabIndex={0}>
-              <table className="routing-live-table">
+              <table className="ui-table routing-live-table">
                 <caption className="ui-visually-hidden">Live outbound test results</caption>
                 <thead>
                   <tr>
                     <th scope="col">Check</th>
                     <th scope="col">Result</th>
-                    <th scope="col">Latency</th>
+                    <th scope="col" data-align="end">Latency</th>
                     <th scope="col">Detail</th>
                   </tr>
                 </thead>
@@ -695,7 +695,7 @@ export const RoutingOutboundDialog = ({
                       <td>
                         <StatusBadge status={testResult.status === "reachable" ? "Reachable" : "Failed"} />
                       </td>
-                      <td dir="ltr">{testResult.latency_ms != null ? testResult.latency_ms + " ms" : "—"}</td>
+                      <td dir="ltr" data-align="end">{testResult.latency_ms != null ? testResult.latency_ms + " ms" : "—"}</td>
                       <td className="routing-live-table__detail"><TruncatedText text={testResult.detail} maxChars={160} /></td>
                     </tr>
                   )}
@@ -731,11 +731,6 @@ export const RoutingOutboundDialog = ({
             )}
           </div>
         )}
-        <p className="ui-field__hint">
-          Server TCP only proves the daemon can open a TCP connection to the address and port; your
-          provider credentials and the proxy protocol handshake are checked when you connect a
-          profile. Draft validation checks the routing document without applying it.
-        </p>
       </section>
     </Dialog>
   );

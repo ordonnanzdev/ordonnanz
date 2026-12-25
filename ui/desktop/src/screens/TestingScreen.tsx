@@ -2,6 +2,7 @@ import { notify } from "../notifications";
 import { useEffect, useMemo, useState } from "react";
 import { testingApi, type TestJobView, type TestListResponse, type TestRequest } from "../daemonApi";
 import { useI18n } from "../i18n";
+import { useDesktopLayout } from "../desktopLayout";
 import {
   Button,
   EmptyState,
@@ -67,6 +68,7 @@ export const TestingScreen = ({
   defaultServices = ["dns", "stun", "canary"],
 }: TestingScreenProps) => {
   const { t } = useI18n();
+  const { layout } = useDesktopLayout();
   const [jobs, setJobs] = useState<TestJobView[]>(initial?.jobs ?? []);
   const [dismissed, setDismissed] = useState(dismissedJobs);
   const visibleJobs = useMemo(() => jobs.filter((job) => !dismissed.has(jobKey(job))), [jobs, dismissed]);
@@ -179,9 +181,10 @@ export const TestingScreen = ({
       {error && <ErrorBanner message={error} />}
 
       <Panel
+        className="testing-form-panel"
         title={t("nav.testing")}
         shortcut="testing.form"
-        description={`Tunnel-aware network tests with bounded concurrency (${concurrency}). Results report unknown rather than faking success when transport is unsupported.`}
+        guidance={`Tunnel-aware network tests with bounded concurrency (${concurrency}). Results report unknown rather than faking success when transport is unsupported.`}
         actions={<Button shortcut="testing.refresh" onClick={() => { void act(async () => { await refresh(); }); }}>{t("common.refresh")}</Button>}
       >
         <div className="testing-form">
@@ -225,8 +228,11 @@ export const TestingScreen = ({
             placeholder={kind === "udp_download" || kind === "udp_upload" ? "udp://host:port" : "https://www.gstatic.com/generate_204"}
             hint={
               kind === "udp_download" || kind === "udp_upload"
-                ? "UDP tests use the built-in STUN round-trip by default; choose Custom URL to enter a udp://host:port echo endpoint."
-                : "URL tests time the website’s reply through the active profile. Ping only times opening the TCP stream."
+                ? layout === "compact" ? "Optional: udp://host:port."
+                  : "UDP tests use the built-in STUN round-trip by default; choose Custom URL to enter a udp://host:port echo endpoint."
+                : layout === "detailed"
+                  ? "URL tests time the website’s reply through the active profile. Ping only times opening the TCP stream."
+                  : undefined
             }
           />
         )}
@@ -253,23 +259,24 @@ export const TestingScreen = ({
             </div>
           </fieldset>
         )}
-        <div className="ui-actions-end">
+        <div className={layout === "compact" ? "ui-actions-end ui-action-footer" : "ui-actions-end"}>
           <Button variant="primary" shortcut="testing.run" loading={busy} onClick={startTest} disabled={busy || (kind === "url" && !url.trim())}>
             Run test
           </Button>
         </div>
       </Panel>
 
-      <div className="testing-layout">
-        <Panel title={`Test jobs (${visibleJobs.length})`} shortcut="testing.jobs"
-          description="Queued, running and finished tests. Clearing finished jobs removes them from this desktop view."
+      <div className={`testing-layout${selected ? " testing-layout--with-result" : ""}`}>
+        <Panel className="testing-jobs-panel" title={`Test jobs (${visibleJobs.length})`} shortcut="testing.jobs"
+          guidance="Queued, running and finished tests. Clearing finished jobs removes them from this desktop view."
           actions={visibleJobs.some((job) => isTerminalTest(job.status)) &&
             <Button onClick={() => clearFinishedJobs(visibleJobs)}>Clear finished jobs</Button>}>
           {visibleJobs.length === 0 ? (
-            <EmptyState title="No test jobs yet" description="Run a URL, exit IP or service test to inspect results." />
+            <EmptyState title="No test jobs yet"
+              description={layout === "detailed" ? "Run a URL, exit IP or service test to inspect results." : undefined} />
           ) : (
             <div className="log-table-wrap">
-              <table className="log-table testing-jobs-table">
+              <table className="ui-table log-table testing-jobs-table">
                 <caption className="ui-visually-hidden">Network test jobs</caption>
                 <colgroup><col /><col /><col /><col /><col /></colgroup>
                 <thead>
@@ -278,7 +285,7 @@ export const TestingScreen = ({
                     <th scope="col">Kind</th>
                     <th scope="col">Status</th>
                     <th scope="col">Summary</th>
-                    <th scope="col">Actions</th>
+                    <th scope="col" className="ui-cell-actions">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -296,7 +303,7 @@ export const TestingScreen = ({
                       <td>{testKindLabel(job.kind)}</td>
                       <td><StatusBadge status={job.status} /></td>
                       <td><TruncatedText text={outcomeSummary(job)} maxChars={90} /></td>
-                      <td>
+                      <td className="ui-cell-actions">
                         {isTerminalTest(job.status) ? (
                           <Button size="sm" aria-label={`Clear test job #${job.id}`}
                             onClick={() => clearFinishedJobs([job])}>Clear</Button>
@@ -313,7 +320,7 @@ export const TestingScreen = ({
         </Panel>
 
         {selected && (
-          <Panel title={`Result: job #${selected.id}`} shortcut="testing.result" description={`${testKindLabel(selected.kind)} · ${selected.status}`}>
+          <Panel className="testing-result-panel" title={`Result: job #${selected.id}`} shortcut="testing.result" description={`${testKindLabel(selected.kind)} · ${selected.status}`}>
             <dl className="connection-metrics__grid">
               <KeyValue label="Status"><StatusBadge status={selected.status} /></KeyValue>
               <KeyValue label="Latency">
@@ -334,9 +341,7 @@ export const TestingScreen = ({
             </dl>
             {selected.error && <ErrorBanner message={selected.error} />}
             {selected.result && (
-              <p className="ui-field__hint">
-                <TruncatedText text={selected.result.detail} maxChars={120} />
-              </p>
+              <p className="ui-field__hint">{selected.result.detail}</p>
             )}
             {selected.result && selected.result.service_results.length > 0 && (
               <ul className="profiles-diagnostics" aria-label="Service check results">
@@ -344,7 +349,7 @@ export const TestingScreen = ({
                   <li key={service.name}>
                     <StatusBadge status={`${service.name}: ${service.status}`}
                       tone={service.status === "pass" ? "success" : service.status === "fail" ? "danger" : "warning"} />
-                    <TruncatedText text={service.detail} maxChars={90} />
+                    {service.detail}
                   </li>
                 ))}
               </ul>

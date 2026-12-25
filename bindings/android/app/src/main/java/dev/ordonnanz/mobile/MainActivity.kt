@@ -42,14 +42,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    ApkUpdateHelper.check()
-                    kotlinx.coroutines.delay(30 * 60 * 1000L)
-                }
-            }
-        }
         setContent {
             val state by TunnelRuntime.controller.state.collectAsStateWithLifecycle()
             val apkUpdate by ApkUpdateHelper.status.collectAsStateWithLifecycle()
@@ -73,6 +65,14 @@ class MainActivity : ComponentActivity() {
                     onConfirmApk = { ApkUpdateHelper.confirm(this, vpnDisconnected()) },
                     onCancelApk = { ApkUpdateHelper.cancel(this) },
                 )
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    ApkUpdateHelper.check()
+                    kotlinx.coroutines.delay(30 * 60 * 1000L)
+                }
             }
         }
     }

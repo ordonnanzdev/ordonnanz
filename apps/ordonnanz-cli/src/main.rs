@@ -754,10 +754,6 @@ fn explain(args: &ExplainArgs) -> anyhow::Result<ExitCode> {
     };
 
     let route = &config.config().route;
-    if route.uses_balancing() && route.rules.iter().any(|rule| !rule.domain_regex.is_empty()) {
-        anyhow::bail!("cannot explain balanced routing with a domain regular expression");
-    }
-
     let (source_indexes, rules): (Vec<_>, Vec<_>) = route
         .rules
         .iter()
@@ -778,6 +774,7 @@ fn explain(args: &ExplainArgs) -> anyhow::Result<ExitCode> {
                     domains: rule.domain.clone(),
                     domain_suffixes: rule.domain_suffix.clone(),
                     domain_keywords: rule.domain_keyword.clone(),
+                    domain_regexes: rule.domain_regex.clone(),
                     cidrs: rule.ip_cidr.clone(),
                     geosites: rule.geosite.clone(),
                     geoips: rule.geoip.clone(),

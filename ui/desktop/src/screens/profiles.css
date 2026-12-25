@@ -1,4 +1,6 @@
 .profiles-screen { display: flex; flex-direction: column; gap: var(--space-4); }
+.profiles-toolbar .action-disclosure > summary { min-block-size: 36px; }
+.profiles-toolbar .action-disclosure__menu { inset-inline-start: 0; inset-inline-end: auto; }
 .profiles-import { border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); background: var(--surface-raised); display: flex; flex-direction: column; gap: var(--space-3); }
 .client-import-list { display: flex; flex-direction: column; gap: var(--space-3); min-inline-size: 0; }
 .client-import-source { border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); background: var(--surface-raised); display: flex; flex-direction: column; gap: var(--space-2); min-inline-size: 0; }
@@ -14,7 +16,7 @@
 .profiles-import-result { display: flex; flex-direction: column; gap: var(--space-2); }
 .profiles-diagnostics { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); font-size: 13px; }
 .profiles-diagnostics li { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
-.profiles-table-wrap { overflow-x: auto; inline-size: 100%; min-inline-size: 0; max-inline-size: 100%; }
+.profiles-table-wrap { overflow-x: auto; inline-size: 100%; min-inline-size: 0; max-inline-size: 100%; margin-block-start: var(--space-3); }
 .profiles-table { inline-size: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
 .profiles-table__column--profile { inline-size: 10rem; }
 .profiles-table__column--group { inline-size: 6.5rem; }
@@ -31,8 +33,11 @@
 .profiles-detail-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 
 .profiles-toolbar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-2); }
-div.profiles-toolbar, .profiles-detail-actions { justify-content: flex-end; }
-.profiles-toolbar [aria-pressed="true"] { background: var(--selected); border-color: var(--primary); }
+.profiles-detail-actions { justify-content: flex-end; }
+.profiles-actions { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); align-items: flex-start; }
+.profiles-actions > .ui-toolbar__leading { flex-wrap: wrap; gap: var(--space-2) var(--space-4); }
+.profiles-actions__tools { margin-inline-start: auto; justify-content: flex-end; }
+.profiles-groups { margin-block: var(--space-1); }
 .profiles-table th[draggable="true"] { cursor: grab; }
 .profiles-column-options { display: grid; gap: var(--space-1); }
 .profiles-column-option { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }

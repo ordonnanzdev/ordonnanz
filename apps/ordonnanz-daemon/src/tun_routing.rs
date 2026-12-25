@@ -23,6 +23,7 @@ use ordonnanz_client_core::connector::{
     OutboundConfig, connect_outbound, connect_outbound_udp, connect_pooled,
 };
 use ordonnanz_client_core::datagrams::{DatagramHalves, DatagramReceiver, DatagramSender};
+use ordonnanz_client_core::flows::{AppRouteHint, AppRoutePolicy};
 use ordonnanz_client_core::netstack::FlowDialer;
 use ordonnanz_client_core::outbound::{OutboundError, OutboundIo, XhttpPool};
 use ordonnanz_client_core::tun::BoxFuture;
@@ -262,6 +263,10 @@ impl FlowDialer for RoutedFlowDialer {
         self.domains.scheduling_hint(ip)
     }
 
+    fn resolved_domain(&self, ip: IpAddr) -> Option<String> {
+        self.domains.lookup(ip)
+    }
+
     fn dial(
         &self,
         target: Target,
@@ -298,81 +303,76 @@ impl FlowDialer for RoutedFlowDialer {
     ) -> BoxFuture<'static, Result<Box<dyn OutboundIo>, OutboundError>> {
         let snapshot = self.runtime.snapshot();
         let pool = Some((self.pool.clone(), snapshot.generation()));
-        let decision = route_decision(&snapshot, &self.domains, &target, Network::Tcp);
-        let matches_ip = match target.host {
-            Host::Ipv4(ip) => key.destination == SocketAddr::new(ip.into(), target.port),
-            Host::Ipv6(ip) => key.destination == SocketAddr::new(ip.into(), target.port),
-            Host::Domain(_) => false,
-        };
-        if let Some((revision, name)) = matches_ip
-            .then(|| self.download_route(&snapshot, key, &decision.1))
-            .flatten()
-        {
-            let dialer = self.clone();
-            let key = key.clone();
-            let observer = observer.clone();
-            return Box::pin(async move {
-                let attempt = dial_selected(
-                    None,
-                    None,
-                    None,
-                    dialer.direct_egress.clone(),
-                    target.clone(),
-                    DIRECT_OUTBOUND.into(),
-                );
-                if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), attempt).await
-                {
-                    let mut info = decision.1;
-                    info.outbound = name;
-                    info.outcome = ordonnanz_client_core::FlowOutcome::Direct;
-                    info.stage = "gaming-download".into();
-                    info.balancer = None;
-                    observer.decided(flow_id, &key, &info);
-                    return Ok(stream);
-                }
-                dialer.downloads.failed(revision);
-                let (outbound, config) = prepare_measured_route(
-                    snapshot,
-                    &dialer.domains,
-                    decision,
-                    Network::Tcp,
-                    flow_id,
-                    &key,
-                    &observer,
-                )
-                .await;
-                dial_selected(
+        let dialer = self.clone();
+        let key = key.clone();
+        let observer = observer.clone();
+        Box::pin(async move {
+            let (mut outbound, mut info) =
+                route_decision(&snapshot, &dialer.domains, &target, Network::Tcp);
+            let app_hint = app_route_policy(&observer, flow_id)
+                .await
+                .map(|policy| policy.hint_for(info.domain.as_deref(), key.destination.ip()))
+                .unwrap_or(AppRouteHint::Inherit);
+            if app_hint != AppRouteHint::Inherit {
+                apply_app_route(&snapshot, &mut outbound, &mut info, app_hint);
+                observer.decided(flow_id, &key, &info);
+                let config = snapshot.outbound(&outbound).cloned();
+                return dial_selected(
                     pool,
-                    dialer.worker,
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    dialer.worker.clone(),
                     config,
                     dialer.direct_egress,
                     target,
                     outbound,
                 )
-                .await
-            });
-        }
-        let selection = prepare_measured_route(
-            snapshot,
-            &self.domains,
-            decision,
-            Network::Tcp,
-            flow_id,
-            key,
-            observer,
-        );
-
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let worker = self.worker.clone();
-        let direct_egress = self.direct_egress.clone();
-        Box::pin(async move {
-            let (outbound, config) = selection.await;
+                .await;
+            }
+            let matches_ip = match target.host {
+                Host::Ipv4(ip) => key.destination == SocketAddr::new(ip.into(), target.port),
+                Host::Ipv6(ip) => key.destination == SocketAddr::new(ip.into(), target.port),
+                Host::Domain(_) => false,
+            };
+            if matches_ip {
+                if let Some((revision, name)) = dialer.download_route(&snapshot, &key, &info) {
+                    let attempt = dial_selected(
+                        None,
+                        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                        None,
+                        None,
+                        dialer.direct_egress.clone(),
+                        target.clone(),
+                        DIRECT_OUTBOUND.into(),
+                    );
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(Duration::from_secs(3), attempt).await
+                    {
+                        info.outbound = name;
+                        info.outcome = ordonnanz_client_core::FlowOutcome::Direct;
+                        info.stage = "gaming-download".into();
+                        info.balancer = None;
+                        observer.decided(flow_id, &key, &info);
+                        return Ok(stream);
+                    }
+                    dialer.downloads.failed(revision);
+                }
+            }
+            let (outbound, config) = prepare_measured_route(
+                snapshot,
+                &dialer.domains,
+                (outbound, info),
+                Network::Tcp,
+                flow_id,
+                &key,
+                &observer,
+            )
+            .await;
             dial_selected(
                 pool,
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                worker,
+                dialer.worker,
                 config,
-                direct_egress,
+                dialer.direct_egress,
                 target,
                 outbound,
             )
@@ -579,6 +579,66 @@ async fn connect_direct_udp(
         }),
         Box::new(DirectDatagramReceiver { socket }),
     ))
+}
+
+/// Wait briefly for socket attribution to resolve a custom app rule.
+async fn app_route_policy(
+    observer: &Arc<dyn FlowObserver>,
+    flow_id: u64,
+) -> Option<AppRoutePolicy> {
+    let mut receiver = observer.app_route(flow_id)?;
+    let pending = { receiver.borrow_and_update().is_none() };
+    if pending {
+        let _ = tokio::time::timeout(Duration::from_millis(5), receiver.changed()).await;
+    }
+    receiver.borrow().clone()
+}
+
+/// Apply an explicit user app route without changing the profile or DNS setup.
+fn apply_app_route(
+    snapshot: &RuntimeSnapshot,
+    outbound: &mut String,
+    info: &mut FlowRouteInfo,
+    hint: AppRouteHint,
+) {
+    use ordonnanz_client_core::FlowOutcome;
+    let chosen = match hint {
+        AppRouteHint::Direct => Some(DIRECT_OUTBOUND.to_string()),
+        AppRouteHint::Vpn => {
+            if info.outcome == FlowOutcome::Proxy && snapshot.outbound(&info.outbound).is_some() {
+                Some(info.outbound.clone())
+            } else {
+                let usable = |tag: &str| {
+                    tag != DIRECT_OUTBOUND
+                        && tag != REJECT_OUTBOUND
+                        && snapshot.outbound(tag).is_some()
+                };
+                let final_tag = snapshot.router().final_outbound();
+                if usable(final_tag) {
+                    Some(final_tag.to_string())
+                } else {
+                    snapshot
+                        .outbounds()
+                        .find(|(tag, _)| usable(tag))
+                        .map(|(tag, _)| tag.to_string())
+                }
+            }
+        }
+        AppRouteHint::Inherit => None,
+    };
+    let Some(chosen) = chosen else {
+        return;
+    };
+    *outbound = chosen.clone();
+    info.outbound = chosen;
+    info.outcome = if info.outbound == DIRECT_OUTBOUND {
+        FlowOutcome::Direct
+    } else {
+        FlowOutcome::Proxy
+    };
+    info.stage = "custom-app".into();
+    info.rule = None;
+    info.balancer = None;
 }
 
 fn prepare_measured_route(
@@ -1349,5 +1409,59 @@ mod tests {
             view.decision == ordonnanz_observe::FlowDecision::Block
                 && view.close_reason.as_deref() == Some("error")
         }));
+    }
+
+    #[test]
+    fn explicit_app_route_overrides_router_choice() {
+        use ordonnanz_client_core::FlowOutcome;
+        use ordonnanz_client_core::connector::OutboundConfig;
+        let config = OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
+            udp_mode: Default::default(),
+            server: "vpn.example".into(),
+            port: 443,
+            uuid: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            flow: None,
+            encryption: Some("none".into()),
+            tls: None,
+            xhttp: None,
+            post_quantum: Default::default(),
+            mark: None,
+        });
+        let runtime = Runtime::with_outbounds(
+            Router::compile(&[], "proxy").expect("router"),
+            Pipeline::new(PipelineConfig::default()).expect("dns"),
+            [("proxy".into(), config)].into(),
+        );
+        let snapshot = runtime.snapshot();
+        let mut outbound = "proxy".to_string();
+        let mut info = FlowRouteInfo {
+            balancer: None,
+            outcome: FlowOutcome::Proxy,
+            outbound: "proxy".into(),
+            rule: Some(2),
+            stage: "final".into(),
+            domain: Some("api.example".into()),
+        };
+        apply_app_route(&snapshot, &mut outbound, &mut info, AppRouteHint::Direct);
+        assert_eq!(outbound, DIRECT_OUTBOUND);
+        assert_eq!(info.outcome, FlowOutcome::Direct);
+        assert_eq!(info.stage, "custom-app");
+        assert_eq!(info.rule, None);
+        let mut outbound = DIRECT_OUTBOUND.to_string();
+        let mut info = FlowRouteInfo {
+            balancer: None,
+            outcome: FlowOutcome::Direct,
+            outbound: DIRECT_OUTBOUND.into(),
+            rule: Some(0),
+            stage: "domain".into(),
+            domain: Some("api.example".into()),
+        };
+        apply_app_route(&snapshot, &mut outbound, &mut info, AppRouteHint::Vpn);
+        assert_eq!(outbound, "proxy");
+        assert_eq!(info.outcome, FlowOutcome::Proxy);
+        assert_eq!(info.stage, "custom-app");
+        assert_eq!(info.rule, None);
+        apply_app_route(&snapshot, &mut outbound, &mut info, AppRouteHint::Inherit);
+        assert_eq!(outbound, "proxy");
     }
 }

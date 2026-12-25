@@ -5,6 +5,7 @@ use super::*;
 use crate::profile_test_path::TestEgress;
 use ordonnanz_client_core::FlowOutcome;
 use ordonnanz_control::daemon::{DaemonError, DownloadChoice};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -80,6 +81,7 @@ const DOMAINS: &[(&str, &str, &str)] = &[
     ("dropbox", "service", "www.dropbox.com"),
     ("gdrive", "service", "drive.google.com"),
     ("aria2", "service", "aria2.github.io"),
+    ("anydesk", "service", "anydesk.com"),
     ("steam", "store", "store.steampowered.com"),
     ("steam", "api", "api.steampowered.com"),
     ("steam", "login", "login.steampowered.com"),
@@ -424,6 +426,33 @@ const DOMAINS: &[(&str, &str, &str)] = &[
     ("albion", "community", "forum.albiononline.com"),
 ];
 
+/// Return the allowlisted base host encoded in a service-domain token.
+pub(crate) fn domain_host_for_token(session: &str, token: &str) -> Option<&'static str> {
+    let prefix = format!("{session}-domain-");
+    let host = token.strip_prefix(&prefix)?;
+    DOMAINS
+        .iter()
+        .find(|rule| rule.2 == host)
+        .map(|rule| rule.2)
+}
+
+/// Persisted Optimizer direct domains in UI row shape, independent of tunnel state.
+pub(crate) fn direct_domain_rows(hosts: &BTreeSet<String>) -> serde_json::Value {
+    serde_json::Value::Array(
+        hosts
+            .iter()
+            .filter_map(|host| {
+                DOMAINS.iter().find(|rule| rule.2 == host).map(|rule| {
+                    serde_json::json!({
+                        "host": rule.2,
+                        "subdomains": SUBDOMAIN_ROOTS.contains(&rule.2)
+                    })
+                })
+            })
+            .collect(),
+    )
+}
+
 fn base(host: &str) -> &str {
     for &root in SUBDOMAIN_ROOTS {
         if host
@@ -613,10 +642,7 @@ impl Advisor {
         choice: Option<&DownloadChoice>,
     ) -> Result<serde_json::Value, DaemonError> {
         let mut state = self.lock();
-        if state.generation != generation {
-            state.domains.clear();
-            state.generation = generation;
-        }
+        state.generation = generation;
         let token = |host: &str| format!("{session}-domain-{host}");
         if let Some(choice) = choice {
             let host = DOMAINS
@@ -642,22 +668,43 @@ impl Advisor {
         })).collect()))
     }
 
-    pub(crate) fn activate(&self, pending: &Self, generation: u64) {
+    /// Replace the live domain approvals with the persisted optimizer direct hosts.
+    /// Generation changes must keep these approvals instead of clearing them.
+    pub(crate) fn sync_persistent(&self, hosts: &BTreeSet<String>, generation: Option<u64>) {
         let mut state = self.lock();
-        state.generation = Some(generation);
-        for host in std::mem::take(&mut pending.lock().domains).into_keys() {
-            state.revision += 1;
-            let revision = state.revision;
-            state.domains.insert(host, revision);
+        state.generation = generation;
+        let wanted: BTreeSet<&'static str> = DOMAINS
+            .iter()
+            .map(|rule| rule.2)
+            .filter(|host| hosts.contains(*host))
+            .collect();
+        state.domains.retain(|host, _| wanted.contains(host));
+        for host in wanted {
+            if !state.domains.contains_key(host) {
+                state.revision += 1;
+                let revision = state.revision;
+                state.domains.insert(host, revision);
+            }
         }
     }
 
+    #[cfg(test)]
     fn observe(&self, point: Endpoint) -> Option<(u64, String)> {
+        self.observe_with_freshness(point, true)
+    }
+
+    /// Remember a service endpoint and apply saved direct domains by name.
+    /// A saved domain rule does not need a fresh DNS hint to take effect;
+    /// unapproved endpoints still require one before they become suggestions.
+    fn observe_with_freshness(&self, point: Endpoint, fresh: bool) -> Option<(u64, String)> {
         let mut state = self.lock();
         let domain = (point.policy.is_none() && state.generation == Some(point.generation))
             .then(|| state.domains.get(base(&point.host)).copied())
             .flatten()
             .map(|revision| (revision, point.direct_name()));
+        if !fresh && domain.is_none() {
+            return None;
+        }
         Self::record(&mut state, point).or(domain)
     }
 
@@ -723,19 +770,20 @@ impl RoutedFlowDialer {
         key: &FlowKey,
         info: &FlowRouteInfo,
     ) -> Option<(u64, String)> {
-        if key.destination.port() != 443 || !crate::control::is_public_ip(key.destination.ip()) {
+        if !crate::control::is_public_ip(key.destination.ip()) {
             return None;
         }
         let host = info.domain.as_deref()?;
         let (title, category) = service(host)?;
-        if self
+        let saved_direct = self.downloads.lock().domains.contains_key(base(host));
+        if !matches!(key.destination.port(), 80 | 443) && !saved_direct {
+            return None;
+        }
+        let fresh = self
             .domains
             .scheduling_hint(key.destination.ip())
             .as_deref()
-            != Some(host)
-        {
-            return None;
-        }
+            == Some(host);
         let policy = match info.outcome {
             FlowOutcome::Block => Some("blocked"),
             FlowOutcome::Direct => Some("direct"),
@@ -747,15 +795,18 @@ impl RoutedFlowDialer {
             }
             FlowOutcome::Proxy => None,
         };
-        self.downloads.observe(Endpoint {
-            title,
-            category,
-            host: host.to_owned(),
-            addr: key.destination,
-            generation: snapshot.generation(),
-            exit: info.outbound.clone(),
-            policy,
-        })
+        self.downloads.observe_with_freshness(
+            Endpoint {
+                title,
+                category,
+                host: host.to_owned(),
+                addr: key.destination,
+                generation: snapshot.generation(),
+                exit: info.outbound.clone(),
+                policy,
+            },
+            fresh,
+        )
     }
 
     pub(crate) fn download_status(
@@ -775,7 +826,9 @@ impl RoutedFlowDialer {
         } else {
             choice
         };
+        let generation = snapshot.generation();
         let mut state = self.downloads.lock();
+        state.generation = Some(generation);
         state.entries.retain(|e| {
             e.point.generation == snapshot.generation()
                 && (e.outbound.is_some()
@@ -1042,13 +1095,20 @@ mod tests {
     }
 
     #[test]
-    fn pending_domains_transfer_once_and_expire_with_routes() {
-        let pending = Advisor::default();
+    fn persistent_domains_sync_survive_generation_changes_and_remove_cleanly() {
+        assert_eq!(
+            domain_host_for_token("next-1", "next-1-domain-steamcontent.com"),
+            Some("steamcontent.com")
+        );
+        assert_eq!(
+            domain_host_for_token("next-1", "next-2-domain-steamcontent.com"),
+            None
+        );
+        assert_eq!(
+            domain_host_for_token("next-1", "next-1-domain-unknown.example"),
+            None
+        );
         let live = Advisor::default();
-        let choice = DownloadChoice {
-            action: "domain_direct".into(),
-            token: "next-domain-steamcontent.com".into(),
-        };
         let enabled = |advisor: &Advisor, generation| {
             let status = advisor.domain_status("next", generation, None).unwrap();
             status
@@ -1059,11 +1119,13 @@ mod tests {
                 .map(|r| r["host"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
         };
-        pending.domain_status("next", None, Some(&choice)).unwrap();
-        assert_eq!(enabled(&pending, None), ["steamcontent.com"]);
-        live.activate(&pending, 42);
-        assert!(enabled(&pending, None).is_empty());
+        let mut hosts = BTreeSet::new();
+        hosts.insert("steamcontent.com".to_string());
+        live.sync_persistent(&hosts, Some(42));
         assert_eq!(enabled(&live, Some(42)), ["steamcontent.com"]);
+        assert_eq!(enabled(&live, Some(43)), ["steamcontent.com"]);
+        hosts.clear();
+        live.sync_persistent(&hosts, Some(43));
         assert!(enabled(&live, Some(43)).is_empty());
         for title in ordonnanz_gaming::catalog::TITLES
             .iter()
@@ -1186,6 +1248,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn saved_direct_domain_applies_without_a_fresh_scheduling_hint() {
+        let advisor = Advisor::default();
+        let hosts = BTreeSet::from(["steamcontent.com".to_string()]);
+        advisor.sync_persistent(&hosts, Some(7));
+        let point = |host: &str| Endpoint {
+            title: "steam",
+            category: "downloads",
+            host: host.into(),
+            addr: "192.0.2.1:80".parse().unwrap(),
+            generation: 7,
+            exit: "vpn".into(),
+            policy: None,
+        };
+        for host in ["steamcontent.com", "cache1.steamcontent.com"] {
+            assert_eq!(
+                advisor
+                    .observe_with_freshness(point(host), false)
+                    .unwrap()
+                    .1,
+                "direct-steam-downloads"
+            );
+        }
+        assert!(
+            advisor
+                .observe_with_freshness(point("store.steampowered.com"), false)
+                .is_none()
+        );
+        assert!(
+            advisor
+                .observe_with_freshness(point("cache2.steamcontent.com"), true)
+                .is_some()
+        );
+    }
+
     #[tokio::test]
     async fn download_consent_is_scoped_and_reversible() {
         let config = OutboundConfig::Vless(ordonnanz_client_core::VlessOutboundConfig {
@@ -1289,6 +1386,13 @@ mod tests {
         assert!(observe(&info).is_none());
         act("vpn-domain-steamcontent.com", "domain_direct").unwrap();
         domains.record("other.example", &[ip]);
+        info = route_decision(
+            &snapshot,
+            &domains,
+            &Target::new(Host::Ipv4(Ipv4Addr::new(8, 8, 8, 8)), 443),
+            Network::Tcp,
+        )
+        .1;
         assert!(observe(&info).is_none());
         assert!(act("vpn-1", "compare").is_err());
         assert!(act("vpn-1", "direct").is_err());

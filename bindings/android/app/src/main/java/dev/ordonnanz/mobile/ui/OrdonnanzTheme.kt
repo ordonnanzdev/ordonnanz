@@ -23,16 +23,18 @@ private val LightColors = lightColorScheme(
     onError = Color(0xFFFFFBF5),
 )
 
+private val OrdonnanzShapes = Shapes(
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(20.dp),
+)
+
 /** Calm Material 3 tokens shared by every app screen. */
 @Composable
 fun OrdonnanzTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = LightColors,
-        shapes = Shapes(
-            small = RoundedCornerShape(8.dp),
-            medium = RoundedCornerShape(14.dp),
-            large = RoundedCornerShape(20.dp),
-        ),
+        shapes = OrdonnanzShapes,
         content = content,
     )
 }

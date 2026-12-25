@@ -809,8 +809,96 @@ fn run_powershell(script: &str, variables: &[(&str, &str)]) -> Result<String, St
 
 #[cfg(windows)]
 fn windows_user_path_raw() -> Result<String, String> {
-    let script = "$key = Get-Item 'HKCU:\\Environment' -ErrorAction SilentlyContinue; if ($null -eq $key) { [Console]::Out.Write('') } else { $value = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames'); if ($null -eq $value) { [Console]::Out.Write('') } else { [Console]::Out.Write($value) } }";
-    run_powershell(script, &[])
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_path(
+        size: &mut u32,
+    ) -> Result<Option<String>, windows::Win32::Foundation::WIN32_ERROR> {
+        let subkey = wide("Environment");
+        let value = wide("Path");
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+        let mut bytes = *size;
+        if bytes == 0 {
+            // SAFETY: the strings are NUL-terminated UTF-16 and the size out pointer is valid.
+            let status = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    windows::core::PCWSTR(subkey.as_ptr()),
+                    windows::core::PCWSTR(value.as_ptr()),
+                    flags,
+                    None,
+                    None,
+                    Some(&mut bytes),
+                )
+            };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(Some(String::new()));
+            }
+            if status != ERROR_SUCCESS {
+                return Err(status);
+            }
+            *size = bytes;
+            if bytes == 0 {
+                return Ok(Some(String::new()));
+            }
+        }
+        let units = (bytes as usize).div_ceil(2);
+        let mut buffer = vec![0_u16; units];
+        let mut data_bytes = (units * 2) as u32;
+        // SAFETY: the strings are NUL-terminated UTF-16 and the buffer is writable for the
+        // requested byte length.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                windows::core::PCWSTR(subkey.as_ptr()),
+                windows::core::PCWSTR(value.as_ptr()),
+                flags,
+                None,
+                Some(buffer.as_mut_ptr().cast::<c_void>()),
+                Some(&mut data_bytes),
+            )
+        };
+        if status == ERROR_MORE_DATA {
+            *size = data_bytes.max(2);
+            return Ok(None);
+        }
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(Some(String::new()));
+        }
+        if status != ERROR_SUCCESS {
+            return Err(status);
+        }
+        let units = ((data_bytes as usize).min(buffer.len() * 2)) / 2;
+        let mut text = String::from_utf16_lossy(&buffer[..units]);
+        while text.ends_with('\0') {
+            text.pop();
+        }
+        Ok(Some(text))
+    }
+
+    let mut size = 0_u32;
+    for _ in 0..2 {
+        match read_path(&mut size) {
+            Ok(Some(text)) => return Ok(text),
+            Ok(None) => continue,
+            Err(status) => {
+                return Err(format!(
+                    "cannot read the Windows user PATH: {}",
+                    std::io::Error::from_raw_os_error(status.0 as i32)
+                ));
+            }
+        }
+    }
+    Err("cannot read the Windows user PATH: the value changed while reading".to_string())
 }
 
 #[cfg(windows)]

@@ -19,7 +19,9 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use ordonnanz_core::crypto::pq::{ML_DSA_65_SIGNATURE_LEN, MlDsa65SigningKey, MlDsa65VerifyingKey};
 use sha2::{Digest as _, Sha256};
 
-use crate::ruleset::{RuleSet, RuleSetCatalog, RuleSetError, RuleSetMetadata, RuleSetVerification};
+use crate::ruleset::{
+    DomainPatterns, RuleSet, RuleSetCatalog, RuleSetError, RuleSetMetadata, RuleSetVerification,
+};
 
 const MAX_SRS_DECOMPRESSED: usize = 64 * 1024 * 1024;
 const MAX_RULES: usize = 100_000;
@@ -551,11 +553,9 @@ fn parse_srs(bytes: &[u8]) -> ParseResult<RuleSet> {
         return Err(invalid("trailing bytes after SRS rules"));
     }
     if !patterns.is_empty() {
-        let compiled = regex::RegexSetBuilder::new(patterns)
-            .size_limit(8 * 1024 * 1024)
-            .build()
+        let compiled = DomainPatterns::compile(patterns)
             .map_err(|_| invalid("invalid or oversized SRS domain expression set"))?;
-        set.patterns = Some(crate::ruleset::DomainPatterns(compiled));
+        set.patterns = Some(compiled);
     }
     Ok(set)
 }
@@ -713,18 +713,23 @@ fn attribute_filter_matches(attributes: &[String], filter: Option<&str>) -> bool
 
 fn geosite_set(domains: &[GeoSiteDomain], filter: Option<&str>) -> ParseResult<RuleSet> {
     let mut set = RuleSet::default();
+    let mut patterns = Vec::new();
     for domain in domains {
         if !attribute_filter_matches(&domain.attributes, filter) {
             continue;
         }
         match domain.kind {
             GeoSiteDomainKind::Substr => set.keywords.push(domain.value.to_ascii_lowercase()),
-            GeoSiteDomainKind::Regex => {
-                return Err(unsupported("geosite regexp domains"));
-            }
+            GeoSiteDomainKind::Regex => patterns.push(domain.value.clone()),
             GeoSiteDomainKind::Domain => set.suffixes.push(domain.value.to_ascii_lowercase()),
             GeoSiteDomainKind::Full => set.domains.push(domain.value.to_ascii_lowercase()),
         }
+    }
+    if !patterns.is_empty() {
+        set.patterns = Some(
+            DomainPatterns::compile(patterns)
+                .map_err(|_| invalid("invalid or oversized geosite regexp domains"))?,
+        );
     }
     Ok(set)
 }
@@ -1010,8 +1015,8 @@ impl RuleSetCatalog {
     ///
     /// # Errors
     ///
-    /// Returns [`RuleSetError`] for malformed protobuf, invalid UTF-8, regex entries or
-    /// invalid domain types.
+    /// Returns [`RuleSetError`] for malformed protobuf, invalid UTF-8, invalid domain
+    /// expressions or invalid domain types.
     pub fn insert_geosite_dat(
         &mut self,
         bytes: &[u8],
@@ -1498,10 +1503,31 @@ mod tests {
             list.extend_from_slice(&entry);
             list
         };
-        assert!(matches!(
-            filtered.insert_geosite_dat(&regex_domain, None),
-            Err(RuleSetError::UnsupportedFeature { feature, .. }) if feature.contains("regexp")
-        ));
+        filtered
+            .insert_geosite_dat(&regex_domain, None)
+            .expect("geosite regexp domains import");
+        assert!(
+            filtered
+                .get("ir")
+                .and_then(|set| set.patterns.as_ref())
+                .is_some()
+        );
+        let router = crate::Router::compile_with_catalog(
+            &[crate::Rule::new("reject").with_geosites(&["ir"])],
+            "direct",
+            &filtered,
+        )
+        .expect("regex geosite compiles");
+        assert_eq!(
+            router
+                .decide(&crate::Query::domain(
+                    "matched.example",
+                    443,
+                    crate::Network::Tcp
+                ))
+                .outbound,
+            "reject"
+        );
     }
 
     #[test]

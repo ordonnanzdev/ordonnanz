@@ -39,22 +39,28 @@ use ordonnanz_config::{
 use ordonnanz_control::daemon::{
     ApplyRequest, ApplyResponse, BypassCatalogResponse, BypassJobView, BypassResolveRequest,
     BypassResolveResponse, CapabilityView, CheckRequest, CheckResponse, ConnectionsResponse,
-    CreateSubscriptionRequest, DaemonBackend, DaemonError, DiagnosticView, DnsEndpointProbeView,
-    DnsFlushResponse, DnsPreferencesRequest, DnsProbeRequest, DnsProbeResponse, DnsQueryRequest,
-    DnsQueryResponse, DnsResolverOptionView, DnsRuleView, DnsServerView, DnsStatusResponse,
-    DownRequest, EventEntry, ExportResponse, FormatProfileRequest, FormatProfileResponse,
-    ImportFromClientRequest, ImportFromClientResponse, ImportRequest, ImportResponse,
-    ImportSourcesResponse, LogClearResponse, LogEntry, LossView, NetworkMapResponse,
-    OutboundTestRequest, OutboundTestResponse, OutboundTlsStatus, ProbeRequest, ProbeResponse,
-    ProfileGroupRequest, ProfileGroupView, ProfileGroupsResponse, ProfileLinkPreview,
-    ProfileTestPath, ProfileView, ProxyStatusResponse, RouteResolveQuery, RouteResolveResponse,
-    RouteTraceMatchView, RouteTraceResponse, RoutingConfigResponse, RoutingLogEntry,
-    SecurityTipUpdate, ServiceResultView, SettingsBackup, SettingsCapabilitiesResponse,
-    SettingsDocument, SettingsResponse, StatusResponse, SubscriptionCancelResponse,
-    SubscriptionFilters, SubscriptionListResponse, SubscriptionUpdateResponse, SubscriptionView,
+    CreateSubscriptionRequest, CustomApp, CustomAppAction, CustomAppRoute, CustomDestinationRule,
+    DaemonBackend, DaemonError, DiagnosticView, DnsEndpointProbeView, DnsFlushResponse,
+    DnsPreferencesRequest, DnsProbeRequest, DnsProbeResponse, DnsQueryRequest, DnsQueryResponse,
+    DnsResolverOptionView, DnsRuleView, DnsServerView, DnsStatusResponse, DownRequest, EventEntry,
+    ExportResponse, FormatProfileRequest, FormatProfileResponse, ImportFromClientRequest,
+    ImportFromClientResponse, ImportRequest, ImportResponse, ImportSourcesResponse,
+    LogClearResponse, LogEntry, LossView, NetworkMapResponse, OutboundTestRequest,
+    OutboundTestResponse, OutboundTlsStatus, ProbeRequest, ProbeResponse, ProfileGroupRequest,
+    ProfileGroupView, ProfileGroupsResponse, ProfileLinkPreview, ProfileTestPath, ProfileView,
+    ProxyStatusResponse, RouteResolveQuery, RouteResolveResponse, RouteTraceMatchView,
+    RouteTraceResponse, RoutingConfigResponse, RoutingLogEntry, SecurityTipUpdate,
+    ServiceResultView, SettingsBackup, SettingsCapabilitiesResponse, SettingsDocument,
+    SettingsResponse, StatusResponse, SubscriptionCancelResponse, SubscriptionFilters,
+    SubscriptionListResponse, SubscriptionUpdateResponse, SubscriptionView,
     SystemMonitoringResponse, TestJobView, TestListResponse, TestRequest, TestResultView,
-    TlsKeyExchangeStatus, TrafficSnapshot, TrafficUsageResponse, UpRequest, UpdateProfileRequest,
-    UpdateSubscriptionRequest, serve_control_socket,
+    TlsKeyExchangeStatus, TrafficPrioritySettings, TrafficSnapshot, TrafficUsageResponse,
+    UpRequest, UpdateProfileRequest, UpdateSubscriptionRequest, serve_control_socket,
+};
+use ordonnanz_control::recovery::{
+    PreflightReport, RecoveryConfirmRequest, RecoveryMode, RecoveryOutcome,
+    RecoveryPreflightRequest, RecoveryReport, RecoveryStateView, RecoveryStatusResponse,
+    RecoveryTrigger,
 };
 use ordonnanz_core::crypto::{HashAlgorithm, hash as crypto_hash};
 use ordonnanz_core::{Host, Target};
@@ -74,6 +80,11 @@ use crate::profile::{
     DaemonProfile, load_profile, load_profile_with_options_and_dns, resolve_outbound_server,
 };
 use crate::profile_test_path::{TestEgress, TestRelay};
+use crate::recovery::classify::FailureContext;
+use crate::recovery::engine::{
+    HelperSocketRunner, RecoveryEngine, apply_confirmed_repair, current_platform, probe_snapshot,
+};
+use crate::recovery::preflight::evaluate_preflight;
 use crate::reload::runtime_from_parts;
 use crate::routing_log::{MAX_ROUTING_LOG_ENTRIES, RoutingLogSink, RoutingLogStore};
 use crate::subscription_feed::{
@@ -89,6 +100,7 @@ use ordonnanz_platform::linux::network::TRANSPORT_MARK;
 const STATE_SCHEMA: u32 = 1;
 const STATE_FILE_NAME: &str = "daemon-state.json";
 const CORRUPT_BACKUP_NAME: &str = "daemon-state.corrupt.json";
+const RECOVERY_REPORT_FILE: &str = "recovery-report.json";
 const MAX_LOG_ENTRIES: usize = 500;
 const MAX_SUBSCRIPTION_BYTES: usize = 2 * 1024 * 1024;
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -97,6 +109,30 @@ const MIN_SUBSCRIPTION_INTERVAL: u64 = 60;
 const MAX_SUBSCRIPTION_INTERVAL: u64 = 604_800;
 
 const OPTIMIZER_SESSION: &str = "optimizer";
+
+/// Auto's category combination used as the initial Custom Auto selection.
+fn default_optimizer_auto_categories() -> BTreeSet<String> {
+    ["communication", "social", "ai", "development", "streaming"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+fn proxy_environment_from_process() -> ordonnanz_platform::network_map::ProxyEnvironment {
+    let read = |names: &[&str]| {
+        names.iter().find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+    };
+    ordonnanz_platform::network_map::ProxyEnvironment {
+        http_proxy: read(&["http_proxy", "HTTP_PROXY"]),
+        https_proxy: read(&["https_proxy", "HTTPS_PROXY"]),
+        all_proxy: read(&["all_proxy", "ALL_PROXY"]),
+        no_proxy: read(&["no_proxy", "NO_PROXY"]),
+    }
+}
 
 fn mode_is_optimizer(mode: &str) -> bool {
     mode == OPTIMIZER_SESSION
@@ -392,8 +428,12 @@ impl OsProxy {
 struct ControlState {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pending_domains: crate::tun_routing::downloads::Advisor,
+    optimizer_direct_domains: BTreeSet<String>,
     optimizer_profile: ordonnanz_control::daemon::OptimizerProfile,
     game_preferences: BTreeMap<String, ordonnanz_control::daemon::GamePreference>,
+    custom_apps: BTreeMap<String, ordonnanz_control::daemon::CustomApp>,
+    traffic_priority: TrafficPrioritySettings,
+    optimizer_auto_categories: BTreeSet<String>,
     cleanup_pending: bool,
     profile_switch_guard: bool,
     switch_endpoints: BTreeMap<(String, u16), std::net::SocketAddr>,
@@ -469,9 +509,17 @@ struct SubscriptionMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedState {
     #[serde(default)]
+    optimizer_direct_domains: BTreeSet<String>,
+    #[serde(default)]
     optimizer_profile: ordonnanz_control::daemon::OptimizerProfile,
     #[serde(default)]
     game_preferences: BTreeMap<String, ordonnanz_control::daemon::GamePreference>,
+    #[serde(default)]
+    custom_apps: BTreeMap<String, ordonnanz_control::daemon::CustomApp>,
+    #[serde(default)]
+    traffic_priority: TrafficPrioritySettings,
+    #[serde(default = "default_optimizer_auto_categories")]
+    optimizer_auto_categories: BTreeSet<String>,
     #[serde(default)]
     profile_switch_guard: bool,
     #[serde(default)]
@@ -519,7 +567,12 @@ fn reconnect_route_available() -> bool {
     return ordonnanz_platform::macos::default_route_snapshot()
         .is_ok_and(|route| route.is_available());
     #[cfg(target_os = "windows")]
-    return ordonnanz_platform::windows::default_route_interface().is_ok();
+    {
+        // A reconnect attempt resolves the endpoint on the current physical path and maps a
+        // missing route/DNS failure to ENETWAIT. Avoid a blocking PowerShell route query on
+        // the single health worker before every attempt.
+        true
+    }
     #[cfg(target_os = "linux")]
     {
         use ordonnanz_client_core::platform::Family;
@@ -542,6 +595,7 @@ struct PendingReconnect {
     next_attempt: Instant,
     waiting_offline: bool,
     network_failures: u32,
+    recovery_chain: String,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     endpoints: Option<crate::driver_session::ReconnectEndpoints>,
 }
@@ -598,6 +652,18 @@ pub(crate) struct ControlBackend {
     hosted_domains: Arc<Mutex<()>>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     reconnect: Arc<Mutex<ReconnectControl>>,
+    recovery: Arc<Mutex<RecoveryEngine>>,
+    recovery_context: Arc<Mutex<Option<ActiveRecoveryContext>>>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRecoveryContext {
+    attempt: u64,
+    chain_id: String,
+    profile: Option<String>,
+    enabled: bool,
+    opt_in: bool,
+    mode: String,
 }
 
 struct PreparedUp {
@@ -666,6 +732,7 @@ impl ControlBackend {
             .with_context(|| format!("cannot create state directory {}", state_dir.display()))?;
         crate::fs_secure::restrict_dir(&state_dir);
         let state_path = state_dir.join(STATE_FILE_NAME);
+        let recovery_latest = load_recovery_report(&state_dir);
         let metrics = Arc::new(new_metrics());
         let mut state = fresh_state();
         let mut recovered = false;
@@ -703,8 +770,12 @@ impl ControlBackend {
                         state = ControlState {
                             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                             pending_domains: Default::default(),
+                            optimizer_direct_domains: persisted.optimizer_direct_domains,
                             optimizer_profile: persisted.optimizer_profile,
                             game_preferences: persisted.game_preferences,
+                            custom_apps: persisted.custom_apps,
+                            traffic_priority: persisted.traffic_priority,
+                            optimizer_auto_categories: persisted.optimizer_auto_categories,
                             cleanup_pending: persisted.cleanup_pending,
                             profile_switch_guard: persisted.profile_switch_guard,
                             switch_endpoints: BTreeMap::new(),
@@ -787,6 +858,24 @@ impl ControlBackend {
                 "migrated direct Iranian rule with .ir suffix".to_string(),
             );
         }
+        let optimizer_domains = state.optimizer_direct_domains.clone();
+        if let Some(applied) = state.applied_config.as_mut() {
+            let _ = ensure_optimizer_direct_rules(applied, &optimizer_domains);
+        }
+        if let Some(route) = state.bypass_route.as_mut() {
+            if let Ok(mut value) = serde_json::to_value(&*route) {
+                if ensure_optimizer_direct_rules(&mut value, &optimizer_domains).unwrap_or(0) > 0 {
+                    if let Ok(updated) = serde_json::from_value::<RouteConfig>(value) {
+                        *route = updated;
+                    }
+                }
+            }
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        state
+            .pending_domains
+            .sync_persistent(&state.optimizer_direct_domains, None);
 
         let timestamp = rfc3339(now_seconds());
         if let Err(error) = sync_profile_store(&mut state.profiles, &profiles_dir, &timestamp) {
@@ -1047,6 +1136,9 @@ impl ControlBackend {
         traces.set_optimizer_profile(state.optimizer_profile);
         let _ = traces.load_geo(state_dir.clone(), None, false);
         traces.set_game_preferences(&state.game_preferences);
+        traces.set_custom_apps(&state.custom_apps);
+        traces.set_traffic_priority(state.traffic_priority);
+        traces.set_optimizer_auto_categories(&state.optimizer_auto_categories);
         traces.install_attribution(Arc::new(ordonnanz_platform::attribution::default_resolver()));
         let backend = Self {
             profiles_dir,
@@ -1070,6 +1162,8 @@ impl ControlBackend {
             hosted_domains: Arc::new(Mutex::new(())),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             reconnect: Arc::new(Mutex::new(ReconnectControl::default())),
+            recovery: Arc::new(Mutex::new(RecoveryEngine::with_latest(recovery_latest))),
+            recovery_context: Arc::new(Mutex::new(None)),
         };
         {
             let mut guard = backend.lock();
@@ -1098,6 +1192,13 @@ impl ControlBackend {
 
     fn lock(&self) -> MutexGuard<'_, ControlState> {
         match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_recovery(&self) -> MutexGuard<'_, RecoveryEngine> {
+        match self.recovery.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
@@ -1166,6 +1267,7 @@ impl ControlBackend {
                 next_attempt: Instant::now(),
                 waiting_offline: false,
                 network_failures: 0,
+                recovery_chain: format!("reconnect-{profile}-{}-{attempt}", now_seconds()),
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 endpoints,
             };
@@ -1206,7 +1308,7 @@ impl ControlBackend {
             (os_proxy, tunnel, proxy, state.attempt, pending)
         };
         if let Some(tunnel) = tunnel {
-            let _ = self.stop_platform_tunnel(tunnel);
+            self.stop_platform_tunnel_in_background(tunnel);
         }
         if let Some(os_proxy) = os_proxy {
             os_proxy.disable();
@@ -1512,6 +1614,7 @@ impl ControlBackend {
         let prepared = match self.prepare_up(&UpRequest {
             profile: Some(pending.profile.clone()),
             wait: Some(true),
+            ..UpRequest::default()
         }) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1585,9 +1688,93 @@ impl ControlBackend {
                     ),
                 );
                 let _ = self.persist(&state);
+                drop(control);
+                drop(state);
+                let was_retrying = {
+                    let mut engine = self.lock_recovery();
+                    let was = engine
+                        .latest_report()
+                        .is_some_and(|report| report.outcome == RecoveryOutcome::Retrying);
+                    engine.mark_recovered(now_seconds());
+                    was
+                };
+                if was_retrying {
+                    let mut state = self.lock();
+                    push_event(
+                        &mut state,
+                        "recovery_succeeded",
+                        "connection active after automatic recovery".to_string(),
+                    );
+                    push_log(
+                        &mut state,
+                        "info",
+                        "auto recovery: connection active after automatic recovery".to_string(),
+                    );
+                    let _ = self.persist(&state);
+                }
             }
-            Err(error) => self.reconnect_failed(&pending, attempt, &error),
+            Err(error) => {
+                let auto_recovery = self.lock().settings.connection.auto_recovery;
+                if auto_recovery && self.recover_reconnect_failure(&pending, attempt, &error) {
+                    let mut control = self.lock_reconnect();
+                    if let Some(current) = control.pending.as_mut().filter(|current| {
+                        current.profile == pending.profile && current.attempts == pending.attempts
+                    }) {
+                        current.next_attempt = Instant::now();
+                    }
+                    return;
+                }
+                self.reconnect_failed(&pending, attempt, &error);
+            }
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn recover_reconnect_failure(
+        &self,
+        pending: &PendingReconnect,
+        attempt: u64,
+        error: &DaemonError,
+    ) -> bool {
+        if matches!(
+            error.code.as_str(),
+            "ECANCELLED" | "EINVAL" | "ECONFIG" | "ENOENT" | "EBUSY" | "ENETWAIT"
+        ) {
+            return false;
+        }
+        let platform = current_platform();
+        let mode_string = self.lock().settings.connection.mode.clone();
+        let mode = RecoveryMode::parse(&mode_string).unwrap_or(RecoveryMode::Tun);
+        let socket = self
+            .tunnel_template
+            .as_ref()
+            .map(|args| args.helper_socket.clone());
+        let mut runner = HelperSocketRunner::new(socket);
+        let now = now_seconds();
+        let snapshot = probe_snapshot(platform, mode, &mut runner);
+        let failure = FailureContext {
+            platform,
+            mode,
+            trigger: RecoveryTrigger::FailedConnect,
+            code: error.code.clone(),
+            message: error.message.clone(),
+            stage: None,
+        };
+        let result = {
+            let mut engine = self.lock_recovery();
+            engine.recover_failed_attempt(
+                &failure,
+                &snapshot,
+                &mut runner,
+                &pending.recovery_chain,
+                attempt,
+                Some(&pending.profile),
+                now,
+            )
+        };
+        let _ = write_recovery_report(&self.state_dir, &result.report);
+        self.record_recovery_report(&result.report);
+        result.retry
     }
 
     fn live_status(&self, state: &ControlState) -> StatusResponse {
@@ -1642,6 +1829,18 @@ impl ControlBackend {
         let (version, binary_bytes) = running_core_identity();
         status.version.clone_from(version);
         status.binary_bytes = *binary_bytes;
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some((version, binary_bytes)) = state
+            .tunnel
+            .as_ref()
+            .and_then(|tunnel| tunnel.update.as_ref())
+            .and_then(|update| update.promoted_identity())
+        {
+            status.version = version;
+            if binary_bytes > 0 {
+                status.binary_bytes = binary_bytes;
+            }
+        }
         status.active_connections = self.traces.active_count();
         status.tls_negotiations.clear();
         status.post_quantum = None;
@@ -1670,6 +1869,16 @@ impl ControlBackend {
         if status.state == "active" && status.post_quantum.is_none() {
             status.post_quantum = crate::post_quantum::summarize(state.outbound.iter());
         }
+        status.recovery = self
+            .lock_recovery()
+            .latest_report()
+            .map(|report| RecoveryStateView {
+                report_id: report.id.clone(),
+                outcome: report.outcome,
+                attempts: report.attempts,
+                pending_confirmations: report.pending_confirmations.len(),
+                summary: report.summary.clone(),
+            });
         status
     }
 
@@ -1869,6 +2078,7 @@ impl ControlBackend {
         request: DownRequest,
         retry_pending: bool,
     ) -> Result<StatusResponse, DaemonError> {
+        let reconcile = request.reconcile == Some(true);
         let _admission = self
             .admission
             .lock()
@@ -1885,6 +2095,20 @@ impl ControlBackend {
             let mut state = self.lock();
             state.attempt = state.attempt.wrapping_add(1);
             self.traces.clear_game_pause();
+            if reconcile && !retry_pending {
+                push_event(
+                    &mut state,
+                    "recovery_emergency_started",
+                    "Emergency recovery requested: stopping the session and reconciling helper state."
+                        .to_string(),
+                );
+                push_log(
+                    &mut state,
+                    "info",
+                    "emergency recovery: stopping the session and reconciling helper state"
+                        .to_string(),
+                );
+            }
             if state.status.state == "starting" {
                 advance_startup_stage(&mut state, "cancelled");
                 state.status.state = "stopping".into();
@@ -1989,13 +2213,189 @@ impl ControlBackend {
         record_state_event(&mut state, revision, &from, "idle", reason.to_string());
         let _ = self.metrics.increment(METRIC_STATE_TRANSITIONS, &[]);
         self.persist(&state)?;
-        Ok(self.status_snapshot(&state))
+        let response = self.status_snapshot(&state);
+        drop(state);
+        if reconcile {
+            if let Err(error) = self.reconcile_helper_for_recovery() {
+                let mut state = self.lock();
+                state.cleanup_pending = true;
+                state.status.state = "error".to_string();
+                state.status.last_exit_reason = Some(error.message.clone());
+                push_event(
+                    &mut state,
+                    "recovery_emergency_failed",
+                    error.message.clone(),
+                );
+                push_log(&mut state, "error", error.message.clone());
+                let _ = self.persist(&state);
+                return Err(error);
+            }
+            if !retry_pending {
+                let mut state = self.lock();
+                push_event(
+                    &mut state,
+                    "recovery_emergency_finished",
+                    "Emergency recovery stopped the session and reconciled helper state."
+                        .to_string(),
+                );
+                push_log(
+                    &mut state,
+                    "info",
+                    "emergency recovery: session stopped and helper state reconciled".to_string(),
+                );
+                let _ = self.persist(&state);
+            }
+        }
+        Ok(response)
+    }
+
+    fn reconcile_helper_for_recovery(&self) -> Result<(), DaemonError> {
+        #[cfg(target_os = "windows")]
+        {
+            let Some(args) = self.tunnel_template.as_ref() else {
+                return Ok(());
+            };
+            if let Err(error) = crate::driver_windows::repair_interrupted_session(args) {
+                return Err(DaemonError::new(
+                    "ETUNNEL",
+                    format!(
+                        "Emergency recovery could not clean the Windows helper state: {}",
+                        redact(&format!("{error:#}"))
+                    ),
+                    Some(
+                        "Check that the Ordonnanz helper service is running, then retry Emergency recovery.",
+                    ),
+                    1,
+                ));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(args) = self.tunnel_template.as_ref() {
+                crate::driver::repair_interrupted_session(args).map_err(|error| {
+                    DaemonError::new(
+                        "ETUNNEL",
+                        format!(
+                            "Emergency recovery could not reconcile the Linux helper state: {}",
+                            redact(&format!("{error:#}"))
+                        ),
+                        Some("Check that the Ordonnanz helper service is running, then retry Emergency recovery."),
+                        1,
+                    )
+                })?;
+            }
+            crate::driver::recover_stale_resolver(&self.state_dir).map_err(|error| {
+                DaemonError::new(
+                    "EDNS",
+                    format!(
+                        "Emergency recovery could not restore the Linux resolver state: {}",
+                        redact(&error.to_string())
+                    ),
+                    Some("Check resolver permissions or enter the saved DNS settings manually."),
+                    1,
+                )
+            })?;
+            ordonnanz_platform::linux_system_proxy::recover_stale(
+                &ordonnanz_platform::linux_resolver::SystemResolverRunner,
+                &self.state_dir,
+            )
+            .map_err(|error| {
+                DaemonError::new(
+                    "ESYSPROXY",
+                    format!(
+                        "Emergency recovery could not restore the Linux system proxy snapshot: {}",
+                        redact(&error.to_string())
+                    ),
+                    Some("Check the desktop proxy settings before reconnecting."),
+                    1,
+                )
+            })?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(args) = self.tunnel_template.as_ref() {
+                crate::driver_macos::repair_interrupted_session(args).map_err(|error| {
+                    DaemonError::new(
+                        "ETUNNEL",
+                        format!(
+                            "Emergency recovery could not reconcile the macOS helper state: {}",
+                            redact(&format!("{error:#}"))
+                        ),
+                        Some("Check that the Ordonnanz helper is running, then retry Emergency recovery."),
+                        1,
+                    )
+                })?;
+            }
+            if self.manage_os_proxy {
+                let port = self.lock().settings.connection.proxy_port;
+                ordonnanz_platform::macos::MacosSystemProxy::new()
+                    .clear_matching("127.0.0.1", port)
+                    .map_err(|error| {
+                        DaemonError::new(
+                            "ESYSPROXY",
+                            format!(
+                                "Emergency recovery could not clear the macOS system proxy: {}",
+                                redact(&error.to_string())
+                            ),
+                            Some("Check Network system settings before reconnecting."),
+                            1,
+                        )
+                    })?;
+            }
+        }
+        if let Some(args) = self.tunnel_template.as_ref() {
+            use crate::recovery::engine::RecoveryRunner as _;
+            let mut runner = HelperSocketRunner::new(Some(args.helper_socket.clone()));
+            if let Ok(ordonnanz_ipc::Response::ServicesRestored { restored, failed }) =
+                runner.request(ordonnanz_ipc::Request::RestoreRecoveryServices)
+            {
+                if !restored.is_empty() || !failed.is_empty() {
+                    let mut state = self.lock();
+                    if failed.is_empty() {
+                        push_log(
+                            &mut state,
+                            "info",
+                            format!(
+                                "auto recovery restored {} stopped service(s) after disconnect",
+                                restored.len()
+                            ),
+                        );
+                    } else {
+                        push_log(
+                            &mut state,
+                            "warn",
+                            format!(
+                                "auto recovery restored {} service(s) but {} could not be restarted; restart them manually",
+                                restored.len(),
+                                failed.len()
+                            ),
+                        );
+                    }
+                    let _ = self.persist(&state);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn stop_platform_tunnel(&self, tunnel: PlatformTunnel) -> Result<(), DaemonError> {
         tunnel
             .stop_checked()
             .map_err(|_| self.record_tunnel_cleanup_pending())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn stop_platform_tunnel_in_background(&self, tunnel: PlatformTunnel) {
+        let backend = self.clone();
+        if std::thread::Builder::new()
+            .name("ordonnanz-reconnect-teardown".to_string())
+            .spawn(move || {
+                let _ = backend.stop_platform_tunnel(tunnel);
+            })
+            .is_err()
+        {
+            let _ = self.record_tunnel_cleanup_pending();
+        }
     }
 
     fn record_tunnel_cleanup_pending(&self) -> DaemonError {
@@ -2019,7 +2419,13 @@ impl ControlBackend {
             }
             if state.status.state == "stopping" {
                 drop(state);
-                let _ = self.stop_connection_inner(DownRequest { force: None }, true);
+                let _ = self.stop_connection_inner(
+                    DownRequest {
+                        force: None,
+                        reconcile: None,
+                    },
+                    true,
+                );
                 return true;
             }
         }
@@ -2327,7 +2733,7 @@ impl ControlBackend {
         error
     }
 
-    fn activate_prepared(
+    fn activate_prepared_inner(
         &self,
         prepared: PreparedUp,
         attempt: u64,
@@ -2714,16 +3120,16 @@ impl ControlBackend {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(active) = tunnel.as_ref() {
-            let pending = std::mem::take(&mut state.pending_domains);
             if !state.settings.connection.kill_switch {
                 active
                     .domain_routes()
-                    .activate(&pending, runtime.snapshot().generation());
+                    .sync_persistent(&state.optimizer_direct_domains, Some(generation));
             }
         }
         state.tunnel = tunnel;
         state.local_proxy = proxy;
         state.os_proxy = os_proxy;
+        self.traces.clear_observed();
         state.runtime = Some(Arc::clone(&runtime));
         state.dns = Some(dns_config);
         state.outbound = effective_outbound;
@@ -2839,8 +3245,12 @@ impl ControlBackend {
     fn persist(&self, state: &ControlState) -> Result<(), DaemonError> {
         self.sync_metrics(state);
         let persisted = PersistedState {
+            optimizer_direct_domains: state.optimizer_direct_domains.clone(),
             optimizer_profile: state.optimizer_profile,
             game_preferences: state.game_preferences.clone(),
+            custom_apps: state.custom_apps.clone(),
+            traffic_priority: state.traffic_priority,
+            optimizer_auto_categories: state.optimizer_auto_categories.clone(),
             cleanup_pending: state.cleanup_pending,
             profile_switch_guard: state.profile_switch_guard,
             schema: STATE_SCHEMA,
@@ -2976,6 +3386,13 @@ fn cleanup_interrupted_session(
         )
         .map_err(|_| DaemonError::new("ESYSPROXY", CLEANUP_PENDING, None, 1))?;
     }
+    #[cfg(target_os = "linux")]
+    if mode_uses_tun(&settings.connection.mode) {
+        if let Some(args) = template {
+            crate::driver::repair_interrupted_session(args)
+                .map_err(|_| DaemonError::new("ETUNNEL", CLEANUP_PENDING, None, 1))?;
+        }
+    }
     #[cfg(target_os = "windows")]
     if manage_os_proxy && mode_uses_os_proxy(&settings.connection.mode) {
         ordonnanz_platform::windows_system_proxy::recover_stale(state_dir)
@@ -3012,8 +3429,12 @@ fn fresh_state() -> ControlState {
     ControlState {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         pending_domains: Default::default(),
+        optimizer_direct_domains: BTreeSet::new(),
         optimizer_profile: Default::default(),
         game_preferences: BTreeMap::new(),
+        custom_apps: BTreeMap::new(),
+        traffic_priority: TrafficPrioritySettings::default(),
+        optimizer_auto_categories: default_optimizer_auto_categories(),
         cleanup_pending: false,
         profile_switch_guard: false,
         switch_endpoints: BTreeMap::new(),
@@ -3064,6 +3485,285 @@ fn load_persisted(path: &Path) -> Result<PersistedState> {
     }
     persisted.settings.shortcuts.migrate_legacy_sidebar();
     Ok(persisted)
+}
+
+fn normalized_optimizer_host(value: &str) -> String {
+    value.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+fn normalized_custom_name(value: &str) -> Result<String, DaemonError> {
+    let name = value.trim();
+    if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
+        return Err(DaemonError::invalid("Check the custom app name"));
+    }
+    Ok(name.to_string())
+}
+
+fn normalized_custom_process(value: &str) -> Result<String, DaemonError> {
+    let trimmed = value.trim();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    let process = lower
+        .strip_suffix(".exe")
+        .unwrap_or(&lower)
+        .trim()
+        .to_string();
+    if process.is_empty() || process.chars().count() > 120 || process.chars().any(char::is_control)
+    {
+        return Err(DaemonError::invalid("Check the custom app executable name"));
+    }
+    Ok(process)
+}
+
+fn normalized_custom_destination(value: &str) -> Result<String, DaemonError> {
+    let destination = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    if destination.is_empty()
+        || destination.len() > 253
+        || destination.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#' | '*')
+        })
+        || !destination
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err(DaemonError::invalid("Check the observed destination"));
+    }
+    Ok(destination)
+}
+
+/// Apply one explicit user operation on the persisted custom app map.
+fn apply_custom_app_action(
+    apps: &mut BTreeMap<String, CustomApp>,
+    action: CustomAppAction,
+) -> Result<(), DaemonError> {
+    let id = action
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match action.action.as_str() {
+        "save" => {
+            if let Some(existing_id) = id {
+                let Some(app) = apps.get_mut(existing_id) else {
+                    return Err(DaemonError::invalid("Unknown custom app"));
+                };
+                if let Some(name) = action.name.as_deref() {
+                    app.name = normalized_custom_name(name)?;
+                }
+                if let Some(process) = action.process.as_deref() {
+                    app.process = normalized_custom_process(process)?;
+                }
+                if let Some(route) = action.route {
+                    app.route = route;
+                }
+            } else {
+                let name = normalized_custom_name(
+                    action
+                        .name
+                        .as_deref()
+                        .ok_or_else(|| DaemonError::invalid("Custom app name is required"))?,
+                )?;
+                let process =
+                    normalized_custom_process(action.process.as_deref().ok_or_else(|| {
+                        DaemonError::invalid("Custom app executable is required")
+                    })?)?;
+                let id = format!("custom:{name}");
+                if apps.contains_key(&id) {
+                    return Err(DaemonError::invalid(
+                        "A custom app with this name already exists",
+                    ));
+                }
+                if apps.len() >= 64 {
+                    return Err(DaemonError::invalid("The 64 custom app limit was reached"));
+                }
+                apps.insert(
+                    id.clone(),
+                    CustomApp {
+                        id,
+                        name,
+                        process,
+                        route: action.route.unwrap_or_default(),
+                        rules: Vec::new(),
+                    },
+                );
+            }
+        }
+        "remove" => {
+            let id = id.ok_or_else(|| DaemonError::invalid("Custom app id is required"))?;
+            if apps.remove(id).is_none() {
+                return Err(DaemonError::invalid("Unknown custom app"));
+            }
+        }
+        "add_rule" => {
+            let id = id.ok_or_else(|| DaemonError::invalid("Custom app id is required"))?;
+            let app = apps
+                .get_mut(id)
+                .ok_or_else(|| DaemonError::invalid("Unknown custom app"))?;
+            let destination = normalized_custom_destination(
+                action
+                    .destination
+                    .as_deref()
+                    .ok_or_else(|| DaemonError::invalid("Observed destination is required"))?,
+            )?;
+            let route = match action.route {
+                Some(route @ (CustomAppRoute::Direct | CustomAppRoute::Vpn)) => route,
+                _ => {
+                    return Err(DaemonError::invalid(
+                        "Choose direct or VPN for this destination",
+                    ));
+                }
+            };
+            if let Some(rule) = app
+                .rules
+                .iter_mut()
+                .find(|rule| rule.destination == destination)
+            {
+                rule.route = route;
+            } else {
+                if app.rules.len() >= 32 {
+                    return Err(DaemonError::invalid(
+                        "The 32 destination rule limit was reached",
+                    ));
+                }
+                app.rules.push(CustomDestinationRule { destination, route });
+            }
+        }
+        "remove_rule" => {
+            let id = id.ok_or_else(|| DaemonError::invalid("Custom app id is required"))?;
+            let app = apps
+                .get_mut(id)
+                .ok_or_else(|| DaemonError::invalid("Unknown custom app"))?;
+            let destination = normalized_custom_destination(
+                action
+                    .destination
+                    .as_deref()
+                    .ok_or_else(|| DaemonError::invalid("Observed destination is required"))?,
+            )?;
+            let before = app.rules.len();
+            app.rules.retain(|rule| rule.destination != destination);
+            if app.rules.len() == before {
+                return Err(DaemonError::invalid("Unknown destination rule"));
+            }
+        }
+        _ => return Err(DaemonError::invalid("Unknown custom app action")),
+    }
+    Ok(())
+}
+
+fn json_string_list(value: Option<&serde_json::Value>) -> Vec<String> {
+    match value {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(normalized_optimizer_host)
+            .filter(|item| !item.is_empty())
+            .collect(),
+        Some(serde_json::Value::String(item)) => {
+            let item = normalized_optimizer_host(item);
+            (!item.is_empty()).then_some(item).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn optimizer_direct_rule_covers(rule: &serde_json::Value, host: &str, subdomains: bool) -> bool {
+    if rule.get("outbound").and_then(serde_json::Value::as_str)
+        != Some(ordonnanz_config::DIRECT_OUTBOUND)
+    {
+        return false;
+    }
+    let exact = json_string_list(rule.get("domain"));
+    let suffixes = json_string_list(rule.get("domain_suffix"));
+    let suffix_covered = suffixes
+        .iter()
+        .any(|suffix| host == suffix || host.ends_with(&format!(".{suffix}")));
+    suffix_covered || (!subdomains && exact.iter().any(|candidate| candidate == host))
+}
+
+fn optimizer_direct_rule_is_exact(rule: &serde_json::Value, host: &str) -> bool {
+    if rule.get("outbound").and_then(serde_json::Value::as_str)
+        != Some(ordonnanz_config::DIRECT_OUTBOUND)
+    {
+        return false;
+    }
+    let Some(object) = rule.as_object() else {
+        return false;
+    };
+    let keys: BTreeSet<&str> = object.keys().map(String::as_str).collect();
+    if keys == BTreeSet::from(["domain", "outbound"]) {
+        return json_string_list(rule.get("domain")) == [host.to_string()];
+    }
+    if keys == BTreeSet::from(["domain_suffix", "outbound"]) {
+        return json_string_list(rule.get("domain_suffix")) == [host.to_string()];
+    }
+    false
+}
+
+/// Add missing direct rules for domains saved separately by Optimizer.
+fn ensure_optimizer_direct_rules(
+    config: &mut serde_json::Value,
+    domains: &BTreeSet<String>,
+) -> Result<usize, DaemonError> {
+    if domains.is_empty() {
+        return Ok(0);
+    }
+    let Some(object) = config.as_object_mut() else {
+        return Ok(0);
+    };
+    let route = object
+        .entry("route".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(route) = route.as_object_mut() else {
+        return Ok(0);
+    };
+    let rules = route
+        .entry("rules".to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    let Some(rules) = rules.as_array_mut() else {
+        return Ok(0);
+    };
+    let rows = crate::tun_routing::downloads::direct_domain_rows(domains);
+    let mut added = 0;
+    for row in rows.as_array().into_iter().flatten() {
+        let Some(host) = row
+            .get("host")
+            .and_then(serde_json::Value::as_str)
+            .map(normalized_optimizer_host)
+        else {
+            continue;
+        };
+        let subdomains = row
+            .get("subdomains")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if rules
+            .iter()
+            .any(|rule| optimizer_direct_rule_covers(rule, &host, subdomains))
+        {
+            continue;
+        }
+        rules.push(if subdomains {
+            serde_json::json!({"domain_suffix": [host], "outbound": ordonnanz_config::DIRECT_OUTBOUND})
+        } else {
+            serde_json::json!({"domain": [host], "outbound": ordonnanz_config::DIRECT_OUTBOUND})
+        });
+        added += 1;
+    }
+    Ok(added)
+}
+
+/// Remove direct rules created for a domain removed from Optimizer.
+fn remove_optimizer_direct_rules(config: &mut serde_json::Value, host: &str) -> bool {
+    let host = normalized_optimizer_host(host);
+    let Some(rules) = config
+        .pointer_mut("/route/rules")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let before = rules.len();
+    rules.retain(|rule| !optimizer_direct_rule_is_exact(rule, &host));
+    rules.len() != before
 }
 
 fn collect_standard_rule_set_tags_from_route(route: &RouteConfig, tags: &mut Vec<String>) {
@@ -4989,11 +5689,8 @@ fn app_attribution_detail() -> String {
 
 #[cfg(target_os = "windows")]
 fn windows_helper_capability() -> CapabilityView {
-    use ordonnanz_platform::windows::SystemRunner;
-    use ordonnanz_platform::windows_helper::{HelperServiceManager, HelperServiceStatus};
-    let status = HelperServiceManager::new(SystemRunner)
-        .status()
-        .map_err(|error| redact(&error.to_string()));
+    use ordonnanz_platform::windows_helper::{HelperServiceStatus, query_helper_service_status};
+    let status = query_helper_service_status().map_err(|error| redact(&error.to_string()));
     match status {
         Ok(HelperServiceStatus::Running) => CapabilityView {
             key: "connection.windows_helper".to_string(),
@@ -7203,6 +7900,7 @@ impl ControlBackend {
         #[cfg(target_os = "windows")]
         let probes = crate::network_map::WindowsNetworkProbes::collect().unwrap_or_default();
         let mut map = crate::network_map::collect_network_map(
+            &proxy_environment_from_process(),
             #[cfg(target_os = "windows")]
             &probes,
         )
@@ -7298,6 +7996,7 @@ impl ControlBackend {
             self.up(UpRequest {
                 profile: desired.clone(),
                 wait: Some(true),
+                ..UpRequest::default()
             })?;
         }
         let mut outbound = {
@@ -7313,7 +8012,10 @@ impl ControlBackend {
             Ok(resolved) => resolved,
             Err(error) => {
                 if !already_active {
-                    let _ = self.down(DownRequest { force: Some(true) });
+                    let _ = self.down(DownRequest {
+                        force: Some(true),
+                        reconcile: None,
+                    });
                 }
                 return Err(DaemonError::new(
                     "ENOTFOUND",
@@ -7526,7 +8228,10 @@ impl ControlBackend {
             state.status.state != "idle"
         };
         if active {
-            let _ = self.down(DownRequest { force: Some(true) });
+            let _ = self.down(DownRequest {
+                force: Some(true),
+                reconcile: None,
+            });
         }
     }
 
@@ -7925,7 +8630,10 @@ impl ControlBackend {
             downloaded_files: 0,
             downloaded_bytes: 0,
         });
-        let config = self.merge_bypass_config(base, &mut resolved)?;
+        let mut config = self.merge_bypass_config(base, &mut resolved)?;
+        let optimizer_domains = self.lock().optimizer_direct_domains.clone();
+        let added_optimizer_rules = ensure_optimizer_direct_rules(&mut config, &optimizer_domains)?;
+        let rule_count = rule_count + added_optimizer_rules;
         let apply = request.apply == Some(true);
         progress(crate::routing_bypass::BypassProgress {
             stage: if apply { "applying" } else { "validating" },
@@ -7987,9 +8695,11 @@ impl ControlBackend {
 
     fn apply_configuration(
         &self,
-        request: ApplyRequest,
+        mut request: ApplyRequest,
         clear_removed_country_bypass: bool,
     ) -> Result<ApplyResponse, DaemonError> {
+        let optimizer_domains = self.lock().optimizer_direct_domains.clone();
+        ensure_optimizer_direct_rules(&mut request.config, &optimizer_domains)?;
         let raw = serde_json::to_string_pretty(&request.config).map_err(|error| {
             DaemonError::invalid(format!("cannot encode configuration: {error}"))
         })?;
@@ -8204,6 +8914,360 @@ impl ControlBackend {
     }
 }
 
+impl ControlBackend {
+    fn up_once(&self, request: UpRequest) -> Result<StatusResponse, DaemonError> {
+        let busy = || {
+            DaemonError::new(
+                "EBUSY",
+                "Connection change in progress",
+                Some("Wait for it to finish or cancel the connection."),
+                1,
+            )
+        };
+        let admission = self.admission.try_lock().map_err(|_| busy())?;
+        {
+            let state = self.lock();
+            ensure_cleanup_complete(&state)?;
+            if state.status.state == "starting" {
+                if request.wait == Some(false)
+                    && (request.profile.is_none() || request.profile == state.status.profile)
+                {
+                    return Ok(self.status_snapshot(&state));
+                }
+                return Err(busy());
+            }
+        }
+        let (auto_enabled, mode_string) = {
+            let state = self.lock();
+            (
+                state.settings.connection.auto_recovery,
+                state.settings.connection.mode.clone(),
+            )
+        };
+        let opt_in = request.auto_recovery == Some(true)
+            && request
+                .recovery_chain
+                .as_deref()
+                .is_some_and(|chain| !chain.trim().is_empty());
+        let mut prepared = self.prepare_up(&request)?;
+        let direct_only = prepared.direct_only;
+        let prepared_name = prepared.name.clone();
+        let lifecycle = self.lifecycle_lock();
+        if !direct_only {
+            self.prepare_protected_switch(&mut prepared)?;
+        }
+        let (starting, attempt) = self.mark_starting(&prepared.name, direct_only)?;
+        {
+            let mut context = match self.recovery_context.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *context = (auto_enabled && opt_in).then(|| ActiveRecoveryContext {
+                attempt,
+                chain_id: request.recovery_chain.clone().unwrap_or_default(),
+                profile: (!direct_only).then(|| prepared_name.clone()),
+                enabled: auto_enabled,
+                opt_in,
+                mode: mode_string,
+            });
+        }
+        drop(lifecycle);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        self.clear_reconnect_intent();
+        drop(admission);
+        if request.wait == Some(false) {
+            let backend = self.clone();
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = backend.activate_prepared(prepared, attempt, false);
+                })
+                .is_err()
+            {
+                let _lifecycle = self.lifecycle_lock();
+                let error = DaemonError::new("EIO", "Cannot start connection worker", None, 1);
+                if self.lock().attempt == attempt {
+                    return Err(self.fail_activation(
+                        &prepared_name,
+                        error,
+                        "Cannot start connection worker".into(),
+                        "up_failed",
+                        direct_only,
+                    ));
+                }
+                return Err(error);
+            }
+            return Ok(starting);
+        }
+        self.activate_prepared(prepared, attempt, false)
+    }
+
+    fn activate_prepared(
+        &self,
+        prepared: PreparedUp,
+        attempt: u64,
+        automatic_reconnect: bool,
+    ) -> Result<StatusResponse, DaemonError> {
+        match self.activate_prepared_inner(prepared, attempt, automatic_reconnect) {
+            Ok(status) => {
+                self.clear_recovery_context(attempt);
+                let was_retrying = {
+                    let mut engine = self.lock_recovery();
+                    let was = engine
+                        .latest_report()
+                        .is_some_and(|report| report.outcome == RecoveryOutcome::Retrying);
+                    engine.mark_recovered(now_seconds());
+                    was
+                };
+                if was_retrying {
+                    let mut state = self.lock();
+                    push_event(
+                        &mut state,
+                        "recovery_succeeded",
+                        "connection active after automatic recovery".to_string(),
+                    );
+                    push_log(
+                        &mut state,
+                        "info",
+                        "auto recovery: connection active after automatic recovery".to_string(),
+                    );
+                    let _ = self.persist(&state);
+                }
+                Ok(status)
+            }
+            Err(error) => {
+                let context = self.take_recovery_context(attempt);
+                if self.lock().attempt != attempt || automatic_reconnect {
+                    return Err(error);
+                }
+                if let Some(context) = context {
+                    if context.enabled && context.opt_in {
+                        if let Some(retry_request) =
+                            self.try_recovery_after_failure(&context, &error)
+                        {
+                            return self.up_once(retry_request);
+                        }
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn clear_recovery_context(&self, attempt: u64) {
+        if let Ok(mut guard) = self.recovery_context.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|context| context.attempt == attempt)
+            {
+                *guard = None;
+            }
+        }
+    }
+
+    fn take_recovery_context(&self, attempt: u64) -> Option<ActiveRecoveryContext> {
+        let mut guard = match self.recovery_context.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard
+            .as_ref()
+            .is_some_and(|context| context.attempt == attempt)
+        {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    fn try_recovery_after_failure(
+        &self,
+        context: &ActiveRecoveryContext,
+        error: &DaemonError,
+    ) -> Option<UpRequest> {
+        if matches!(
+            error.code.as_str(),
+            "ECANCELLED" | "EINVAL" | "ECONFIG" | "ENOENT" | "EBUSY"
+        ) {
+            return None;
+        }
+        let platform = current_platform();
+        let mode = RecoveryMode::parse(&context.mode).unwrap_or(RecoveryMode::Tun);
+        let socket = self
+            .tunnel_template
+            .as_ref()
+            .map(|args| args.helper_socket.clone());
+        let mut runner = HelperSocketRunner::new(socket);
+        let now = now_seconds();
+        let snapshot = probe_snapshot(platform, mode, &mut runner);
+        let failure = FailureContext {
+            platform,
+            mode,
+            trigger: RecoveryTrigger::FailedConnect,
+            code: error.code.clone(),
+            message: error.message.clone(),
+            stage: None,
+        };
+        let result = {
+            let mut engine = self.lock_recovery();
+            engine.recover_failed_attempt(
+                &failure,
+                &snapshot,
+                &mut runner,
+                &context.chain_id,
+                context.attempt,
+                context.profile.as_deref(),
+                now,
+            )
+        };
+        let _ = write_recovery_report(&self.state_dir, &result.report);
+        self.record_recovery_report(&result.report);
+        if result.retry {
+            Some(UpRequest {
+                profile: context.profile.clone(),
+                wait: Some(true),
+                auto_recovery: Some(true),
+                recovery_chain: Some(context.chain_id.clone()),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn record_recovery_report(&self, report: &RecoveryReport) {
+        let mut state = self.lock();
+        let trigger = match report.trigger {
+            RecoveryTrigger::FailedConnect => "failed_connect",
+            RecoveryTrigger::StalledStartup => "stalled_startup",
+            RecoveryTrigger::HostUnavailable => "host_unavailable",
+        };
+        push_event(
+            &mut state,
+            "recovery_started",
+            format!("trigger={trigger} findings={}", report.findings.len()),
+        );
+        for finding in &report.findings {
+            push_event(
+                &mut state,
+                "recovery_finding",
+                format!(
+                    "scenario={} risk={} action={}",
+                    finding.scenario.as_str(),
+                    recovery_risk_name(finding.risk),
+                    finding.action
+                ),
+            );
+        }
+        for action in &report.actions {
+            push_event(
+                &mut state,
+                "recovery_action",
+                format!(
+                    "scenario={} action={} status={}",
+                    action.scenario.as_str(),
+                    action.action,
+                    recovery_action_status_name(action.status)
+                ),
+            );
+        }
+        if report
+            .findings
+            .iter()
+            .any(|finding| finding.evidence.contains("(repeated failure)"))
+        {
+            push_event(
+                &mut state,
+                "recovery_escalated",
+                "repeat failure escalated".to_string(),
+            );
+        }
+        match report.outcome {
+            RecoveryOutcome::NeedsConfirmation => {
+                push_event(
+                    &mut state,
+                    "recovery_needs_confirmation",
+                    format!("findings={}", report.pending_confirmations.len()),
+                );
+                push_log(
+                    &mut state,
+                    "warn",
+                    format!("auto recovery: {}", report.summary),
+                );
+            }
+            RecoveryOutcome::Failed | RecoveryOutcome::GuideOnly => {
+                push_event(
+                    &mut state,
+                    "recovery_failed",
+                    format!("outcome={}", recovery_outcome_name(report.outcome)),
+                );
+                push_log(
+                    &mut state,
+                    "warn",
+                    format!("auto recovery: {}", report.summary),
+                );
+            }
+            RecoveryOutcome::Retrying => {
+                push_log(
+                    &mut state,
+                    "info",
+                    format!("auto recovery: {}", report.summary),
+                );
+            }
+            _ => {}
+        }
+        let _ = self.persist(&state);
+    }
+}
+
+fn recovery_risk_name(risk: ordonnanz_control::recovery::RecoveryRisk) -> &'static str {
+    use ordonnanz_control::recovery::RecoveryRisk;
+    match risk {
+        RecoveryRisk::AutoSafe => "auto_safe",
+        RecoveryRisk::NeedsConfirmation => "needs_confirmation",
+        RecoveryRisk::GuideOnly => "guide_only",
+    }
+}
+
+fn recovery_outcome_name(outcome: RecoveryOutcome) -> &'static str {
+    match outcome {
+        RecoveryOutcome::Recovered => "recovered",
+        RecoveryOutcome::Retrying => "retrying",
+        RecoveryOutcome::Failed => "failed",
+        RecoveryOutcome::NeedsConfirmation => "needs_confirmation",
+        RecoveryOutcome::GuideOnly => "guide_only",
+        RecoveryOutcome::Skipped => "skipped",
+    }
+}
+
+fn recovery_action_status_name(
+    status: ordonnanz_control::recovery::RecoveryActionStatus,
+) -> &'static str {
+    use ordonnanz_control::recovery::RecoveryActionStatus;
+    match status {
+        RecoveryActionStatus::Applied => "applied",
+        RecoveryActionStatus::Skipped => "skipped",
+        RecoveryActionStatus::Failed => "failed",
+        RecoveryActionStatus::AwaitingConfirmation => "awaiting_confirmation",
+    }
+}
+
+fn load_recovery_report(state_dir: &Path) -> Option<RecoveryReport> {
+    let text = std::fs::read_to_string(state_dir.join(RECOVERY_REPORT_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_recovery_report(state_dir: &Path, report: &RecoveryReport) -> std::io::Result<()> {
+    let path = state_dir.join(RECOVERY_REPORT_FILE);
+    let temp = state_dir.join(format!("{RECOVERY_REPORT_FILE}.tmp"));
+    let json = serde_json::to_vec_pretty(report).map_err(std::io::Error::other)?;
+    std::fs::write(&temp, json)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(temp, &path)
+}
+
 impl DaemonBackend for ControlBackend {
     fn live_update(&self, request: &ordonnanz_control::daemon::LiveUpdateRequest) -> bool {
         self.update_transition(&request.action, &request.transaction)
@@ -8251,67 +9315,87 @@ impl DaemonBackend for ControlBackend {
     }
 
     fn up(&self, request: UpRequest) -> Result<StatusResponse, DaemonError> {
-        let busy = || {
-            DaemonError::new(
-                "EBUSY",
-                "Connection change in progress",
-                Some("Wait for it to finish or cancel the connection."),
-                1,
-            )
-        };
-        let admission = self.admission.try_lock().map_err(|_| busy())?;
-        {
-            let state = self.lock();
-            ensure_cleanup_complete(&state)?;
-            if state.status.state == "starting" {
-                if request.wait == Some(false)
-                    && (request.profile.is_none() || request.profile == state.status.profile)
-                {
-                    return Ok(self.status_snapshot(&state));
-                }
-                return Err(busy());
-            }
-        }
-        let mut prepared = self.prepare_up(&request)?;
-        let direct_only = prepared.direct_only;
-        let prepared_name = prepared.name.clone();
-        let lifecycle = self.lifecycle_lock();
-        if !direct_only {
-            self.prepare_protected_switch(&mut prepared)?;
-        }
-        let (starting, attempt) = self.mark_starting(&prepared.name, direct_only)?;
-        drop(lifecycle);
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        self.clear_reconnect_intent();
-        drop(admission);
-        if request.wait == Some(false) {
-            let backend = self.clone();
-            if std::thread::Builder::new()
-                .spawn(move || {
-                    let _ = backend.activate_prepared(prepared, attempt, false);
-                })
-                .is_err()
-            {
-                let _lifecycle = self.lifecycle_lock();
-                let error = DaemonError::new("EIO", "Cannot start connection worker", None, 1);
-                if self.lock().attempt == attempt {
-                    return Err(self.fail_activation(
-                        &prepared_name,
-                        error,
-                        "Cannot start connection worker".into(),
-                        "up_failed",
-                        direct_only,
-                    ));
-                }
-                return Err(error);
-            }
-            return Ok(starting);
-        }
-        self.activate_prepared(prepared, attempt, false)
+        self.up_once(request)
     }
 
     fn down(&self, request: DownRequest) -> Result<StatusResponse, DaemonError> {
         self.stop_connection(request)
+    }
+
+    fn recovery_status(&self) -> Result<RecoveryStatusResponse, DaemonError> {
+        Ok(RecoveryStatusResponse {
+            report: self.lock_recovery().latest_report().cloned(),
+        })
+    }
+
+    fn recovery_preflight(
+        &self,
+        request: RecoveryPreflightRequest,
+    ) -> Result<PreflightReport, DaemonError> {
+        let settings_mode = self.lock().settings.connection.mode.clone();
+        let mode = request
+            .mode
+            .or_else(|| RecoveryMode::parse(&settings_mode))
+            .unwrap_or(RecoveryMode::Tun);
+        let socket = self
+            .tunnel_template
+            .as_ref()
+            .map(|args| args.helper_socket.clone());
+        let mut runner = HelperSocketRunner::new(socket);
+        let snapshot = probe_snapshot(current_platform(), mode, &mut runner);
+        Ok(evaluate_preflight(&snapshot))
+    }
+
+    fn recovery_diagnose(
+        &self,
+        request: RecoveryPreflightRequest,
+    ) -> Result<PreflightReport, DaemonError> {
+        self.recovery_preflight(request)
+    }
+
+    fn recovery_confirm(
+        &self,
+        request: RecoveryConfirmRequest,
+    ) -> Result<RecoveryReport, DaemonError> {
+        let now = now_seconds();
+        let finding = self
+            .lock_recovery()
+            .confirm_finding(&request.token, request.scenario, now)
+            .map_err(|_| {
+                DaemonError::invalid(
+                    "confirmation token is invalid, expired or does not match this finding",
+                )
+            })?;
+        let socket = self
+            .tunnel_template
+            .as_ref()
+            .map(|args| args.helper_socket.clone());
+        let mut runner = HelperSocketRunner::new(socket);
+        let result = apply_confirmed_repair(&finding, &mut runner);
+        let report = self.lock_recovery().finish_confirmation(
+            request.scenario,
+            &finding.action,
+            result,
+            now,
+        );
+        let _ = write_recovery_report(&self.state_dir, &report);
+        self.record_recovery_report(&report);
+        if report.outcome == RecoveryOutcome::Retrying
+            && let Some(profile) = report.profile.clone()
+        {
+            let backend = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("ordonnanz-recovery-retry".to_string())
+                .spawn(move || {
+                    let _ = backend.up(UpRequest {
+                        profile: Some(profile),
+                        wait: Some(false),
+                        auto_recovery: Some(false),
+                        recovery_chain: None,
+                    });
+                });
+        }
+        Ok(report)
     }
 
     fn apply(&self, request: ApplyRequest) -> Result<ApplyResponse, DaemonError> {
@@ -9020,6 +10104,29 @@ impl DaemonBackend for ControlBackend {
         Ok(response)
     }
 
+    fn reveal_subscription_url(
+        &self,
+        name: &str,
+    ) -> Result<ordonnanz_control::daemon::SubscriptionUrlRevealResponse, DaemonError> {
+        let state = self.lock();
+        let meta = state
+            .subscriptions
+            .iter()
+            .find(|meta| meta.name == name)
+            .ok_or_else(|| {
+                DaemonError::not_found(format!("subscription `{name}` does not exist"))
+            })?;
+        if meta.url.is_empty() {
+            return Err(DaemonError::invalid(format!(
+                "subscription `{name}` has no URL configured"
+            )));
+        }
+        Ok(ordonnanz_control::daemon::SubscriptionUrlRevealResponse {
+            name: meta.name.clone(),
+            url: meta.url.clone(),
+        })
+    }
+
     fn update_subscription_now(
         &self,
         name: &str,
@@ -9635,6 +10742,9 @@ impl DaemonBackend for ControlBackend {
         if let Some(o) = options.as_ref().filter(|o| o.load_geo.is_some()) {
             if o.profile.is_some()
                 || o.preference.is_some()
+                || o.custom_app.is_some()
+                || o.traffic_priority.is_some()
+                || o.auto_categories.is_some()
                 || o.pause_updates.is_some()
                 || o.download.is_some()
             {
@@ -9645,11 +10755,21 @@ impl DaemonBackend for ControlBackend {
                 .load_geo(self.state_dir.clone(), o.load_geo.clone(), hybrid)?;
             options = None;
         }
-        let (active, runtime, preferences, mut status) = {
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "macos", windows)),
+            allow(unused_mut)
+        )]
+        let mut optimizer_bypass_route_changed = false;
+        let (active, runtime, preferences, custom_apps, mut status) = {
             let mut state = self.lock();
             if let Some(profile) = options.as_ref().and_then(|o| o.profile) {
                 if options.as_ref().is_some_and(|o| {
-                    o.download.is_some() || o.preference.is_some() || o.pause_updates.is_some()
+                    o.download.is_some()
+                        || o.preference.is_some()
+                        || o.custom_app.is_some()
+                        || o.traffic_priority.is_some()
+                        || o.auto_categories.is_some()
+                        || o.pause_updates.is_some()
                 }) {
                     return Err(DaemonError::invalid("Save the optimizer preset separately"));
                 }
@@ -9663,17 +10783,29 @@ impl DaemonBackend for ControlBackend {
                 self.traces.set_optimizer_profile(profile);
             }
             let download = options.as_mut().and_then(|o| o.download.take());
+            let domain_choice = download
+                .as_ref()
+                .filter(|choice| choice.action.starts_with("domain_"))
+                .map(|choice| (choice.token.clone(), choice.action.clone()));
             if download.is_some() {
-                if options
-                    .as_ref()
-                    .is_some_and(|o| o.preference.is_some() || o.pause_updates.is_some())
-                {
+                if options.as_ref().is_some_and(|o| {
+                    o.preference.is_some()
+                        || o.custom_app.is_some()
+                        || o.traffic_priority.is_some()
+                        || o.auto_categories.is_some()
+                        || o.pause_updates.is_some()
+                }) {
                     return Err(DaemonError::invalid("Change download routing separately"));
                 }
                 options = None;
             }
             if let Some(mut pref) = options.as_mut().and_then(|o| o.preference.take()) {
-                if options.as_ref().is_some_and(|o| o.pause_updates.is_some()) {
+                if options.as_ref().is_some_and(|o| {
+                    o.pause_updates.is_some()
+                        || o.custom_app.is_some()
+                        || o.traffic_priority.is_some()
+                        || o.auto_categories.is_some()
+                }) {
                     return Err(DaemonError::invalid("Save title preferences separately"));
                 }
                 options = None;
@@ -9705,6 +10837,7 @@ impl DaemonBackend for ControlBackend {
                 }
                 pref.region = pref.region.trim().to_owned();
                 pref.priority &= known.is_some_and(|t| t.id != "lan");
+                pref.always_priority &= known.is_some_and(|t| !t.game && t.id != "lan");
                 let previous = state.game_preferences.clone();
                 state.game_preferences.insert(pref.id.clone(), pref);
                 if let Err(e) = self.persist(&state) {
@@ -9712,6 +10845,83 @@ impl DaemonBackend for ControlBackend {
                     return Err(e);
                 }
                 self.traces.set_game_preferences(&state.game_preferences);
+            }
+            if let Some(action) = options.as_mut().and_then(|o| o.custom_app.take()) {
+                if options.as_ref().is_some_and(|o| {
+                    o.pause_updates.is_some()
+                        || o.traffic_priority.is_some()
+                        || o.auto_categories.is_some()
+                }) {
+                    return Err(DaemonError::invalid("Change custom app rules separately"));
+                }
+                options = None;
+                let mut updated = state.custom_apps.clone();
+                apply_custom_app_action(&mut updated, action)?;
+                if updated != state.custom_apps {
+                    let previous = state.custom_apps.clone();
+                    state.custom_apps = updated;
+                    if let Err(error) = self.persist(&state) {
+                        state.custom_apps = previous;
+                        return Err(error);
+                    }
+                    self.traces.set_custom_apps(&state.custom_apps);
+                }
+            }
+            if let Some(priority) = options.as_mut().and_then(|o| o.traffic_priority.take()) {
+                if options
+                    .as_ref()
+                    .is_some_and(|o| o.pause_updates.is_some() || o.auto_categories.is_some())
+                {
+                    return Err(DaemonError::invalid("Change traffic types separately"));
+                }
+                options = None;
+                if priority.downloads_over_apps && !priority.downloads {
+                    return Err(DaemonError::invalid(
+                        "Enable Prioritize downloads before prioritizing them above apps",
+                    ));
+                }
+                if priority != state.traffic_priority {
+                    let previous = state.traffic_priority;
+                    state.traffic_priority = priority;
+                    if let Err(error) = self.persist(&state) {
+                        state.traffic_priority = previous;
+                        return Err(error);
+                    }
+                    self.traces.set_traffic_priority(priority);
+                }
+            }
+            if let Some(categories) = options.as_mut().and_then(|o| o.auto_categories.take()) {
+                if options.as_ref().is_some_and(|o| o.pause_updates.is_some()) {
+                    return Err(DaemonError::invalid("Save category selection separately"));
+                }
+                options = None;
+                const KNOWN: &[&str] = &[
+                    "gaming",
+                    "communication",
+                    "social",
+                    "ai",
+                    "development",
+                    "streaming",
+                    "downloads",
+                ];
+                if categories.len() > KNOWN.len()
+                    || categories
+                        .iter()
+                        .any(|category| !KNOWN.contains(&category.as_str()))
+                {
+                    return Err(DaemonError::invalid("Unknown optimizer category"));
+                }
+                let next: BTreeSet<String> = categories.into_iter().collect();
+                if next != state.optimizer_auto_categories {
+                    let previous = state.optimizer_auto_categories.clone();
+                    state.optimizer_auto_categories = next;
+                    if let Err(error) = self.persist(&state) {
+                        state.optimizer_auto_categories = previous;
+                        return Err(error);
+                    }
+                    self.traces
+                        .set_optimizer_auto_categories(&state.optimizer_auto_categories);
+                }
             }
             let active =
                 state.status.state == "active" && mode_uses_tun(&state.settings.connection.mode);
@@ -9764,13 +10974,111 @@ impl DaemonBackend for ControlBackend {
             if download.is_some() {
                 return Err(DaemonError::invalid("Direct service routes unavailable"));
             }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            if let Some((token, action)) = domain_choice {
+                let token_session =
+                    if active && state.tunnel.is_some() && !state.settings.connection.kill_switch {
+                        session.clone()
+                    } else {
+                        format!("next-{session}")
+                    };
+                if let Some(host) =
+                    crate::tun_routing::downloads::domain_host_for_token(&token_session, &token)
+                {
+                    let previous = state.optimizer_direct_domains.clone();
+                    match action.as_str() {
+                        "domain_direct" => {
+                            state.optimizer_direct_domains.insert(host.to_string());
+                        }
+                        "domain_remove" => {
+                            state.optimizer_direct_domains.remove(host);
+                            if let Some(applied) = state.applied_config.as_mut() {
+                                remove_optimizer_direct_rules(applied, host);
+                            }
+                            if let Some(route) = state.bypass_route.as_mut() {
+                                if let Ok(mut value) = serde_json::to_value(&*route) {
+                                    if remove_optimizer_direct_rules(&mut value, host) {
+                                        if let Ok(updated) =
+                                            serde_json::from_value::<RouteConfig>(value)
+                                        {
+                                            *route = updated;
+                                            optimizer_bypass_route_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if state.optimizer_direct_domains != previous {
+                        let live_generation = (active
+                            && state.tunnel.is_some()
+                            && !state.settings.connection.kill_switch)
+                            .then(|| {
+                                state
+                                    .runtime
+                                    .as_ref()
+                                    .map(|runtime| runtime.snapshot().generation())
+                            })
+                            .flatten();
+                        let sync = |state: &ControlState| {
+                            state
+                                .pending_domains
+                                .sync_persistent(&state.optimizer_direct_domains, None);
+                            if let Some(tunnel) = &state.tunnel {
+                                tunnel.domain_routes().sync_persistent(
+                                    &state.optimizer_direct_domains,
+                                    live_generation,
+                                );
+                            }
+                        };
+                        sync(&state);
+                        if let Err(error) = self.persist(&state) {
+                            state.optimizer_direct_domains = previous;
+                            sync(&state);
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            status["optimizer_direct_domains"] =
+                crate::tun_routing::downloads::direct_domain_rows(&state.optimizer_direct_domains);
+            status["traffic_priority"] = serde_json::json!(state.traffic_priority);
+            status["auto_categories"] = serde_json::json!(state.optimizer_auto_categories);
             (
                 active,
                 state.runtime.clone(),
                 state.game_preferences.clone(),
+                state.custom_apps.clone(),
                 status,
             )
         };
+        if optimizer_bypass_route_changed {
+            let route = self.lock().bypass_route.clone();
+            match self.prepare_bypass_runtime(route.as_ref()) {
+                Ok(Some(prepared)) => {
+                    let mut state = self.lock();
+                    if state.bypass_route == route {
+                        state.status.generation =
+                            prepared.runtime.replace(prepared.router, prepared.pipeline);
+                        let _ = self.persist(&state);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let mut state = self.lock();
+                    push_log(
+                        &mut state,
+                        "warn",
+                        format!(
+                            "optimizer direct route removed; reconnect to apply the bypass route: {}",
+                            redact(&error.message)
+                        ),
+                    );
+                    let _ = self.persist(&state);
+                }
+            }
+        }
         status["preferences"] = serde_json::json!(preferences);
         status["measured_groups"] = (active
             && runtime.is_some_and(|runtime| {
@@ -9781,12 +11089,25 @@ impl DaemonBackend for ControlBackend {
         .into();
         let running = crate::gaming::running();
         status["available"] = running.is_some().into();
-        status["titles"]=serde_json::Value::Array(ordonnanz_gaming::catalog::TITLES.iter().map(|t|{
-            serde_json::json!({
-                "id":t.id, "name":t.name, "game":t.game, "group":t.group, "geo_tags":crate::optimizer_geo::tags(t.id), "native":t.native(), "service":t.service, "publisher":t.publisher,
-                "region":t.region, "running":running.as_ref().is_some_and(|set|set.contains(t.id))
+        let mut titles: Vec<serde_json::Value> = ordonnanz_gaming::catalog::TITLES
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id":t.id, "name":t.name, "game":t.game, "group":t.group, "media":t.media(), "download":t.download(), "geo_tags":crate::optimizer_geo::tags(t.id), "native":t.native(), "service":t.service, "publisher":t.publisher,
+                    "region":t.region, "running":running.as_ref().is_some_and(|set|set.contains(t.id))
+                })
             })
-        }).collect());
+            .collect();
+        for app in custom_apps.values() {
+            titles.push(serde_json::json!({
+                "id": app.id, "name": app.name, "game": false,
+                "media": false, "download": false, "custom": true,
+                "process": app.process, "route": app.route, "rules": app.rules,
+                "geo_tags": [], "native": true, "service": "", "publisher": null,
+                "region": "App rule", "running": false
+            }));
+        }
+        status["titles"] = serde_json::Value::Array(titles);
         Ok(status)
     }
 
@@ -10747,10 +12068,14 @@ impl DaemonBackend for ControlBackend {
             );
             if reconnect {
                 if let Some(name) = active_name {
-                    let _ = self.down(DownRequest { force: Some(true) });
+                    let _ = self.down(DownRequest {
+                        force: Some(true),
+                        reconcile: None,
+                    });
                     self.up(UpRequest {
                         profile: Some(name),
                         wait: Some(true),
+                        ..UpRequest::default()
                     })?;
                 }
             }
@@ -10904,7 +12229,10 @@ fn spawn_termination_cleanup(backend: Arc<ControlBackend>, socket: PathBuf, watc
                 .map(|status| status.state != "idle")
                 .unwrap_or(true);
             if needs_down {
-                let _ = backend.stop_connection(DownRequest { force: Some(true) });
+                let _ = backend.stop_connection(DownRequest {
+                    force: Some(true),
+                    reconcile: None,
+                });
             }
             let _ = std::fs::remove_file(&socket);
             std::process::exit(0);
@@ -11205,6 +12533,95 @@ mod tests {
     }
 
     #[test]
+    fn recovery_endpoints_report_preflight_and_reject_unknown_tokens() {
+        let dir =
+            std::env::temp_dir().join(format!("ordonnanz-recovery-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = ControlBackend::open(
+            dir.join("profiles"),
+            dir.join("state"),
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let status = backend.recovery_status().unwrap();
+        assert!(status.report.is_none());
+        let preflight = backend
+            .recovery_preflight(RecoveryPreflightRequest {
+                mode: Some(RecoveryMode::LocalProxy),
+                profile: None,
+            })
+            .unwrap();
+        assert_eq!(preflight.mode, RecoveryMode::LocalProxy);
+        assert_eq!(preflight.platform, current_platform());
+        let diagnosed = backend
+            .recovery_diagnose(RecoveryPreflightRequest::default())
+            .unwrap();
+        assert!(!diagnosed.findings.iter().any(|finding| {
+            finding.scenario == ordonnanz_control::recovery::RecoveryScenario::LocalSigningRequired
+        }));
+        let error = backend
+            .recovery_confirm(RecoveryConfirmRequest {
+                token: "missing".to_string(),
+                scenario: ordonnanz_control::recovery::RecoveryScenario::WindowsPort53Conflict,
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "EINVAL");
+        let live = backend.status().unwrap();
+        assert!(live.recovery.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emergency_recovery_records_logs_and_events() {
+        let dir =
+            std::env::temp_dir().join(format!("ordonnanz-recovery-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = ControlBackend::open(
+            dir.join("profiles"),
+            dir.join("state"),
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let response = backend
+            .down(DownRequest {
+                force: Some(true),
+                reconcile: Some(true),
+            })
+            .unwrap();
+        assert_eq!(response.state, "idle");
+        {
+            let state = backend.lock();
+            assert!(
+                state
+                    .events
+                    .iter()
+                    .any(|event| event.kind == "recovery_emergency_started")
+            );
+            assert!(
+                state
+                    .events
+                    .iter()
+                    .any(|event| event.kind == "recovery_emergency_finished")
+            );
+            assert!(
+                state
+                    .logs
+                    .iter()
+                    .any(|entry| { entry.message.contains("emergency recovery:") })
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn optimizer_mode_prepares_direct_only_without_a_profile_or_vpn_server() {
         let dir = std::env::temp_dir().join(format!("ordonnanz-optimizer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -11226,6 +12643,7 @@ mod tests {
             .prepare_up(&UpRequest {
                 profile: None,
                 wait: Some(false),
+                ..UpRequest::default()
             })
             .unwrap();
         assert!(prepared.direct_only);
@@ -11274,6 +12692,7 @@ mod tests {
             .prepare_up(&UpRequest {
                 profile: Some("work".into()),
                 wait: Some(false),
+                ..UpRequest::default()
             })
             .unwrap();
         let count = backend.lock().profiles.profiles().count();
@@ -11289,6 +12708,7 @@ mod tests {
         let request = || UpRequest {
             profile: Some("work".into()),
             wait: Some(false),
+            ..UpRequest::default()
         };
         let stale = backend.prepare_up(&request()).unwrap();
         let (_, first) = backend.mark_starting("work", false).unwrap();
@@ -11297,11 +12717,17 @@ mod tests {
             backend
                 .up(UpRequest {
                     profile: Some("other".into()),
-                    wait: Some(false)
+                    wait: Some(false),
+                    ..UpRequest::default()
                 })
                 .is_err()
         );
-        backend.down(DownRequest { force: Some(true) }).unwrap();
+        backend
+            .down(DownRequest {
+                force: Some(true),
+                reconcile: None,
+            })
+            .unwrap();
         let (_, second) = backend.mark_starting("work", false).unwrap();
         let before = backend.lock().logs.len();
         backend.report_startup(second, "resolver");
@@ -11325,7 +12751,12 @@ mod tests {
         assert!(backend.activate_prepared(stale, first, false).is_err());
         assert_eq!(backend.status().unwrap().state, "starting");
         assert_eq!(backend.lock().attempt, second);
-        backend.down(DownRequest { force: Some(true) }).unwrap();
+        backend
+            .down(DownRequest {
+                force: Some(true),
+                reconcile: None,
+            })
+            .unwrap();
         assert!(backend.lock().logs.iter().any(|entry| {
             entry
                 .message
@@ -11348,7 +12779,8 @@ mod tests {
             backend
                 .up(UpRequest {
                     profile: None,
-                    wait: None
+                    wait: None,
+                    ..UpRequest::default()
                 })
                 .unwrap_err()
                 .code,
@@ -11361,7 +12793,10 @@ mod tests {
         );
         assert_eq!(
             backend
-                .down(DownRequest { force: Some(true) })
+                .down(DownRequest {
+                    force: Some(true),
+                    reconcile: None
+                })
                 .unwrap()
                 .state,
             "idle"
@@ -11372,7 +12807,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_cleanup_retries_rejected_shutdown_before_reporting_idle() {
+    fn macos_cleanup_retries_rejected_reconciliation_before_reporting_idle() {
         use ordonnanz_ipc::{RejectReason, Reply, Request, Response, decode, encode_reply};
         use ordonnanz_platform::helper_client::{receive_message, send_reply};
         use std::os::unix::net::UnixListener;
@@ -11382,21 +12817,33 @@ mod tests {
         let socket = dir.join("helper.sock");
         let listener = UnixListener::bind(&socket).expect("fixture helper socket");
         let worker = std::thread::spawn(move || {
-            for response in [
+            let (mut stream, _) = listener.accept().expect("first recovery connection");
+            let (body, _) = receive_message(&stream).unwrap().unwrap();
+            let request = decode(&body, 0).expect("decode reconciliation");
+            assert!(matches!(request.request, Request::ReconcileOwnedState));
+            let reply = encode_reply(&Reply::new(
+                request.snapshot,
                 Response::Rejected {
                     reason: RejectReason::Invalid {
                         detail: "temporary DNS preferences error".into(),
                     },
                 },
-                Response::Ok,
-            ] {
-                let (mut stream, _) = listener.accept().expect("recovery connection");
-                let (body, _) = receive_message(&stream).unwrap().unwrap();
-                let request = decode(&body, 0).expect("decode shutdown");
-                assert!(matches!(request.request, Request::Shutdown));
-                let reply = encode_reply(&Reply::new(request.snapshot, response)).unwrap();
-                send_reply(&mut stream, &reply, None).expect("send recovery outcome");
-            }
+            ))
+            .unwrap();
+            send_reply(&mut stream, &reply, None).expect("send rejected recovery outcome");
+
+            let (mut stream, _) = listener.accept().expect("retry recovery connection");
+            let (body, _) = receive_message(&stream).unwrap().unwrap();
+            let request = decode(&body, 0).expect("decode reconciliation retry");
+            assert!(matches!(request.request, Request::ReconcileOwnedState));
+            let reply = encode_reply(&Reply::new(request.snapshot, Response::Ok)).unwrap();
+            send_reply(&mut stream, &reply, None).expect("send recovery outcome");
+
+            let (body, _) = receive_message(&stream).unwrap().unwrap();
+            let request = decode(&body, 0).expect("decode DNS cache flush");
+            assert!(matches!(request.request, Request::FlushDnsCache));
+            let reply = encode_reply(&Reply::new(request.snapshot, Response::Ok)).unwrap();
+            send_reply(&mut stream, &reply, None).expect("send flush outcome");
         });
         let template = UpArgs {
             helper_socket: socket,
@@ -11427,7 +12874,13 @@ mod tests {
         }
         backend.record_tunnel_cleanup_pending();
         assert_eq!(
-            backend.down(DownRequest { force: None }).unwrap_err().code,
+            backend
+                .down(DownRequest {
+                    force: None,
+                    reconcile: None
+                })
+                .unwrap_err()
+                .code,
             "ETUNNELCLEANUP"
         );
         {
@@ -11439,7 +12892,8 @@ mod tests {
             backend
                 .up(UpRequest {
                     profile: None,
-                    wait: None
+                    wait: None,
+                    ..UpRequest::default()
                 })
                 .unwrap_err()
                 .code,
@@ -11529,15 +12983,34 @@ mod tests {
     #[test]
     fn gaming_domains_before_tun_require_explicit_consent_and_respect_kill_switch() {
         let dir = tempfile::tempdir().unwrap();
-        let backend = ControlBackend::open(
-            dir.path().to_owned(),
-            dir.path().join("state"),
-            None,
-            false,
-            false,
-            None,
-        )
-        .unwrap();
+        let open = || {
+            ControlBackend::open(
+                dir.path().to_owned(),
+                dir.path().join("state"),
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+        let change = |backend: &ControlBackend, token: &str, action: &str| {
+            backend.gaming(Some(ordonnanz_control::daemon::GamingOptions {
+                load_geo: None,
+                profile: None,
+                download: Some(ordonnanz_control::daemon::DownloadChoice {
+                    token: token.into(),
+                    action: action.into(),
+                }),
+                preference: None,
+                custom_app: None,
+                traffic_priority: None,
+                auto_categories: None,
+                pause_updates: None,
+                enabled: false,
+            }))
+        };
+        let backend = open();
         let status = backend.gaming(None).unwrap();
         let row = status["domain_routes"]
             .as_array()
@@ -11547,21 +13020,9 @@ mod tests {
             .unwrap();
         assert_eq!(row["enabled"], false);
         assert_eq!(row["subdomains"], true);
-        let change = |action: &str| {
-            backend.gaming(Some(ordonnanz_control::daemon::GamingOptions {
-                load_geo: None,
-                profile: None,
-                download: Some(ordonnanz_control::daemon::DownloadChoice {
-                    token: row["token"].as_str().unwrap().into(),
-                    action: action.into(),
-                }),
-                preference: None,
-                pause_updates: None,
-                enabled: false,
-            }))
-        };
-        assert!(change("compare").is_err());
-        change("domain_direct").unwrap();
+        let token = row["token"].as_str().unwrap().to_owned();
+        assert!(change(&backend, &token, "compare").is_err());
+        change(&backend, &token, "domain_direct").unwrap();
         assert!(
             backend.gaming(None).unwrap()["domain_routes"]
                 .as_array()
@@ -11569,10 +13030,456 @@ mod tests {
                 .iter()
                 .any(|r| r["enabled"] == true)
         );
-        change("domain_remove").unwrap();
+        drop(backend);
+        let backend = open();
+        let restored = backend.gaming(None).unwrap();
+        let row = restored["domain_routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["host"] == "steamcontent.com")
+            .unwrap();
+        assert_eq!(row["enabled"], true);
+        assert_eq!(
+            restored["optimizer_direct_domains"],
+            serde_json::json!([{"host": "steamcontent.com", "subdomains": true}])
+        );
+        let minimal: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/configs/valid/minimal.json"
+        ))
+        .unwrap();
+        backend
+            .apply_configuration(
+                ApplyRequest {
+                    config: minimal,
+                    dry_run: false,
+                },
+                true,
+            )
+            .unwrap();
+        assert!(
+            backend.lock().applied_config.as_ref().unwrap()["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| {
+                    rule["outbound"] == "direct"
+                        && rule["domain_suffix"] == serde_json::json!(["steamcontent.com"])
+                })
+        );
+        let token = row["token"].as_str().unwrap().to_owned();
+        change(&backend, &token, "domain_remove").unwrap();
+        assert_eq!(
+            backend.gaming(None).unwrap()["optimizer_direct_domains"],
+            serde_json::json!([])
+        );
+        assert!(
+            !backend.lock().applied_config.as_ref().unwrap()["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| {
+                    rule["outbound"] == "direct"
+                        && rule["domain_suffix"] == serde_json::json!(["steamcontent.com"])
+                })
+        );
         backend.lock().settings.connection.kill_switch = true;
-        assert!(change("domain_direct").is_err());
+        assert!(change(&backend, &token, "domain_direct").is_err());
         assert!(backend.gaming(None).unwrap()["domain_routes"].is_null());
+    }
+
+    #[test]
+    fn custom_apps_persist_and_validate_routes_and_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            ControlBackend::open(
+                dir.path().to_owned(),
+                dir.path().join("state"),
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+        let change = |backend: &ControlBackend, action: CustomAppAction| {
+            backend.gaming(Some(ordonnanz_control::daemon::GamingOptions {
+                load_geo: None,
+                profile: None,
+                download: None,
+                enabled: false,
+                preference: None,
+                custom_app: Some(action),
+                traffic_priority: None,
+                auto_categories: None,
+                pause_updates: None,
+            }))
+        };
+        let backend = open();
+        assert!(
+            change(
+                &backend,
+                CustomAppAction {
+                    action: "save".into(),
+                    id: None,
+                    name: Some("My Tool".into()),
+                    process: None,
+                    route: Some(CustomAppRoute::Observe),
+                    destination: None,
+                }
+            )
+            .is_err(),
+            "an executable is required"
+        );
+        let created = change(
+            &backend,
+            CustomAppAction {
+                action: "save".into(),
+                id: None,
+                name: Some("My Tool".into()),
+                process: Some(r"C:\Tools\MyTool.EXE".into()),
+                route: Some(CustomAppRoute::Observe),
+                destination: None,
+            },
+        )
+        .unwrap();
+        let title = created["titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|title| title["id"] == "custom:My Tool")
+            .unwrap();
+        assert_eq!(title["process"], "mytool");
+        assert_eq!(title["route"], "observe");
+        assert!(title.get("group").is_none());
+        assert_eq!(title["native"], true);
+        assert_eq!(
+            backend.lock().custom_apps["custom:My Tool"].process,
+            "mytool"
+        );
+        assert!(
+            change(
+                &backend,
+                CustomAppAction {
+                    action: "save".into(),
+                    id: None,
+                    name: Some("My Tool".into()),
+                    process: Some("other.exe".into()),
+                    route: None,
+                    destination: None,
+                }
+            )
+            .is_err(),
+            "duplicate names are refused"
+        );
+        assert!(
+            change(
+                &backend,
+                CustomAppAction {
+                    action: "add_rule".into(),
+                    id: Some("custom:My Tool".into()),
+                    name: None,
+                    process: None,
+                    route: Some(CustomAppRoute::Observe),
+                    destination: Some("cdn.example.com".into()),
+                }
+            )
+            .is_err(),
+            "destination rules require direct or VPN"
+        );
+        let with_rule = change(
+            &backend,
+            CustomAppAction {
+                action: "add_rule".into(),
+                id: Some("custom:My Tool".into()),
+                name: None,
+                process: None,
+                route: Some(CustomAppRoute::Direct),
+                destination: Some("CDN.Example.com.".into()),
+            },
+        )
+        .unwrap();
+        let title = with_rule["titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|title| title["id"] == "custom:My Tool")
+            .unwrap();
+        assert_eq!(title["rules"][0]["destination"], "cdn.example.com");
+        assert_eq!(title["rules"][0]["route"], "direct");
+        let updated = change(
+            &backend,
+            CustomAppAction {
+                action: "save".into(),
+                id: Some("custom:My Tool".into()),
+                name: Some("Renamed".into()),
+                process: None,
+                route: Some(CustomAppRoute::Vpn),
+                destination: None,
+            },
+        )
+        .unwrap();
+        let title = updated["titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|title| title["id"] == "custom:My Tool")
+            .unwrap();
+        assert_eq!(title["name"], "Renamed");
+        assert_eq!(title["route"], "vpn");
+        drop(backend);
+        let reopened = open();
+        let app = reopened.lock().custom_apps["custom:My Tool"].clone();
+        assert_eq!(app.name, "Renamed");
+        assert_eq!(app.process, "mytool");
+        assert_eq!(app.route, CustomAppRoute::Vpn);
+        assert_eq!(app.rules.len(), 1);
+        change(
+            &reopened,
+            CustomAppAction {
+                action: "remove_rule".into(),
+                id: Some("custom:My Tool".into()),
+                name: None,
+                process: None,
+                route: None,
+                destination: Some("cdn.example.com".into()),
+            },
+        )
+        .unwrap();
+        change(
+            &reopened,
+            CustomAppAction {
+                action: "remove".into(),
+                id: Some("custom:My Tool".into()),
+                name: None,
+                process: None,
+                route: None,
+                destination: None,
+            },
+        )
+        .unwrap();
+        assert!(reopened.lock().custom_apps.is_empty());
+    }
+
+    #[test]
+    fn traffic_type_priorities_validate_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            ControlBackend::open(
+                dir.path().to_owned(),
+                dir.path().join("state"),
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+        let set = |backend: &ControlBackend, traffic_priority: TrafficPrioritySettings| {
+            backend.gaming(Some(ordonnanz_control::daemon::GamingOptions {
+                load_geo: None,
+                profile: None,
+                download: None,
+                enabled: false,
+                preference: None,
+                custom_app: None,
+                traffic_priority: Some(traffic_priority),
+                auto_categories: None,
+                pause_updates: None,
+            }))
+        };
+        let backend = open();
+        let status = backend.gaming(None).unwrap();
+        assert_eq!(
+            status["traffic_priority"],
+            serde_json::json!({
+                "downloads": true,
+                "downloads_over_apps": false,
+                "video": true,
+                "media": true,
+            })
+        );
+        assert!(
+            set(
+                &backend,
+                TrafficPrioritySettings {
+                    downloads: false,
+                    downloads_over_apps: true,
+                    video: true,
+                    media: true,
+                }
+            )
+            .is_err(),
+            "downloads above apps requires download priority"
+        );
+        let changed = set(
+            &backend,
+            TrafficPrioritySettings {
+                downloads: true,
+                downloads_over_apps: true,
+                video: false,
+                media: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            changed["traffic_priority"],
+            serde_json::json!({
+                "downloads": true,
+                "downloads_over_apps": true,
+                "video": false,
+                "media": true,
+            })
+        );
+        drop(backend);
+        let reopened = open();
+        assert_eq!(
+            reopened.gaming(None).unwrap()["traffic_priority"],
+            serde_json::json!({
+                "downloads": true,
+                "downloads_over_apps": true,
+                "video": false,
+                "media": true,
+            })
+        );
+    }
+
+    #[test]
+    fn custom_auto_categories_validate_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            ControlBackend::open(
+                dir.path().to_owned(),
+                dir.path().join("state"),
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+        let categories = |backend: &ControlBackend, auto_categories: Vec<&str>| {
+            backend.gaming(Some(ordonnanz_control::daemon::GamingOptions {
+                load_geo: None,
+                profile: None,
+                download: None,
+                enabled: false,
+                preference: None,
+                custom_app: None,
+                traffic_priority: None,
+                auto_categories: Some(auto_categories.into_iter().map(str::to_string).collect()),
+                pause_updates: None,
+            }))
+        };
+        let backend = open();
+        let initial = backend.gaming(None).unwrap();
+        assert_eq!(
+            initial["auto_categories"],
+            serde_json::json!(["ai", "communication", "development", "social", "streaming"])
+        );
+        assert!(
+            categories(&backend, vec!["unknown"]).is_err(),
+            "unknown categories are rejected"
+        );
+        let changed =
+            categories(&backend, vec!["streaming", "communication", "streaming"]).unwrap();
+        assert_eq!(
+            changed["auto_categories"],
+            serde_json::json!(["communication", "streaming"])
+        );
+        let profile = backend
+            .gaming(Some(ordonnanz_control::daemon::GamingOptions {
+                load_geo: None,
+                profile: Some(ordonnanz_control::daemon::OptimizerProfile::CustomAuto),
+                download: None,
+                enabled: false,
+                preference: None,
+                custom_app: None,
+                traffic_priority: None,
+                auto_categories: None,
+                pause_updates: None,
+            }))
+            .unwrap();
+        assert_eq!(profile["profile"], "custom_auto");
+        drop(backend);
+        let reopened = open();
+        let status = reopened.gaming(None).unwrap();
+        assert_eq!(status["profile"], "custom_auto");
+        assert_eq!(
+            status["auto_categories"],
+            serde_json::json!(["communication", "streaming"])
+        );
+    }
+
+    #[test]
+    fn optimizer_direct_rules_are_restored_on_apply_and_removed_with_optimizer() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = ControlBackend::open(
+            dir.path().to_owned(),
+            dir.path().join("state"),
+            None,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        backend.lock().optimizer_direct_domains = BTreeSet::from([
+            "steamcontent.com".to_string(),
+            "store.steampowered.com".to_string(),
+        ]);
+        let minimal: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/configs/valid/minimal.json"
+        ))
+        .unwrap();
+        backend
+            .apply_configuration(
+                ApplyRequest {
+                    config: minimal,
+                    dry_run: false,
+                },
+                true,
+            )
+            .unwrap();
+        let applied = backend.lock().applied_config.clone().unwrap();
+        let rules = applied["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|rule| {
+            rule["outbound"] == "direct"
+                && rule["domain_suffix"] == serde_json::json!(["steamcontent.com"])
+        }));
+        assert!(rules.iter().any(|rule| {
+            rule["outbound"] == "direct"
+                && rule["domain"] == serde_json::json!(["store.steampowered.com"])
+        }));
+
+        let mut removed = applied.clone();
+        removed["route"]["rules"] = serde_json::json!([]);
+        backend
+            .apply_configuration(
+                ApplyRequest {
+                    config: removed,
+                    dry_run: false,
+                },
+                true,
+            )
+            .unwrap();
+        let restored = backend.lock().applied_config.clone().unwrap();
+        assert_eq!(restored["route"]["rules"].as_array().unwrap().len(), 2);
+
+        let mut cleaned = restored;
+        assert!(remove_optimizer_direct_rules(
+            &mut cleaned,
+            "steamcontent.com"
+        ));
+        assert!(!remove_optimizer_direct_rules(
+            &mut cleaned,
+            "steamcontent.com"
+        ));
+        let remaining = cleaned["route"]["rules"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            remaining[0]["domain"],
+            serde_json::json!(["store.steampowered.com"])
+        );
     }
 
     #[test]
@@ -11596,12 +13503,16 @@ mod tests {
                 profile: None,
                 download: None,
                 enabled: false,
+                custom_app: None,
+                traffic_priority: None,
+                auto_categories: None,
                 pause_updates: None,
                 preference: Some(ordonnanz_control::daemon::GamePreference {
                     id: id.into(),
                     region: region.into(),
                     ping_ms: Some(ping),
                     priority: true,
+                    always_priority: false,
                 }),
             }))
         };
@@ -11626,6 +13537,9 @@ mod tests {
                 profile: Some(ordonnanz_control::daemon::OptimizerProfile::Custom),
                 enabled: false,
                 preference: None,
+                custom_app: None,
+                traffic_priority: None,
+                auto_categories: None,
                 pause_updates: None,
                 download: None,
             }))
@@ -11640,6 +13554,60 @@ mod tests {
         assert_eq!(state.game_preferences["poe2"].ping_ms, Some(41));
         assert_eq!(state.game_preferences["siege"].region, "Custom");
         assert!(!state.game_preferences["custom:Local title"].priority);
+    }
+
+    #[test]
+    fn always_priority_saves_only_known_non_game_titles_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            ControlBackend::open(
+                dir.path().to_owned(),
+                dir.path().join("state"),
+                None,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+        let backend = open();
+        let save = |id: &str, always_priority: bool| {
+            backend
+                .gaming(Some(ordonnanz_control::daemon::GamingOptions {
+                    load_geo: None,
+                    profile: None,
+                    download: None,
+                    enabled: false,
+                    custom_app: None,
+                    traffic_priority: None,
+                    auto_categories: None,
+                    pause_updates: None,
+                    preference: Some(ordonnanz_control::daemon::GamePreference {
+                        id: id.into(),
+                        region: String::new(),
+                        ping_ms: None,
+                        priority: false,
+                        always_priority,
+                    }),
+                }))
+                .unwrap();
+        };
+        for id in ["telegram", "poe2", "lan", "custom:Local title"] {
+            save(id, true);
+        }
+        {
+            let state = backend.lock();
+            assert!(state.game_preferences["telegram"].always_priority);
+            assert!(!state.game_preferences["poe2"].always_priority);
+            assert!(!state.game_preferences["lan"].always_priority);
+            assert!(!state.game_preferences["custom:Local title"].always_priority);
+        }
+        drop(backend);
+        let reopened = open();
+        assert!(
+            reopened.lock().game_preferences["telegram"].always_priority,
+            "always priority must be persisted"
+        );
     }
 
     #[test]
@@ -11769,6 +13737,7 @@ mod tests {
             next_attempt: Instant::now(),
             waiting_offline: false,
             network_failures: 0,
+            recovery_chain: "reconnect-test".into(),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             endpoints: None,
         };
@@ -11794,7 +13763,12 @@ mod tests {
                 .contains("checking again")
         );
 
-        backend.down(DownRequest { force: Some(true) }).unwrap();
+        backend
+            .down(DownRequest {
+                force: Some(true),
+                reconcile: None,
+            })
+            .unwrap();
         let (_, new_attempt) = backend.mark_starting("work", false).unwrap();
         backend.lock_reconnect().pending = Some(pending.clone());
         let failure = DaemonError::new("ETUNNEL", "old tunnel setup failed", None, 3);
@@ -11808,6 +13782,36 @@ mod tests {
             backend.lock_reconnect().pending.as_ref().unwrap().attempts,
             pending.attempts
         );
+        drop(backend);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn reconnect_recovery_skips_network_wait_and_records_helper_failures() {
+        let dir = std::env::temp_dir().join(format!(
+            "ordonnanz-reconnect-recovery-{}",
+            std::process::id()
+        ));
+        let backend = backend_with_work_profile(&dir);
+        let pending = PendingReconnect {
+            profile: "work".into(),
+            reason: "network changed".into(),
+            attempts: 1,
+            next_attempt: Instant::now(),
+            waiting_offline: false,
+            network_failures: 0,
+            recovery_chain: "reconnect-test".into(),
+            endpoints: None,
+        };
+        for code in ["ENETWAIT", "ECONFIG", "EBUSY"] {
+            let error = DaemonError::new(code, "reconnect could not start", None, 1);
+            assert!(!backend.recover_reconnect_failure(&pending, 7, &error));
+            assert!(backend.lock_recovery().latest_report().is_none());
+        }
+        let error = DaemonError::new("ETUNNEL", "helper unavailable", None, 3);
+        assert!(!backend.recover_reconnect_failure(&pending, 7, &error));
+        assert!(backend.lock_recovery().latest_report().is_some());
         drop(backend);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -11878,6 +13882,7 @@ mod tests {
             .prepare_up(&UpRequest {
                 profile: Some("work".into()),
                 wait: Some(true),
+                ..UpRequest::default()
             })
             .unwrap();
         let pinned = "192.0.2.1:9".parse().unwrap();
@@ -11923,6 +13928,7 @@ mod tests {
         let request = UpRequest {
             profile: Some("work".into()),
             wait: Some(true),
+            ..UpRequest::default()
         };
         let mut prepared = backend.prepare_up(&request).unwrap();
         let mut state = backend.lock();
@@ -12030,7 +14036,11 @@ mod tests {
         )
         .await;
         assert_eq!(result.status, "unknown");
-        assert!(result.detail().contains("TLS fingerprint"));
+        assert!(
+            result.detail().contains("TLS fingerprint"),
+            "unexpected detail: {}",
+            result.detail()
+        );
         assert!(!result.detail().contains(fingerprint));
     }
 

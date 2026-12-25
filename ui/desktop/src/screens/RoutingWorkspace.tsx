@@ -17,9 +17,9 @@ export function RoutingWorkspace({ tab, onChange, onOpenConnection }: {
       keepMounted
       onChange={(id) => onChange(id === "dns" ? "dns" : "rules")}
       tabs={[
-        { id: "rules", label: t("routing.policyTab"), shortcut: "routing.tab-policy",
+        { id: "rules", icon: "waypoints", label: t("routing.policyTab"), shortcut: "routing.tab-policy",
           content: <RoutingScreen onOpenConnection={onOpenConnection} onOpenDns={() => onChange("dns")} /> },
-        { id: "dns", label: t("nav.dns"), shortcut: "routing.tab-dns",
+        { id: "dns", icon: "globe", label: t("nav.dns"), shortcut: "routing.tab-dns",
           content: <DnsScreen active={tab === "dns"} /> },
       ]}
     />

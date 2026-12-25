@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Button, Panel, SelectField } from "../components/ui";
+import { Button, ContextHelp, Panel, SelectField } from "../components/ui";
+import { useDesktopLayout } from "../desktopLayout";
 import { connectionRecommendations, type ConnectionRecommendation } from "../connectionRecommendations";
 import { networkApi } from "../daemonApi";
 import { currentPlatform } from "../platform";
@@ -14,6 +15,8 @@ interface Props {
 }
 
 export function RoutingRecommendations({ config, busy, onChange }: Props) {
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const platform = currentPlatform();
   const [repository, setRepository] = useState("");
   const [torrent, setTorrent] = useState<ConnectionRecommendation>();
@@ -60,7 +63,9 @@ export function RoutingRecommendations({ config, busy, onChange }: Props) {
   };
 
   return (
-    <Panel title="Recommendations" description={<span>GeoSite matches domains and GeoIP matches IP ranges. Apply downloads missing lists. Direct uses your regular connection.</span>}>
+    <Panel title="Recommendations"
+      description={compact ? undefined : <span>GeoSite matches domains and GeoIP matches IP ranges. Apply downloads missing lists. Direct uses your regular connection.</span>}
+      guidance={compact ? "GeoSite matches domains. GeoIP matches address ranges. Selected rules go into the draft. Validate and apply to load any missing lists." : undefined}>
       {platform === "linux" && (
         <SelectField label="Linux distribution" value={repository} onChange={event => setRepository(event.target.value)}>
           <option value="">Choose your distribution for package rules</option>
@@ -74,6 +79,10 @@ export function RoutingRecommendations({ config, busy, onChange }: Props) {
           const direct = item.rule.outbound === "direct";
           const targets = item.rule.geosite ?? item.rule.geoip ?? item.rule.domain_suffix ?? item.rule.domain ?? item.rule.ip_cidr;
           const catalog = item.rule.geosite ? "GeoSite" : item.rule.geoip ? "GeoIP" : null;
+          const ruleDetails = <>
+            <p>{catalog ? "Rule sets" : item.rule.domain_suffix ? "Domains and subdomains" : "Exact destinations"} · {item.rule.network?.toUpperCase() ?? "TCP and UDP"}</p>
+            <code>{targets?.join(", ")}</code>
+          </>;
           return (
             <div className="routing-suggestion" key={key}>
               <label>
@@ -81,24 +90,29 @@ export function RoutingRecommendations({ config, busy, onChange }: Props) {
                   onChange={event => setSelected(event.target.checked ? [...selected, key] : selected.filter(id => id !== key))} />
                 <strong>{item.title}</strong>
                 <span className="routing-suggestion-action" data-action={direct ? "direct" : "block"}>
-                  {catalog && <span className="routing-suggestion-source">{catalog} · </span>}
+                  {!compact && catalog && <span className="routing-suggestion-source">{catalog} · </span>}
                   {direct ? "Direct" : "Block"}
                 </span>
               </label>
-              <details>
+              {compact ? <ContextHelp label={item.title}>
+                <p>{included ? "In document. " : ""}{item.hint}</p>
+                {ruleDetails}
+              </ContextHelp> : <details>
                 <summary>{included ? "In document · " : ""}{item.hint}</summary>
-                <p>{catalog ? "Rule sets" : item.rule.domain_suffix ? "Domains and subdomains" : "Exact destinations"} · {item.rule.network?.toUpperCase() ?? "TCP and UDP"}</p>
-                <code>{targets?.join(", ")}</code>
-              </details>
+                {ruleDetails}
+              </details>}
             </div>
           );
         })}
       </div>
-      {!torrent && <p className="ui-field__hint">Individual torrent IPs appear after a recent two-way Direct exchange. Some VPN servers restrict torrents.</p>}
-      <p className="ui-field__hint">
+      {!compact && !torrent && <p className="ui-field__hint">Individual torrent IPs appear after a recent two-way Direct exchange. Some VPN servers restrict torrents.</p>}
+      {(!compact || !config) && <p className="ui-field__hint">
         {config ? "Select all includes Direct and Block rules. Review rule order, validate the draft and choose Apply to activate changes."
           : "Open or create a valid routing document below to add rules."}
-      </p>
+      </p>}
+      {compact && options.some(({ rule }) => rule.outbound === "direct") && (
+        <p className="ui-field__hint">Direct rules bypass the VPN.</p>
+      )}
       {error && <p role="alert">{error}</p>}
       <div className="routing-suggestion-actions">
         <Button size="sm" disabled={disabled || !available.length}

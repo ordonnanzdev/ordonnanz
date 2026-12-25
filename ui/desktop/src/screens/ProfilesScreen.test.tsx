@@ -27,22 +27,24 @@ const render = (props: ProfilesScreenProps = {}) => renderToStaticMarkup(
 );
 
 describe("Profiles group workflows", () => {
-  it("offers a direct Add subscription action beside Import profile and in managed groups", () => {
-    const subscriptionAction = /<button[^>]*data-shortcut="profiles.subscriptions-add"[^>]*><span>Add subscription<\/span><\/button>/;
-    expect(render()).toMatch(subscriptionAction);
-    expect(render({ initialGroup: "provider" })).toMatch(subscriptionAction);
+  it("offers a shared more-add menu in local and managed groups", () => {
+    for (const html of [render(), render({ initialGroup: "provider" })]) {
+      expect(html).toMatch(/<button[^>]*aria-expanded="false"[^>]*aria-haspopup="menu"[^>]*><span>More add options<\/span><\/button>/);
+      expect(html).not.toContain("profiles-add-options");
+    }
   });
 
   it("shows grouped rows, tests and actions without selected details", () => {
     const html = render();
     expect(html).toMatch(/<button[^>]+data-shortcut="profiles.add"[^>]+aria-expanded="false"[^>]*><span>Add<\/span><\/button>/);
-    expect(html).not.toContain("<summary");
-    expect(html).toContain("Import from other VPN apps");
+    expect(html).toContain("More add options");
+    expect(html).not.toContain("<summary>More add options</summary>");
     expect(html).toContain("Test result");
     expect(html).toContain("Actions for work");
-    expect(html).toContain("⋮");
+    expect(html).toContain('data-icon="actionsMenu"');
     expect(html).not.toContain("Move group");
     expect(html).not.toContain("Selected: work");
+    expect(html).toContain('class="ui-segmented profiles-groups"');
     expect(html).not.toContain('role="tablist"');
   });
 

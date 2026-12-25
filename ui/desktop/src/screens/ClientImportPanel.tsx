@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  ContextHelp,
   Badge,
   Button,
   EmptyState,
@@ -108,7 +109,7 @@ export const ClientImportPanel = ({
   return (
     <Panel
       title={embedded ? "Detected apps" : "Import from other VPN apps"}
-      description="Copies profiles found in other VPN or proxy apps installed on this computer into ordonnanz. Other apps are not changed unless you choose to delete their profile files after import."
+      guidance="Copies profiles found in other VPN or proxy apps installed on this computer into ordonnanz. Other apps are not changed unless you choose to delete their profile files after import."
       actions={
         <Button size="sm" shortcut="profiles.client-scan" loading={busy} onClick={() => { void loadSources(); }}>
           Check again
@@ -207,11 +208,13 @@ export const ClientImportPanel = ({
                       `${source.name} data files are kept after import.`}
                   </p>
                 )}
-                <p className="ui-field__hint">
-                  Beginner tip: entries marked "Can import" are copied into ordonnanz as new
-                  profiles. "Skipped" entries stay in the other app and list the reason they were
-                  not imported. Imported profiles appear in the list below.
-                </p>
+                <ContextHelp label="How imported and skipped entries are handled">
+                  <p className="ui-field__hint">
+                    Beginner tip: entries marked "Can import" are copied into ordonnanz as new
+                    profiles. "Skipped" entries stay in the other app and list the reason they were
+                    not imported. Imported profiles appear in the list below.
+                  </p>
+                </ContextHelp>
               </article>
             );
           })}
@@ -222,7 +225,7 @@ export const ClientImportPanel = ({
           <p className="ui-field__hint">Import notes (partial reads are reported honestly):</p>
           <ul>
             {notes.map((note, index) => (
-              <li key={index}><TruncatedText text={note} maxChars={120} /></li>
+              <li key={index}>{note}</li>
             ))}
           </ul>
         </div>
@@ -231,7 +234,7 @@ export const ClientImportPanel = ({
         <div className="profiles-import-result" role="status">
           <p>
             <StatusBadge status={sourceImportStatus(result)} />{" "}
-            <TruncatedText text={clientImportSummary(result)} maxChars={120} />
+            {clientImportSummary(result)}
           </p>
           {result.profiles.length > 0 && (
             <ul className="client-import-profiles">

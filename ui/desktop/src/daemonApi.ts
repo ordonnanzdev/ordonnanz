@@ -9,7 +9,12 @@ import {
   daemonStatus,
   daemonUp,
 } from "./bridge/client";
-import type { ProfileView } from "./bridge/types";
+import type {
+  PreflightReport,
+  ProfileView,
+  RecoveryReport,
+  RecoveryStatusResponse,
+} from "./bridge/types";
 
 export interface AppearanceSettings {
   theme_pack: string;
@@ -50,6 +55,7 @@ export interface ConnectionSettings {
   windows_bypass_prefixes?: string[];
   strict_route?: boolean;
   reconnect_on_network_change?: boolean;
+  auto_recovery?: boolean;
   kill_switch?: boolean;
   private_direct?: boolean;
 }
@@ -408,6 +414,8 @@ export const subscriptionsApi = {
     daemonRequest<SubscriptionUpdateResponse>("POST", `/v1/subscriptions/${enc(name)}/update`, {}),
   cancel: (name: string) =>
     daemonRequest<{ cancelled: boolean }>("POST", `/v1/subscriptions/${enc(name)}/cancel`, {}),
+  revealUrl: (name: string) =>
+    daemonRequest<{ name: string; url: string }>("POST", `/v1/subscriptions/${enc(name)}/reveal`, {}),
 };
 
 export const testingApi = {
@@ -498,12 +506,34 @@ export const networkApi = {
   balancerStatus: () => daemonRequest<BalancerStatusResponse>("GET", "/v1/routes/balancers"),
 };
 
-export type OptimizerProfile = "auto" | "balanced" | "gaming" | "developer" | "work" | "streaming" | "custom";
+export type OptimizerProfile = "auto" | "balanced" | "gaming" | "developer" | "work" | "streaming" | "custom" | "custom_auto";
 export type ActivityGroup = "gaming" | "communication" | "ai" | "development" | "social" | "streaming" | "downloads";
+export interface TrafficPrioritySettings {
+  downloads: boolean; downloads_over_apps: boolean; video: boolean; media: boolean;
+}
+export type CustomAppRoute = "default" | "direct" | "vpn" | "observe";
+export interface CustomDestinationRule {
+  destination: string; route: CustomAppRoute;
+}
+export interface CustomAppAction {
+  action: "save" | "remove" | "add_rule" | "remove_rule";
+  id?: string | null; name?: string | null; process?: string | null;
+  route?: CustomAppRoute | null; destination?: string | null;
+}
+export interface ObservedDestination {
+  host?: string | null; ip: string; transport: string;
+  outbound?: string | null; bytes_up: number; bytes_down: number;
+}
 export interface GameTitle {
   geo_tags?: string[];
   group?: ActivityGroup;
+  media?: boolean;
+  download?: boolean;
   native?: boolean;
+  custom?: boolean;
+  process?: string;
+  route?: CustomAppRoute;
+  rules?: CustomDestinationRule[];
   publisher?: string | null;
   id: string; name: string; game: boolean; service: string; region: string; running: boolean;
 }
@@ -516,11 +546,14 @@ export interface GameFlow {
   bytes_up: number; bytes_down: number; region_hint: string | null;
 }
 export interface GamePreference {
-  id: string; region: string; ping_ms: number | null; priority: boolean;
+  id: string; region: string; ping_ms: number | null; priority: boolean; always_priority?: boolean;
 }
 export type DownloadAction = "compare" | "direct" | "remove" | "domain_direct" | "domain_remove";
 export interface DomainRoute {
   token: string; title: string; category: string; host: string; subdomains: boolean; enabled: boolean;
+}
+export interface OptimizerDirectDomainRow {
+  host: string; subdomains: boolean;
 }
 export interface DownloadRoute {
   domain_direct?: boolean;
@@ -541,11 +574,23 @@ export interface GamingStatus {
   service_keepalive?: boolean;
   downloads?: DownloadRoute[];
   domain_routes?: DomainRoute[];
+  optimizer_direct_domains?: OptimizerDirectDomainRow[];
   session?: string;
   preferences?: Record<string, GamePreference>;
+  observed?: Record<string, ObservedDestination[]>;
+  traffic_priority?: TrafficPrioritySettings;
+  auto_categories?: ActivityGroup[];
   available: boolean; active: boolean; enabled: boolean; measured_groups: boolean; update_seconds: number;
   titles: GameTitle[]; flows: GameFlow[];
 }
+export const recoveryApi = {
+  status: () => daemonRequest<RecoveryStatusResponse>("GET", "/v1/recovery"),
+  preflight: () => daemonRequest<PreflightReport>("POST", "/v1/recovery/preflight", {}),
+  diagnose: () => daemonRequest<PreflightReport>("POST", "/v1/recovery/diagnose", {}),
+  confirm: (token: string, scenario: string) =>
+    daemonRequest<RecoveryReport>("POST", "/v1/recovery/confirm", { token, scenario }),
+};
+
 export const gamingApi = {
   loadGeo: (enabled: boolean, load_geo: string) =>
     daemonRequest<GamingStatus>("PUT", "/v1/gaming", {enabled, load_geo}),
@@ -556,6 +601,12 @@ export const gamingApi = {
   status: () => daemonRequest<GamingStatus>("GET", "/v1/gaming"),
   save: (enabled: boolean, preference: GamePreference) =>
     daemonRequest<GamingStatus>("PUT", "/v1/gaming", {enabled, preference}),
+  customApp: (enabled: boolean, custom_app: CustomAppAction) =>
+    daemonRequest<GamingStatus>("PUT", "/v1/gaming", {enabled, custom_app}),
+  trafficPriority: (enabled: boolean, traffic_priority: TrafficPrioritySettings) =>
+    daemonRequest<GamingStatus>("PUT", "/v1/gaming", {enabled, traffic_priority}),
+  autoCategories: (enabled: boolean, auto_categories: ActivityGroup[]) =>
+    daemonRequest<GamingStatus>("PUT", "/v1/gaming", {enabled, auto_categories}),
   configure: (enabled: boolean, pause_updates?: boolean) =>
     daemonRequest<GamingStatus>("PUT", "/v1/gaming", { enabled, pause_updates }),
 };

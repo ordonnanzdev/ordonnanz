@@ -12,7 +12,21 @@ use ordonnanz_control::daemon::{
     NetworkAddressView, NetworkDnsView, NetworkInterfaceView, NetworkMapResponse, NetworkProxyView,
     NetworkRouteView,
 };
+use ordonnanz_platform::network_map::{ProxyEnvironment, normalize_proxy_environment};
 use serde_json::Value;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proxy_from_environment(environment: &ProxyEnvironment) -> NetworkProxyView {
+    let proxy = normalize_proxy_environment(environment);
+    NetworkProxyView {
+        http_proxy: proxy.http_proxy,
+        https_proxy: proxy.https_proxy,
+        socks_proxy: proxy.socks_proxy,
+        auto_config_url: None,
+        bypass: proxy.bypass,
+        source: "environment (desktop proxies may live in the desktop settings)".to_string(),
+    }
+}
 
 /// Collect the live network map for the current operating system.
 ///
@@ -21,6 +35,7 @@ use serde_json::Value;
 /// Returns a message only when the platform itself is unsupported or no collector ran;
 /// individual missing tools are recorded in `notes`.
 pub(crate) fn collect_network_map(
+    proxy_environment: &ProxyEnvironment,
     #[cfg(target_os = "windows")] probes: &WindowsNetworkProbes,
 ) -> Result<NetworkMapResponse, String> {
     let now = SystemTime::now()
@@ -28,14 +43,16 @@ pub(crate) fn collect_network_map(
         .map_or(0, |duration| duration.as_secs() as i64);
     #[cfg(target_os = "macos")]
     {
+        let _ = proxy_environment;
         macos::collect(now)
     }
     #[cfg(target_os = "linux")]
     {
-        linux::collect(now)
+        linux::collect(now, proxy_environment)
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = proxy_environment;
         windows::collect(now, probes)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -619,7 +636,10 @@ mod linux {
 
     const IP: &str = "ip";
 
-    pub(super) fn collect(now: i64) -> Result<NetworkMapResponse, String> {
+    pub(super) fn collect(
+        now: i64,
+        proxy_environment: &ProxyEnvironment,
+    ) -> Result<NetworkMapResponse, String> {
         let mut notes = Vec::new();
         let hostname = match command_output("hostname", &[]) {
             Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
@@ -665,7 +685,7 @@ mod linux {
                 }
             }
         };
-        let proxy = linux_proxy_from_environment();
+        let proxy = proxy_from_environment(proxy_environment);
         let default_routes = routes
             .iter()
             .filter(|route| is_default_destination(&route.destination))
@@ -685,33 +705,6 @@ mod linux {
             orphans: Vec::new(),
             notes,
         })
-    }
-
-    fn linux_proxy_from_environment() -> NetworkProxyView {
-        let env = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| value.trim().to_string())
-        };
-        NetworkProxyView {
-            http_proxy: env("http_proxy").or_else(|| env("HTTP_PROXY")),
-            https_proxy: env("https_proxy").or_else(|| env("HTTPS_PROXY")),
-            socks_proxy: env("all_proxy").or_else(|| env("ALL_PROXY")),
-            auto_config_url: None,
-            bypass: env("no_proxy")
-                .or_else(|| env("NO_PROXY"))
-                .map(|value| {
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|entry| !entry.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            source: "environment (desktop proxies may live in the desktop settings)".to_string(),
-        }
     }
 }
 

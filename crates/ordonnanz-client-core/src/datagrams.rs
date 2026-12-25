@@ -1213,10 +1213,7 @@ mod tests {
         );
         relay.ingress_packet(&packet(53000));
         let reply = wait_for_packet(&mut relay).await;
-        assert_eq!(
-            relay.reply_class(&reply, Instant::now()),
-            ReplyClass::Playback
-        );
+        assert_eq!(relay.reply_class(&reply, Instant::now()), ReplyClass::Video);
         assert_eq!(
             relay.reply_class(&second, Instant::now()),
             ReplyClass::Download

@@ -3,7 +3,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { saveLogExport } from "../bridge/client";
 import { networkApi, type EventEntry, type LogEntry, type RoutingLogEntry } from "../daemonApi";
 import { useI18n } from "../i18n";
+import { useDesktopLayout } from "../desktopLayout";
 import {
+  DialogPresence,
   Badge,
   Button,
   Dialog,
@@ -15,6 +17,7 @@ import {
   Switch,
   Tabs,
   TextField,
+  Toolbar,
 } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
 import { CopyButton } from "../components/CopyButton";
@@ -164,6 +167,8 @@ export const LogsScreen = ({
   initialTab = "logs",
 }: LogsScreenProps) => {
   const { t } = useI18n();
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const [tab, setTab] = useState<LogsTab>(initialTab);
   const [logs, setLogs] = useState<LogEntry[]>(initialLogs ?? []);
   const [routingLogs, setRoutingLogs] = useState<RoutingLogEntry[]>(initialRoutingLogs ?? []);
@@ -343,14 +348,14 @@ export const LogsScreen = ({
         </p>
       )}
       <div className="log-table-wrap">
-      <table className="log-table">
+      <table className="ui-table log-table">
         <caption className="ui-visually-hidden">Daemon log entries</caption>
         <thead>
           <tr>
             <th scope="col">Time</th>
             <th scope="col">Level</th>
             <th scope="col">Message</th>
-            <th scope="col"><span className="ui-visually-hidden">Copy</span></th>
+            <th scope="col" className="ui-cell-actions"><span className="ui-visually-hidden">Copy</span></th>
           </tr>
         </thead>
         <tbody>
@@ -365,7 +370,7 @@ export const LogsScreen = ({
               <td className="log-message" dir="ltr">
                 <TruncatedText text={entry.message} maxChars={120} dir="ltr" />
               </td>
-              <td className="log-copy-cell">
+              <td className="log-copy-cell ui-cell-actions">
                 <CopyButton label="Copy log entry" iconOnly getText={() => formatLogLine({ ...entry, source: "logs" })} />
               </td>
             </tr>
@@ -390,7 +395,7 @@ export const LogsScreen = ({
         </p>
       )}
       <div className="log-table-wrap">
-      <table className="log-table">
+      <table className="ui-table log-table">
         <caption className="ui-visually-hidden">Routing and connection log entries</caption>
         <thead>
           <tr>
@@ -398,7 +403,7 @@ export const LogsScreen = ({
             <th scope="col">Level</th>
             <th scope="col">Category</th>
             <th scope="col">Message</th>
-            <th scope="col"><span className="ui-visually-hidden">Copy</span></th>
+            <th scope="col" className="ui-cell-actions"><span className="ui-visually-hidden">Copy</span></th>
           </tr>
         </thead>
         <tbody>
@@ -414,7 +419,7 @@ export const LogsScreen = ({
               <td className="log-message" dir="ltr">
                 <TruncatedText text={entry.message} maxChars={120} dir="ltr" />
               </td>
-              <td className="log-copy-cell">
+              <td className="log-copy-cell ui-cell-actions">
                 <CopyButton label="Copy log entry" iconOnly getText={() => formatLogLine({ ...entry, source: "routing" })} />
               </td>
             </tr>
@@ -436,14 +441,14 @@ export const LogsScreen = ({
         </p>
       )}
       <div className="log-table-wrap">
-      <table className="log-table">
+      <table className="ui-table log-table">
         <caption className="ui-visually-hidden">Daemon state-change events</caption>
         <thead>
           <tr>
             <th scope="col">Time</th>
             <th scope="col">Event</th>
             <th scope="col">Detail</th>
-            <th scope="col"><span className="ui-visually-hidden">Copy</span></th>
+            <th scope="col" className="ui-cell-actions"><span className="ui-visually-hidden">Copy</span></th>
           </tr>
         </thead>
         <tbody>
@@ -454,7 +459,7 @@ export const LogsScreen = ({
               <td className="log-message" dir="ltr">
                 <TruncatedText text={entry.detail} maxChars={120} dir="ltr" />
               </td>
-              <td className="log-copy-cell">
+              <td className="log-copy-cell ui-cell-actions">
                 <CopyButton label="Copy event" iconOnly getText={() =>
                   formatLogLine({ at: entry.at, source: "events", event: entry.kind, message: entry.detail })} />
               </td>
@@ -466,31 +471,43 @@ export const LogsScreen = ({
     </>
   );
 
+  const logActions = (
+    <>
+      <div className="logs-action-group" role="group" aria-label="Log updates">
+        <Button shortcut="logs.refresh" onClick={() => { void fetchData().catch((failure) => setError(describeFailure(failure))); }}>
+          {t("common.refresh")}
+        </Button>
+        <Button shortcut="logs.pause" variant={paused ? "primary" : "secondary"} onClick={() => setPaused((value) => !value)}>
+          {paused ? "Resume" : "Pause"}
+        </Button>
+      </div>
+      <div className="logs-action-group logs-action-group--export" role="group" aria-label="Manage log entries">
+        <details className="action-disclosure logs-more-actions">
+          <summary>More actions</summary>
+          <div className="action-disclosure__menu">
+            <Button shortcut="logs.export" onClick={openExport}>Export logs</Button>
+            <Button onClick={() => setDiagnosticsOpen(true)}>Export diagnostics report</Button>
+            <CopyButton label="Copy logs" hint="Copy all matching entries from this tab"
+              disabled={!matchingSources[tab].length} getText={() => serializeLogs(matchingSources, tab, "txt")} />
+          </div>
+        </details>
+        <Button shortcut="logs.clear" variant="danger" onClick={() => setConfirmClear(true)}>
+          {clearButtonLabel(tab)}
+        </Button>
+      </div>
+    </>
+  );
+
   return (
     <div className="logs-screen">
       {error && <ErrorBanner message={error} />}
       <Panel
         title={t("nav.logs")}
         shortcut="logs.main"
-        description="Core and app logs, routing logs and state-change events; credentials are never logged."
-        actions={
-          <>
-            <Button shortcut="logs.refresh" onClick={() => { void fetchData().catch((failure) => setError(describeFailure(failure))); }}>
-              {t("common.refresh")}
-            </Button>
-            <Button shortcut="logs.pause" variant={paused ? "primary" : "secondary"} onClick={() => setPaused((value) => !value)}>
-              {paused ? "Resume" : "Pause"}
-            </Button>
-            <Button shortcut="logs.export" onClick={openExport}>Export logs</Button>
-            <Button onClick={() => setDiagnosticsOpen(true)}>Export diagnostics report</Button>
-            <CopyButton label="Copy logs" hint="Copy all matching entries from this tab"
-              disabled={!matchingSources[tab].length} getText={() => serializeLogs(matchingSources, tab, "txt")} />
-            <Button shortcut="logs.clear" variant="danger" onClick={() => setConfirmClear(true)}>
-              {clearButtonLabel(tab)}
-            </Button>
-          </>
-        }
+        guidance="Core and app logs, routing logs and state-change events; credentials are never logged."
+        actions={compact ? undefined : logActions}
       >
+        {compact && <Toolbar className="logs-action-bar ui-action-surface" label="Log actions">{logActions}</Toolbar>}
         {exportNotice && <p className="ui-field__hint" role="status">{exportNotice}</p>}
         <div className="logs-filters" data-shortcut="logs.filters">
           <TextField
@@ -539,15 +556,17 @@ export const LogsScreen = ({
         </div>
         <Tabs
           tabs={[
-            { id: "logs", label: `Core & app (${visibleLogs.length}/${logs.length})`, content: logsPanel, shortcut: "logs.tab.logs" },
-            { id: "routing", label: `Routing (${visibleRoutingLogs.length}/${routingLogs.length})`, content: routingPanel, shortcut: "logs.tab.routing" },
-            { id: "events", label: `Events (${visibleEvents.length}/${events.length})`, content: eventsPanel, shortcut: "logs.tab.events" },
+            { id: "logs", icon: "list", label: `Core & app (${visibleLogs.length}/${logs.length})`, content: logsPanel, shortcut: "logs.tab.logs" },
+            { id: "routing", icon: "route", label: `Routing (${visibleRoutingLogs.length}/${routingLogs.length})`, content: routingPanel, shortcut: "logs.tab.routing" },
+            { id: "events", icon: "activity", label: `Events (${visibleEvents.length}/${events.length})`, content: eventsPanel, shortcut: "logs.tab.events" },
           ]}
           active={tab}
           onChange={(value) => setTab(value as "logs" | "routing" | "events")}
         />
       </Panel>
-      {diagnosticsOpen && <DiagnosticsExportDialog onClose={() => setDiagnosticsOpen(false)} />}
+      <DialogPresence present={diagnosticsOpen}>
+        {diagnosticsOpen && <DiagnosticsExportDialog onClose={() => setDiagnosticsOpen(false)} />}
+      </DialogPresence>
       <Dialog
         open={exportOpen}
         title="Export logs"

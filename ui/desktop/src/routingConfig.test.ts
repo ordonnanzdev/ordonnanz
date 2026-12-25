@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  addOptimizerDirectRules,
   addRoutingOutbound,
   addRoutingRule,
   buildBalancedProfile,
@@ -355,5 +356,31 @@ describe("routing config visual editing helpers", () => {
       route: { rules: [], final: "direct" },
     };
     expect(routingFinal(resetRoutingToDefault(twoCustom))).toBe("proxy");
+  });
+
+  it("adds separately saved Optimizer direct domains without duplicating covered hosts", () => {
+    const domains = [
+      { host: "steamcontent.com", subdomains: true },
+      { host: "store.steampowered.com" },
+    ];
+    const reset = resetRoutingToDefault({
+      config_version: 1,
+      outbounds: [],
+      route: {
+        rules: [{ domain: ["store.steampowered.com"], outbound: "direct" }],
+        final: "direct",
+      },
+    }, domains);
+    expect(routingRules(reset)).toEqual([
+      { domain: ["store.steampowered.com"], outbound: "direct" },
+      { domain_suffix: ["steamcontent.com"], outbound: "direct" },
+    ]);
+    expect(routingRules(addOptimizerDirectRules(reset, domains))).toEqual(routingRules(reset));
+
+    const full = addOptimizerDirectRules(createEmptyRoutingConfig(), domains);
+    expect(routingRules(full)).toEqual([
+      { domain_suffix: ["steamcontent.com"], outbound: "direct" },
+      { domain: ["store.steampowered.com"], outbound: "direct" },
+    ]);
   });
 });

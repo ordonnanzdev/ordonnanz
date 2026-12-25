@@ -16,8 +16,8 @@ export function NetworkTestingScreen({ tab, onChange }: {
       keepMounted
       onChange={(id) => onChange(id === "route" ? "route" : "connection")}
       tabs={[
-        { id: "connection", label: t("nav.testing"), shortcut: "network-testing.connection", content: <TestingScreen active={tab === "connection"} /> },
-        { id: "route", label: t("nav.routeTester"), shortcut: "network-testing.route", content: <RouteTesterScreen /> },
+        { id: "connection", icon: "activity", label: t("nav.testing"), shortcut: "network-testing.connection", content: <TestingScreen active={tab === "connection"} /> },
+        { id: "route", icon: "route", label: t("nav.routeTester"), shortcut: "network-testing.route", content: <RouteTesterScreen /> },
       ]}
     />
   );

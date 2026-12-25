@@ -172,6 +172,17 @@ impl FlowHandoff {
         Ok(retired.map(|entry| entry.worker.id))
     }
 
+    /// Commit the current switch and release bookkeeping for the previous generation.
+    ///
+    /// Flows that already hold leases keep the previous worker alive until they close,
+    /// but another switch may start before they finish and rollback to the committed
+    /// generation is no longer available.
+    pub fn commit_retired(&self) -> Option<u64> {
+        let mut state = self.state.lock().ok()?;
+        let retired = state.retiring.take()?;
+        Some(retired.worker.id)
+    }
+
     fn lease(&self) -> Result<Lease, OutboundError> {
         let state = self.state.lock().map_err(|_| {
             OutboundError::Io(io::Error::other("outbound handoff state is unavailable"))
@@ -453,6 +464,37 @@ mod tests {
             handoff.rollback(id),
             Err(HandoffError::Superseded)
         ));
+    }
+
+    #[tokio::test]
+    async fn committed_retired_generation_does_not_block_another_activation() {
+        let handoff = FlowHandoff::new(Arc::new(WorkerMarker(1)));
+        let mut first = handoff.dial(target()).await.unwrap();
+        assert_eq!(echo_from(&mut first).await, 1);
+        let second = handoff
+            .activate(Arc::new(WorkerMarker(2)), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        let mut second_connection = handoff.dial(target()).await.unwrap();
+        assert_eq!(echo_from(&mut second_connection).await, 2);
+        assert!(matches!(
+            handoff
+                .activate(Arc::new(WorkerMarker(3)), |_| async { Ok(()) })
+                .await,
+            Err(HandoffError::Busy)
+        ));
+        assert_eq!(handoff.commit_retired(), Some(0));
+        let third = handoff
+            .activate(Arc::new(WorkerMarker(3)), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        let mut third_connection = handoff.dial(target()).await.unwrap();
+        assert_eq!(echo_from(&mut first).await, 1);
+        assert_eq!(echo_from(&mut second_connection).await, 2);
+        assert_eq!(echo_from(&mut third_connection).await, 3);
+        assert_eq!(handoff.commit_retired(), Some(second));
+        assert_eq!(handoff.retire_drained().unwrap(), None);
+        assert!(handoff.rollback(third).is_err());
     }
 
     #[tokio::test]

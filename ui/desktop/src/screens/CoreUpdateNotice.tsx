@@ -7,6 +7,7 @@ import {
 } from "../bridge/client";
 import { notify } from "../notifications";
 import { useI18n } from "../i18n";
+import { currentPlatform, type DesktopPlatform } from "../platform";
 import { Button, InlineCode, KeyValue } from "../components/ui";
 import { describeFailure } from "./SettingsScreen";
 
@@ -23,13 +24,34 @@ export const coreUpdateButtonLabel = (connected: boolean): string =>
 
 export const coreUpdateProgressText = (connected: boolean): string =>
   connected
-    ? "Disconnecting safely, updating the core, and reconnecting…"
+    ? "Updating the core; keeping the connection up when live update is available…"
     : "Stopping the old core and installing the new core…";
+
+export const coreUpdateOutcomeFailed = (outcome: CoreUpdateOutcome): boolean =>
+  outcome.updated &&
+  outcome.was_connected &&
+  !outcome.live_updated &&
+  !outcome.reconnected;
+
+export const coreUpdateNotificationText = (outcome: CoreUpdateOutcome): string => {
+  if (!outcome.updated) return "The core is already up to date.";
+  if (outcome.live_updated) return "Core updated live without disconnecting.";
+  if (outcome.was_connected) {
+    return outcome.reconnected
+      ? "Core updated and the previous connection was restored."
+      : "Core updated, but reconnecting did not complete.";
+  }
+  return "Core updated.";
+};
 
 export const coreUpdateOutcomeText = (outcome: CoreUpdateOutcome): string => {
   if (!outcome.updated) return "The core is already up to date.";
   const parts: string[] = [];
-  if (outcome.was_connected) {
+  if (outcome.live_updated) {
+    parts.push(
+      "Core updated live without disconnecting. New connections use the updated core while existing ones finish on the previous worker.",
+    );
+  } else if (outcome.was_connected) {
     parts.push(
       outcome.reconnected
         ? "Core updated and your connection was restored."
@@ -44,6 +66,77 @@ export const coreUpdateOutcomeText = (outcome: CoreUpdateOutcome): string => {
   return parts.join(" ");
 };
 
+export interface CoreUpdateRecoveryGuidance {
+  title: string;
+  steps: string[];
+}
+
+export const coreUpdateRecoveryGuidance = (
+  platform: DesktopPlatform,
+): CoreUpdateRecoveryGuidance => {
+  const title = "If the core update did not finish";
+  switch (platform) {
+    case "windows":
+      return {
+        title,
+        steps: [
+          "Quit ordonnanz from the tray, wait a few seconds, reopen it, and try the update again. This gives the old core and its workers time to stop.",
+          "If ordonnanz is running from a temporary or read-only folder, install it in its normal location and update from there. Check that Windows Security (Controlled Folder Access or your antivirus) is not blocking file changes in the ordonnanz install folder, then retry.",
+          "If the core is managed by a separate service, restart that service or ask your administrator, then reopen ordonnanz. If only the installed core commands are being refreshed, make sure your user profile's %LOCALAPPDATA%\\ordonnanz folder is writable.",
+          "If the updated core still does not start, restart Windows once, reopen ordonnanz, and try Connection → Emergency recovery before updating again. If the same message returns, export diagnostics from Diagnostics and include the exact error.",
+        ],
+      };
+    case "macos":
+      return {
+        title,
+        steps: [
+          "Move ordonnanz to Applications and open it from there if you are running it from the installer image, Downloads, or another read-only location; the update must replace files inside the app.",
+          "Choose Quit ordonnanz from the menu bar, reopen the app, and try again. If Keep core running in background is on, sign out of macOS and sign in again to restart the background agent and managed core.",
+          "If macOS shows a security or permission prompt for ordonnanz, approve it in System Settings → Privacy & Security (or Login Items & Extensions for network extensions), then retry. If installed core commands are being refreshed, make sure ~/.local/bin is writable.",
+          "If you run ordonnanzd as a separate service, update and restart it with your service manager. If the updated core still does not start, use Connection → Emergency recovery and export diagnostics from Diagnostics if the error repeats.",
+        ],
+      };
+    case "linux":
+      return {
+        title,
+        steps: [
+          "If ordonnanz came from your distribution package, update it with your package manager so the app and bundled core stay matched, then reopen ordonnanz.",
+          "If you run the ordonnanzd user service or another service manager, restart it after updating, then reopen the app and try the update again.",
+          "If the app or core is in a read-only location, move it somewhere writable. If only the installed core commands are being refreshed, make sure ~/.local/bin is writable by your user.",
+          "If the updated core still does not start, use Connection → Emergency recovery, then retry. If the same error returns, export diagnostics from Diagnostics and include the exact message.",
+        ],
+      };
+    default:
+      return {
+        title,
+        steps: [
+          "Quit and reopen ordonnanz, then try the update again.",
+          "If ordonnanz was installed by a package manager or another installer, update it there so the app and core stay matched.",
+          "Check that the app and core folders are writable by your user and approve any operating system permission prompt.",
+          "If the updated core still does not start, use Connection → Emergency recovery, then export diagnostics if the error repeats.",
+        ],
+      };
+  }
+};
+
+export const CoreUpdateRecovery = ({
+  platform = currentPlatform(),
+}: {
+  platform?: DesktopPlatform;
+}) => {
+  const guidance = coreUpdateRecoveryGuidance(platform);
+  return (
+    <div className="core-update-recovery" role="note">
+      <strong>{guidance.title}</strong>
+      <ol>
+        {guidance.steps.map((step) => (
+          <li key={step}>{step}</li>
+        ))}
+      </ol>
+    </div>
+  );
+};
+
 export interface CoreUpdateNoticeProps {
   /** Preloaded status for deterministic screens and tests; omit to query the host. */
   initial?: CoreUpdateStatus | null;
@@ -51,19 +144,25 @@ export interface CoreUpdateNoticeProps {
   connected?: boolean;
   /** Changes when the connection state changes so the check runs again. */
   refreshKey?: string;
+  /** Host platform used to select recovery guidance. */
+  platform?: DesktopPlatform;
+  /** Preloaded apply error for deterministic screens and tests; omit for live actions. */
+  initialOutcomeError?: string;
 }
 
 export const CoreUpdateNotice = ({
   initial,
   connected = false,
   refreshKey = "",
+  platform = currentPlatform(),
+  initialOutcomeError = "",
 }: CoreUpdateNoticeProps) => {
   const { formatBytes } = useI18n();
   const [status, setStatus] = useState<CoreUpdateStatus | null>(initial ?? null);
   const [error, setError] = useState("");
   const [applying, setApplying] = useState(false);
   const [outcome, setOutcome] = useState<CoreUpdateOutcome | null>(null);
-  const [outcomeError, setOutcomeError] = useState("");
+  const [outcomeError, setOutcomeError] = useState(initialOutcomeError);
 
   useEffect(() => {
     if (initial !== undefined) return;
@@ -95,15 +194,7 @@ export const CoreUpdateNotice = ({
       coreUpdateStatus()
         .then((next) => setStatus(next))
         .catch(() => undefined);
-      notify(
-        result.updated
-          ? result.was_connected
-            ? result.reconnected
-              ? "Core updated and the previous connection was restored."
-              : "Core updated, but reconnecting did not complete."
-            : "Core updated."
-          : "The core is already up to date.",
-      );
+      notify(coreUpdateNotificationText(result));
     } catch (failure) {
       setOutcomeError(describeFailure(failure));
     } finally {
@@ -115,6 +206,7 @@ export const CoreUpdateNotice = ({
     bytes && bytes > 0 ? formatBytes(bytes) : "size unavailable";
 
   const showOffer = Boolean(status?.update_available);
+  const reconnectFailed = outcome ? coreUpdateOutcomeFailed(outcome) : false;
   if (!showOffer && !outcome && !outcomeError && !error && !applying) return null;
 
   return (
@@ -130,7 +222,7 @@ export const CoreUpdateNotice = ({
                   : "The running core does not match the core bundled with this app. Updating closes the old core and installs the new one."
                 : "The installed core commands do not match the core bundled with this app. Updating refreshes them."}
               {connected
-                ? " Your active connection is disconnected first and reconnected after the new core is ready."
+                ? " Your active connection stays up when live update is supported; otherwise it is disconnected first and restored after the new core is ready."
                 : " Your connection stays off; nothing is disconnected or reconnected."}
             </p>
             <dl className="core-update-versions">
@@ -162,11 +254,16 @@ export const CoreUpdateNotice = ({
           </>
         )}
         {error && <p className="ui-field__error" role="alert">{error}</p>}
-        {outcomeError && <p className="ui-field__error" role="alert">{outcomeError}</p>}
+        {outcomeError && (
+          <>
+            <p className="ui-field__error" role="alert">{outcomeError}</p>
+            <CoreUpdateRecovery platform={platform} />
+          </>
+        )}
         {outcome && (
           <p
-            className={outcome.updated && outcome.was_connected && !outcome.reconnected ? "ui-field__error" : "core-update-notice__result"}
-            role={outcome.updated && outcome.was_connected && !outcome.reconnected ? "alert" : "status"}
+            className={reconnectFailed ? "ui-field__error" : "core-update-notice__result"}
+            role={reconnectFailed ? "alert" : "status"}
           >
             {coreUpdateOutcomeText(outcome)}
           </p>

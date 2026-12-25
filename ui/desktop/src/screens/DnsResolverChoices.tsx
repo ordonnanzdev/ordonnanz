@@ -1,14 +1,16 @@
 import { useId, useState } from "react";
 import { networkApi, type DnsStatusResponse } from "../daemonApi";
 import { Button, Dialog, DialogActions, ErrorBanner, Panel, SelectField, TextField } from "../components/ui";
-import { TruncatedText } from "../components/TruncatedText";
+import { useDesktopLayout } from "../desktopLayout";
 import { notify } from "../notifications";
+import { currentPlatform } from "../platform";
 import { describeFailure } from "./SettingsScreen";
 
 type ResolverStatus = Required<DnsStatusResponse>;
 type Scope = "remote" | "local";
 const scopes = ["remote", "local"] as const;
 const labels = { remote: "Remote DNS (proxied names)", local: "Local DNS (direct names)" };
+const localAutomaticHelp = "In TUN mode, Local Automatic checks DNS for the country of the applied bypass first. Without a country bypass, it uses Cloudflare to estimate the direct network's country.";
 const hints = {
   remote: "Enter a UDP IP address, a tls:// DoT endpoint, or an https:// DoH endpoint. Use DoT or DoH when the profile carries TCP only.",
   local: "Enter an IPv4 or IPv6 address, optionally with a UDP port. The local resolver uses the physical network.",
@@ -39,6 +41,8 @@ export function DnsResolverChoices({ status, active, onSaved }: {
   active: boolean;
   onSaved: (status: DnsStatusResponse) => void;
 }) {
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const formId = useId();
   const [draft, setDraft] = useState<Record<Scope, ResolverDraft> | null>(null);
   const [saving, setSaving] = useState(false);
@@ -75,14 +79,13 @@ export function DnsResolverChoices({ status, active, onSaved }: {
     }
   };
 
+  const edit = <Button shortcut="dns.edit" onClick={open}>Edit DNS choices</Button>;
   return (
     <Panel title="DNS resolver choices" shortcut="dns.resolvers"
-      description="Remote DNS uses the tunnel for proxied names. Local DNS stays on the physical network for direct names.">
-      <div className="ui-actions-end">
-        <Button shortcut="dns.edit" onClick={open}>Edit DNS choices</Button>
-      </div>
+      actions={edit}
+      guidance="Remote DNS uses the tunnel for proxied names. Local DNS stays on the physical network for direct names.">
       <div className="log-table-wrap">
-        <table className="log-table dns-resolver-table">
+        <table className="ui-table log-table dns-resolver-table">
           <caption className="ui-visually-hidden">Saved DNS resolver choices</caption>
           <thead><tr><th scope="col">Path</th><th scope="col">Resolver</th><th scope="col">Address</th></tr></thead>
           <tbody>{scopes.map((scope) => {
@@ -90,9 +93,9 @@ export function DnsResolverChoices({ status, active, onSaved }: {
             const option = findResolverOption(status, scope, preference);
             return (
               <tr key={scope}>
-                <th scope="row">{labels[scope]}</th>
+                <th scope="row">{compact ? (scope === "remote" ? "Remote DNS" : "Local DNS") : labels[scope]}</th>
                 <td>{option?.label ?? "Custom DNS"}</td>
-                <td><TruncatedText text={(option?.address ?? preference) || "—"} dir="ltr" /></td>
+                <td><span dir="ltr">{(option?.address ?? preference) || "—"}</span></td>
               </tr>
             );
           })}</tbody>
@@ -114,6 +117,7 @@ export function DnsResolverChoices({ status, active, onSaved }: {
             return (
               <div key={scope} className="dns-preferences-fields">
                 <SelectField label={labels[scope]} shortcut={`dns.${scope}`} value={current.choice} disabled={saving}
+                  hint={compact && scope === "local" ? localAutomaticHelp : undefined}
                   onChange={(event) => setDraft({ ...draft, [scope]: { ...current, choice: event.target.value } })}>
                   {options.filter((option) => option.id !== "custom" && !isCatalogOption(option)).map(renderOption)}
                   {catalogOptions.length > 0 && (
@@ -134,11 +138,8 @@ export function DnsResolverChoices({ status, active, onSaved }: {
           })}
         </form>}
         <p className="ui-field__hint">
-          In TUN mode, Local Automatic checks DNS for the country of the applied bypass first.
-          Without a country bypass, it uses Cloudflare to estimate the direct network's country.
-        </p>
-        <p className="ui-field__hint">
-          An active tunnel reconnects to apply the new resolvers. macOS native mode uses them on its next connection.
+          {compact ? "Applying reconnects an active tunnel." : "An active tunnel reconnects to apply the new resolvers."}
+          {currentPlatform() === "macos" && " macOS native mode uses them on its next connection."}
         </p>
       </Dialog>
     </Panel>

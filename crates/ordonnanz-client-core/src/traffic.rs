@@ -20,11 +20,76 @@ pub(crate) fn media_host(name: &str) -> bool {
     })
 }
 
+/// Content-delivery and update hosts that are bulk downloads, not playback.
+/// Unknown hosts still fall back to the response headers and transfer pattern.
+pub(crate) fn download_host(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "steamcontent.com",
+        "steampipe.akamaized.net",
+        "steamcdn-a.akamaihd.net",
+        "epicgames-download1.akamaized.net",
+        "fastly-download.epicgames.com",
+        "download.epicgames.com",
+        "download2.epicgames.com",
+        "download3.epicgames.com",
+        "download4.epicgames.com",
+        "download.windowsupdate.com",
+        "dl.delivery.mp.microsoft.com",
+    ];
+    SUFFIXES.iter().any(|suffix| {
+        name == *suffix
+            || name
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }) || name.split('.').any(|label| {
+        label.eq_ignore_ascii_case("download") || label.eq_ignore_ascii_case("downloads")
+    })
+}
+
+/// Hosts that benefit from larger rings and deeper transfer queues.
+pub(crate) fn bulk_host(name: &str) -> bool {
+    if download_host(name) || media_host(name) {
+        return true;
+    }
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "youtube.com",
+        "googlevideo.com",
+        "ytimg.com",
+        "netflix.com",
+        "nflxvideo.net",
+        "twitch.tv",
+        "ttvnw.net",
+        "spotify.com",
+        "scdn.co",
+        "soundcloud.com",
+        "sndcdn.com",
+        "vimeo.com",
+        "vimeocdn.com",
+        "dropbox.com",
+        "dropboxusercontent.com",
+        "drive.google.com",
+        "googleusercontent.com",
+        "onedrive.live.com",
+        "1drv.com",
+        "mega.nz",
+    ];
+    SUFFIXES.iter().any(|suffix| {
+        name == *suffix
+            || name
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
 /// Only the bounded scheduling decision crosses the download queue.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ResponseWindow {
     pub(crate) end: u32,
     pub(crate) streaming: bool,
+    pub(crate) video: bool,
+    pub(crate) media: bool,
     pub(crate) explicit_type: bool,
 }
 
@@ -45,16 +110,21 @@ pub(crate) struct ResponseHint {
     allowance: u64,
     attachment: bool,
     streaming: bool,
+    video: bool,
+    media: bool,
     done: bool,
 }
 
 impl ResponseHint {
     /// A video explicitly served as an attachment is a file transfer.
     pub(crate) fn window(&mut self, limit: u64) -> ResponseWindow {
+        let visible = limit != 0 && !self.attachment;
         ResponseWindow {
             end: limit as u32, // All allowances are bounded by 2 MiB.
             explicit_type: std::mem::take(&mut self.type_ready),
-            streaming: limit != 0 && self.streaming && !self.attachment,
+            streaming: visible && self.streaming,
+            video: visible && self.video,
+            media: visible && self.media,
         }
     }
 
@@ -197,7 +267,6 @@ impl ResponseHint {
                 self.typed = true;
                 self.binary = token == "application/octet-stream";
                 let bytes = if token.starts_with("video/")
-                    || token.starts_with("audio/")
                     || matches!(
                         token,
                         "application/vnd.apple.mpegurl"
@@ -205,8 +274,14 @@ impl ResponseHint {
                             | "application/dash+xml"
                     ) {
                     self.streaming = true;
+                    self.video = true;
+                    2 * 1024 * 1024
+                } else if token.starts_with("audio/") {
+                    self.streaming = true;
+                    self.media = true;
                     2 * 1024 * 1024
                 } else if token.starts_with("image/") {
+                    self.media = true;
                     256 * 1024
                 } else {
                     0
@@ -322,6 +397,51 @@ mod tests {
                 0,
                 "{fields}"
             );
+        }
+    }
+
+    #[test]
+    fn content_delivery_hosts_are_recognized_as_downloads() {
+        for name in [
+            "steamcontent.com",
+            "cache1.steamcontent.com",
+            "lancache.steamcontent.com.",
+            "steampipe.akamaized.net",
+            "epicgames-download1.akamaized.net",
+            "download.epicgames.com",
+            "a.download.windowsupdate.com",
+            "dl.delivery.mp.microsoft.com",
+        ] {
+            assert!(download_host(name), "{name}");
+        }
+        for name in [
+            "notsteamcontent.com",
+            "steamcontent.com.example",
+            "store.steampowered.com",
+            "www.youtube.com",
+            "mydownload.example",
+            "cdn.example",
+        ] {
+            assert!(!download_host(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn transfer_hosts_expand_downloads_and_streaming_sources() {
+        for name in [
+            "steamcontent.com",
+            "r1---sn.googlevideo.com",
+            "www.youtube.com",
+            "cdn.nflxvideo.net",
+            "video.ttvnw.net",
+            "player.vimeo.com",
+            "dl.dropboxusercontent.com",
+            "drive.google.com",
+        ] {
+            assert!(bulk_host(name), "{name}");
+        }
+        for name in ["example.com", "notyoutube.com", "www.dropbox.com.evil.test"] {
+            assert!(!bulk_host(name), "{name}");
         }
     }
 

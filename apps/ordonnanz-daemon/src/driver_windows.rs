@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::os::windows::io::{AsRawSocket as _, RawSocket};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ordonnanz_client_core::connector::OutboundConfig;
@@ -35,6 +35,7 @@ use ordonnanz_platform::windows_helper::{
 use ordonnanz_platform::windows_packet::HelperTunDevice;
 
 use crate::UpArgs;
+use crate::direct_egress_cache::DirectEgressLookup;
 use crate::driver_session::{
     RunningTunnel as SharedRunningTunnel, SessionDns, SessionOptions, SessionPlatform,
     SessionProbeFailure, SessionProbeMode, collect_probes, resolve_permit_server, session_state,
@@ -109,10 +110,16 @@ impl HelperLink {
     }
 }
 
-/// Ask the configured helper to release an interrupted tunnel using its repair operation.
+/// Ask the configured helper to release an interrupted tunnel and reconcile owned state.
 pub(crate) fn repair_interrupted_session(args: &UpArgs) -> Result<()> {
     let mut link = HelperLink::connect(&args.helper_socket.to_string_lossy())?;
-    expect_ok(&link.request(Request::Shutdown)?)
+    match link.request(Request::ReconcileOwnedState)?.response {
+        Response::Ok | Response::Reconciled { .. } => Ok(()),
+        Response::Rejected {
+            reason: ordonnanz_ipc::RejectReason::PermissionDenied { detail },
+        } => Err(HelperDenied(detail).into()),
+        other => bail!("helper refused the request: {other:?}"),
+    }
 }
 
 pub(crate) fn set_kill_switch(args: &UpArgs, enabled: bool) -> Result<()> {
@@ -155,12 +162,9 @@ pub(crate) fn with_guarded_endpoint_dns<T>(
     )
 }
 
-const DIRECT_INTERFACE_TTL: Duration = Duration::from_secs(5);
-
 struct WindowsDirectEgress {
     helper: Arc<Mutex<HelperLink>>,
-    interface: Mutex<Option<(String, Instant)>>,
-    sources: Mutex<Vec<(String, bool, IpAddr)>>,
+    lookup: DirectEgressLookup,
     direct_only: bool,
 }
 
@@ -168,27 +172,9 @@ impl WindowsDirectEgress {
     fn new(helper: Arc<Mutex<HelperLink>>, direct_only: bool) -> Self {
         Self {
             helper,
-            interface: Mutex::new(None),
-            sources: Mutex::new(Vec::new()),
+            lookup: DirectEgressLookup::default(),
             direct_only,
         }
-    }
-
-    fn source_address(&self, interface: &str, ipv6: bool) -> std::io::Result<IpAddr> {
-        if let Ok(sources) = self.sources.lock() {
-            if let Some((_, _, address)) = sources
-                .iter()
-                .find(|(alias, family, _)| alias == interface && *family == ipv6)
-            {
-                return Ok(*address);
-            }
-        }
-        let address = primary_interface_address(interface, ipv6)?;
-        if let Ok(mut sources) = self.sources.lock() {
-            sources.retain(|(alias, family, _)| !(alias == interface && *family == ipv6));
-            sources.push((interface.to_string(), ipv6, address));
-        }
-        Ok(address)
     }
 }
 
@@ -293,18 +279,7 @@ impl DirectEgress for WindowsDirectEgress {
     }
 
     fn interface(&self) -> std::io::Result<String> {
-        if let Ok(cached) = self.interface.lock() {
-            if let Some((interface, resolved_at)) = cached.as_ref() {
-                if resolved_at.elapsed() < DIRECT_INTERFACE_TTL {
-                    return Ok(interface.clone());
-                }
-            }
-        }
-        let interface = default_route_interface()?;
-        if let Ok(mut cached) = self.interface.lock() {
-            *cached = Some((interface.clone(), Instant::now()));
-        }
-        Ok(interface)
+        self.lookup.interface(default_route_interface)
     }
 
     fn bind_socket(
@@ -313,7 +288,11 @@ impl DirectEgress for WindowsDirectEgress {
         address: SocketAddr,
         interface: &str,
     ) -> std::io::Result<()> {
-        let source = self.source_address(interface, address.is_ipv6())?;
+        let source = self
+            .lookup
+            .source_address(interface, address.is_ipv6(), || {
+                primary_interface_address(interface, address.is_ipv6())
+            })?;
         bind_socket_source_address(socket, source)?;
         bind_socket_to_interface(socket, interface, address.is_ipv6())
     }
@@ -444,14 +423,23 @@ impl SessionPlatform for WindowsSession {
         runtime_handle: &tokio::runtime::Handle,
         dns_timeout: Duration,
     ) -> Result<SessionDns> {
-        let local_system_servers: Vec<SocketAddr> = system_dns_servers()
+        let physical_interface = default_route_interface().ok();
+        let local_system_servers: Vec<SocketAddr> = physical_interface
+            .as_deref()
+            .and_then(|alias| {
+                ordonnanz_platform::windows::query_system_dns_servers_with_runner(
+                    &ordonnanz_platform::windows::SystemRunner,
+                    alias,
+                )
+                .ok()
+            })
             .unwrap_or_default()
             .into_iter()
             .map(|address| SocketAddr::new(address, WINDOWS_DNS_CAPTURE_PORT))
             .collect();
         let binder: Arc<dyn LocalDnsBinder> = Arc::new(WindowsLocalDnsBinder {
             helper_slot: Arc::clone(&self.helper_slot),
-            interface: default_route_interface().ok(),
+            interface: physical_interface,
             permitted: Mutex::new(HashSet::new()),
             direct_only: self.direct_only,
         });
@@ -600,15 +588,21 @@ impl SessionPlatform for WindowsSession {
     }
 
     fn teardown(&mut self) {
+        let _ = self.teardown_checked();
+    }
+
+    fn teardown_checked(&mut self) -> Result<()> {
         match self.helper_slot.lock() {
             Ok(mut slot) => *slot = None,
             Err(poisoned) => *poisoned.into_inner() = None,
         }
-        if let Some(helper) = self.helper.take() {
-            if let Ok(mut link) = helper.lock() {
-                link.shutdown();
-            }
-        }
+        let Some(helper) = self.helper.take() else {
+            return Ok(());
+        };
+        let mut link = helper
+            .lock()
+            .map_err(|_| anyhow::anyhow!("helper connection lock is poisoned"))?;
+        expect_ok(&link.request(Request::Shutdown)?)
     }
 }
 
@@ -868,9 +862,10 @@ fn bring_up(
     }
     expect_ok(&link.request(Request::ApplyRoutes { routes })?)?;
 
-    if !options.windows_bypass_prefixes.is_empty() {
+    if !direct_only && (!options.windows_bypass_prefixes.is_empty() || options.private_direct) {
         expect_ok(&link.request(Request::ApplyBypass {
             prefixes: options.windows_bypass_prefixes.clone(),
+            private_direct: options.private_direct,
         })?)?;
     }
 

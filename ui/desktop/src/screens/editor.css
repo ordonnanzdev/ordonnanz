@@ -4,7 +4,6 @@
 .editor-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .editor-validation { display: flex; align-items: center; gap: var(--space-2); color: var(--text-muted); font-size: 13px; }
 .profile-editor__toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-3); }
-.profile-editor__modes { border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .profile-editor__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); margin-inline-start: auto; }
 .profile-form { display: flex; flex-direction: column; gap: var(--space-4); }
 .profile-form-group { border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); margin: 0; display: flex; flex-direction: column; gap: var(--space-2); }

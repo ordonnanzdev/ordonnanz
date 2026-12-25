@@ -42,7 +42,7 @@ describe("desktop bridge client", () => {
     const original = host.window;
     const calls: unknown[] = [];
     const status = { update_available: true, can_apply: true, running_version: "0.1.0", bundled_version: "0.2.0" };
-    const outcome = { updated: true, was_connected: false, reconnected: false, installed_core_updated: false, reconnect_error: null };
+    const outcome = { updated: true, live_updated: false, was_connected: false, reconnected: false, installed_core_updated: false, reconnect_error: null };
     host.window = { __TAURI_INTERNALS__: {
       invoke: async (command: string, args?: unknown) => {
         calls.push([command, args]);

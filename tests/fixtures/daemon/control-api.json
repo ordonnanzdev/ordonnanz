@@ -137,6 +137,12 @@
       "response": "SubscriptionCancelResponse"
     },
     {
+      "method": "POST",
+      "path": "/v1/subscriptions/{name}/reveal",
+      "request": "none",
+      "response": "SubscriptionUrlRevealResponse"
+    },
+    {
       "method": "GET",
       "path": "/v1/settings",
       "request": "none",
@@ -441,6 +447,30 @@
       "path": "/v1/stream/spans",
       "request": "none (query: interval_ms, limit)",
       "response": "FlowSpan[] NDJSON stream"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/recovery",
+      "request": "none",
+      "response": "RecoveryStatusResponse"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/recovery/preflight",
+      "request": "RecoveryPreflightRequest",
+      "response": "PreflightReport"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/recovery/diagnose",
+      "request": "RecoveryPreflightRequest",
+      "response": "PreflightReport"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/recovery/confirm",
+      "request": "RecoveryConfirmRequest",
+      "response": "RecoveryReport"
     }
   ],
   "error_envelope": {

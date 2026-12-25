@@ -1,20 +1,23 @@
 import { notify } from "../notifications";
 import { createBackgroundTests } from "../backgroundTests";
 import { useEffect, useMemo, useState } from "react";
-import { routingApi, statusApi, type BypassJobView, type BypassPresetView, type DiagnosticView } from "../daemonApi";
+import { gamingApi, routingApi, statusApi, type BypassJobView, type BypassPresetView, type DiagnosticView } from "../daemonApi";
 import { useI18n } from "../i18n";
 import { useUiMode } from "../uiMode";
+import { useDesktopLayout } from "../desktopLayout";
 import { editProfileJsonc, parseProfileJsonc, type JsonObject } from "../profileConfig";
 import {
+  addOptimizerDirectRules,
   createEmptyRoutingConfig,
   parseRoutingConfig,
   routingFinalTarget,
   routingRuleTarget,
   serializeRoutingConfig,
+  type OptimizerDirectDomain,
 } from "../routingConfig";
 import { RoutingCoreVisualEditor } from "./RoutingCoreEditor";
 import { RoutingRecommendations } from "./RoutingRecommendations";
-import { Badge, Button, Dialog, DialogActions, ErrorBanner, moveTabSelection, Panel, StatusBadge, TextAreaField, TextField } from "../components/ui";
+import { Badge, Button, ContextHelp, Dialog, DialogActions, ErrorBanner, moveTabSelection, Panel, StatusBadge, TextAreaField, TextField } from "../components/ui";
 import { JsoncEditor } from "../components/JsoncEditor";
 import { TruncatedText } from "../components/TruncatedText";
 import { describeFailure } from "./SettingsScreen";
@@ -129,6 +132,7 @@ let routingScreenSession: RoutingScreenSession | null = null;
 export const RoutingScreen = (props: RoutingScreenProps) => {
   const { t, formatBytes } = useI18n();
   const { isAdvanced } = useUiMode();
+  const { layout } = useDesktopLayout();
   const useSession =
     props.initialSource === undefined
     && props.initialValidation === undefined
@@ -163,6 +167,21 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
     initialBypassJob ?? restored?.bypassJob ?? null,
   );
   const [mutationBusy, setBusy] = useState(restored?.bypassJob?.status === "running");
+  const [optimizerDirectDomains, setOptimizerDirectDomains] = useState<OptimizerDirectDomain[]>([]);
+  const readOptimizerDirectDomains = async (): Promise<OptimizerDirectDomain[]> => {
+    try {
+      const status = await gamingApi.status();
+      const domains = status.optimizer_direct_domains
+        ? status.optimizer_direct_domains.map((route) => ({ host: route.host, subdomains: route.subdomains }))
+        : (status.domain_routes ?? [])
+          .filter((route) => route.enabled)
+          .map((route) => ({ host: route.host, subdomains: route.subdomains }));
+      setOptimizerDirectDomains(domains);
+      return domains;
+    } catch {
+      return optimizerDirectDomains;
+    }
+  };
   const validationTest = routeValidations.useTests().get("current");
   const draftValidation = validationTest?.input === source ? validationTest : undefined;
   const validation = draftValidation ? draftValidation.result ?? null : savedValidation;
@@ -186,9 +205,14 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
   };
 
   const updateDraft = (next: JsonObject) => {
-    setSource(editProfileJsonc(source, next));
+    const managed = addOptimizerDirectRules(next, optimizerDirectDomains);
+    const restored = JSON.stringify(managed) !== JSON.stringify(next);
+    setSource(editProfileJsonc(source, managed));
     setModeError(null);
     setValidation(null);
+    if (restored) {
+      notify("Optimizer direct domain rules were restored. Remove the domain in Optimizer → Service routes to return it to normal routing.");
+    }
   };
 
   const updateVisualConfig = (next: JsonObject) => {
@@ -245,6 +269,23 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
           // Keep the local/empty editor when applied-config readback is unavailable.
         });
     }
+    if (useSession) {
+      gamingApi
+        .status()
+        .then((status) => {
+          if (!alive) return;
+          setOptimizerDirectDomains(
+            status.optimizer_direct_domains
+              ? status.optimizer_direct_domains.map((route) => ({ host: route.host, subdomains: route.subdomains }))
+              : (status.domain_routes ?? [])
+                .filter((route) => route.enabled)
+                .map((route) => ({ host: route.host, subdomains: route.subdomains })),
+          );
+        })
+        .catch(() => {
+          // Optimizer status is optional; routing reset still works without its saved domains.
+        });
+    }
     if (!initialSource) {
       statusApi
         .status()
@@ -259,7 +300,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
     return () => { alive = false; };
   }, [initialSource]);
 
-  const parseConfig = (): unknown | null => {
+  const parseConfig = (): JsonObject | null => {
     try {
       return parseProfileJsonc(source);
     } catch {
@@ -280,13 +321,22 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
     }
   };
 
-  const validate = () => {
+  const validate = async () => {
     if (busy) return;
     setError(null);
     const config = parseConfig();
     if (config === null) return;
-    void routeValidations.run("current", source, async () => {
-      const response = await statusApi.apply(config, true);
+    const domains = await readOptimizerDirectDomains();
+    const managed = addOptimizerDirectRules(config, domains);
+    const restored = JSON.stringify(managed) !== JSON.stringify(config);
+    const validationSource = restored ? editProfileJsonc(source, managed) : source;
+    if (restored) {
+      setSource(validationSource);
+      setValidation(null);
+      notify("Optimizer direct domain rules were restored. Remove the domain in Optimizer → Service routes to return it to normal routing.");
+    }
+    void routeValidations.run("current", validationSource, async () => {
+      const response = await statusApi.apply(managed, true);
       notify(response.valid ? "Routing configuration validates cleanly." : "Validation found errors; nothing was applied.");
       return { valid: response.valid, diagnostics: response.diagnostics };
     });
@@ -385,11 +435,19 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
     void act(async () => {
       const config = parseConfig();
       if (config === null) return;
-      const response = await statusApi.apply(config, false);
+      const domains = await readOptimizerDirectDomains();
+      const managed = addOptimizerDirectRules(config, domains);
+      const restored = JSON.stringify(managed) !== JSON.stringify(config);
+      const appliedSource = restored ? editProfileJsonc(source, managed) : source;
+      if (restored) {
+        setSource(appliedSource);
+        notify("Optimizer direct domain rules were restored. Remove the domain in Optimizer → Service routes to return it to normal routing.");
+      }
+      const response = await statusApi.apply(managed, false);
       routeValidations.clearFinished("current");
       setValidation({ valid: response.valid, diagnostics: response.diagnostics });
       if (response.applied) {
-        setSavedSource(source);
+        setSavedSource(appliedSource);
         notify(`Routing configuration applied at generation ${response.generation}.`);
       } else {
         notify("Configuration was not applied; fix validation errors.");
@@ -412,36 +470,35 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
       <Panel
         title="Bypass lists"
         shortcut="routing.bypass"
-        description="Download bypass profiles, expand their geosite/geoip rule-sets, merge the rules into the current document and apply them."
+        guidance="Download bypass profiles, expand their geosite/geoip rule-sets, merge the rules into the current document and apply them."
       >
         {presets.length > 0 && (
           <div className="routing-bypass-presets">
             {presets.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                className="routing-bypass-preset"
-                disabled={busy}
-                onClick={() => runBypass({ preset: preset.id })}
-              >
-                <span className="routing-bypass-preset__header">
-                  <strong>{preset.name}</strong>
-                  <Badge tone="accent">Download &amp; apply</Badge>
-                </span>
-                <span className="routing-bypass-preset__description">{preset.description}</span>
-              </button>
+              <div key={preset.id} className="routing-bypass-preset-row">
+                <button type="button" className="routing-bypass-preset" disabled={busy}
+                  onClick={() => runBypass({ preset: preset.id })}>
+                  <span className="routing-bypass-preset__header">
+                    <strong>{preset.name}</strong>
+                    <Badge tone="accent">Download &amp; apply</Badge>
+                  </span>
+                  {layout === "detailed" && <span className="routing-bypass-preset__description">{preset.description}</span>}
+                </button>
+                {layout === "compact" && <ContextHelp label={preset.name}><p>{preset.description}</p></ContextHelp>}
+              </div>
             ))}
           </div>
         )}
         <div className="routing-bypass-custom">
           <TextField
-            label="Custom bypass profile source"
+            label={layout === "compact" ? "Bypass source" : "Custom bypass profile source"}
             shortcut="routing.bypass-source"
             ltr
             value={bypassSource}
             onChange={(event) => setBypassSource(event.target.value)}
             placeholder="https://... or encoded route link"
-            hint="Accepts HTTP(S) profile/rule-set URLs, encoded route links, or inline profile JSON/rule arrays. Rule-sets download fresh on every apply."
+            hint={layout === "compact" ? "Use a URL, route link, or inline JSON."
+              : "Accepts HTTP(S) profile/rule-set URLs, encoded route links, or inline profile JSON/rule arrays. Rule-sets download fresh on every apply."}
           />
           <Button
             variant="primary"
@@ -453,7 +510,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
             Download &amp; apply source
           </Button>
         </div>
-        <div
+        {(layout === "detailed" || bypassJob) && <div
           className="routing-bypass-status"
           role="status"
           aria-live="polite"
@@ -496,7 +553,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
               </span>
             )}
           </div>
-        </div>
+        </div>}
       </Panel>
 
       <RoutingRecommendations config={parsedConfig} busy={busy} onChange={updateDraft} />
@@ -506,7 +563,9 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
         <Panel
           title="Routing profile editor"
           shortcut="routing.editor"
-          description="Build outbounds, groups, rules and the final route visually, or switch to Advanced JSON."
+          guidance={layout === "compact"
+            ? "Rules are evaluated from top to bottom. Edit the same routing draft visually or as JSON, then validate and apply it."
+            : "Build outbounds, groups, rules and the final route visually, or switch to Advanced JSON."}
           actions={
             <>
               <StatusBadge status={dirty ? "unsaved" : "saved"} />
@@ -540,7 +599,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
           }
         >
           <div className="routing-mode-bar">
-            <div className="ui-tabs__list routing-mode-tabs" role="tablist" aria-label="Routing editor mode"
+            <div className="ui-tabs__list routing-mode-tabs" role="tablist" aria-label="Routing editor mode" aria-orientation="horizontal"
               onKeyDown={moveTabSelection}>
               <button
                 type="button"
@@ -569,11 +628,11 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
                 Advanced JSON
               </button>
             </div>
-            <span className="ui-field__hint">
+            {layout === "detailed" && <span className="ui-field__hint">
               {mode === "ui"
                 ? "Edit outbounds, groups, rules and the final route visually."
                 : "Raw JSONC editing with comments, unknown fields and diagnostics."}
-            </span>
+            </span>}
           </div>
           {modeError && <ErrorBanner message={modeError} />}
           <div
@@ -608,6 +667,8 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
                   config={parsedConfig}
                   dirty={dirty}
                   disabled={busy}
+                  optimizerDirectDomains={optimizerDirectDomains}
+                  loadOptimizerDirectDomains={readOptimizerDirectDomains}
                   onChange={updateVisualConfig}
                   onOpenConnection={onOpenConnection}
                   onOpenDns={onOpenDns}
@@ -644,7 +705,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
               </>
             )}
           </div>
-          <div className="routing-validation-row">
+          {(layout === "detailed" || draftValidation?.running || validation || !parsedConfig) && <div className="routing-validation-row">
             <div className="editor-validation" role="status" aria-live="polite">
               <span>
                 {draftValidation?.running ? "Validating the routing draft in the background…"
@@ -677,11 +738,12 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
                 ))}
               </ul>
             )}
-          </div>
+          </div>}
         </Panel>
 
         <div className="routing-side">
-          <Panel title="Rule summary" shortcut="routing.summary" description="Parsed from the current editor text.">
+          <Panel title="Rule summary" shortcut="routing.summary"
+            guidance="Parsed from the current editor text.">
             {!summary ? (
               <p className="ui-field__hint" role="status">Document has syntax errors or is not parsed yet; run validation to see diagnostics.</p>
             ) : (
@@ -696,7 +758,7 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
                   <div className="ui-kv"><dt>Rules</dt><dd>{summary.rules.length}</dd></div>
                   <div className="ui-kv"><dt>Outbounds</dt><dd>{summary.outbounds.length}</dd></div>
                 </dl>
-                {summary.rules.length === 0 ? (
+                {layout === "detailed" && (summary.rules.length === 0 ? (
                   <p className="ui-field__hint">No routing rules; all unmatched traffic uses the final outbound.</p>
                 ) : (
                   <ol className="routing-rules">
@@ -712,8 +774,8 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
                       </li>
                     ))}
                   </ol>
-                )}
-                {summary.outbounds.length > 0 && (
+                ))}
+                {layout === "detailed" && summary.outbounds.length > 0 && (
                   <div className="routing-outbounds">
                     {summary.outbounds.map((tag) => <Badge key={tag}>{tag}</Badge>)}
                   </div>
@@ -721,7 +783,8 @@ export const RoutingScreen = (props: RoutingScreenProps) => {
               </>
             )}
           </Panel>
-          <Panel title="Validation" shortcut="routing.validation" description="Latest daemon checker result.">
+          <Panel title="Validation" shortcut="routing.validation"
+            guidance="Latest daemon checker result.">
             {validation ? (
               <p>
                 <StatusBadge status={validation.valid ? "pass" : "fail"} />{" "}

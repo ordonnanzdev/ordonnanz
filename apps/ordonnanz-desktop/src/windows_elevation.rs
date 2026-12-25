@@ -51,9 +51,10 @@ pub fn start() -> Result<String, BridgeError> {
 mod native {
     use std::path::{Path, PathBuf};
 
-    use ordonnanz_platform::windows::{SystemRunner, run_elevated_hidden};
+    use ordonnanz_platform::windows::run_elevated_hidden;
     use ordonnanz_platform::windows_helper::{
-        HELPER_DEFAULT_PIPE, HelperServiceManager, HelperServiceStatus, current_process_user_sid,
+        HELPER_DEFAULT_PIPE, HelperServiceStatus, current_process_user_sid,
+        query_helper_service_status,
     };
 
     use super::WindowsHelperStatus;
@@ -166,8 +167,7 @@ mod native {
                 }
             )));
         }
-        let manager = HelperServiceManager::new(SystemRunner);
-        let current = manager.status().map_err(|error| {
+        let current = query_helper_service_status().map_err(|error| {
             BridgeError::transport(
                 "api",
                 "EHELPER",
@@ -189,15 +189,16 @@ mod native {
     }
 
     pub fn status() -> Result<WindowsHelperStatus, BridgeError> {
-        let manager = HelperServiceManager::new(SystemRunner);
-        manager.status().map(describe_status).map_err(|error| {
-            BridgeError::transport(
-                "api",
-                "EHELPER",
-                format!("cannot read Windows helper service status: {error}"),
-                1,
-            )
-        })
+        query_helper_service_status()
+            .map(describe_status)
+            .map_err(|error| {
+                BridgeError::transport(
+                    "api",
+                    "EHELPER",
+                    format!("cannot read Windows helper service status: {error}"),
+                    1,
+                )
+            })
     }
 
     pub fn install() -> Result<String, BridgeError> {

@@ -614,6 +614,90 @@ pub enum HelperServiceStatus {
     Running,
 }
 
+/// Query the helper service state without spawning PowerShell.
+///
+/// Windows reads the state from the Service Control Manager. Other targets report
+/// [`io::ErrorKind::Unsupported`].
+///
+/// # Errors
+///
+/// Returns an I/O error when the Service Control Manager cannot be queried.
+pub fn query_helper_service_status() -> io::Result<HelperServiceStatus> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, GetLastError,
+        };
+        use windows_sys::Win32::System::Services::{
+            CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_HANDLE,
+            SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+            SERVICE_STATUS_PROCESS,
+        };
+
+        struct ServiceHandle(SC_HANDLE);
+
+        impl Drop for ServiceHandle {
+            fn drop(&mut self) {
+                // SAFETY: the handle was returned by a successful Service Control Manager
+                // open call and is closed exactly once here.
+                unsafe {
+                    CloseServiceHandle(self.0);
+                }
+            }
+        }
+
+        let name: Vec<u16> = HELPER_SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: null machine/database names request the local Service Control Manager.
+        let manager =
+            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+        if manager.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let manager = ServiceHandle(manager);
+        // SAFETY: manager is a live handle and name is a NUL-terminated UTF-16 string.
+        let service = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS) };
+        if service.is_null() {
+            // SAFETY: GetLastError has no preconditions and is read immediately.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_SERVICE_DOES_NOT_EXIST || code == ERROR_FILE_NOT_FOUND {
+                return Ok(HelperServiceStatus::Missing);
+            }
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        let service = ServiceHandle(service);
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        let mut needed = 0_u32;
+        // SAFETY: service is a live handle and status is writable with its exact size.
+        let ok = unsafe {
+            QueryServiceStatusEx(
+                service.0,
+                SC_STATUS_PROCESS_INFO,
+                (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if status.dwCurrentState == SERVICE_RUNNING {
+            Ok(HelperServiceStatus::Running)
+        } else {
+            Ok(HelperServiceStatus::Stopped)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows helper service status is only available on Windows",
+        ))
+    }
+}
+
 /// Execute helper-service lifecycle scripts through an injectable command runner.
 pub struct HelperServiceManager<R> {
     runner: R,

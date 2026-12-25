@@ -17,9 +17,19 @@
     backdrop-filter: none;
   }
 }
-.theme-root[data-motion="reduced"] *, .theme-root[data-motion="reduced"] *::before, .theme-root[data-motion="reduced"] *::after {
-  animation-duration: 0.01ms !important;
+.theme-root[data-motion="reduced"],
+.theme-root[data-motion="reduced"] *,
+.theme-root[data-motion="reduced"] *::before,
+.theme-root[data-motion="reduced"] *::after {
+  animation: none !important;
   transition-duration: 0.01ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+:root[data-window-hidden="true"] *,
+:root[data-window-hidden="true"] *::before,
+:root[data-window-hidden="true"] *::after {
+  animation-play-state: paused !important;
 }
 .theme-root[data-theme-pack="high-contrast"] .ui-input { border-width: 2px; }
 .theme-root[data-theme-pack="high-contrast"] .ui-panel { border-width: 2px; }

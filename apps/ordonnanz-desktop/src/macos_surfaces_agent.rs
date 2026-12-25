@@ -86,15 +86,9 @@ fn executable_is_app_bundle(executable: &Path) -> bool {
 }
 
 fn current_uid() -> Option<String> {
-    let output = Command::new("/usr/bin/id").arg("-u").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some(uid)
+    // SAFETY: geteuid has no preconditions and returns the effective user id.
+    let uid = unsafe { libc::geteuid() };
+    Some(uid.to_string())
 }
 
 fn launchctl_loaded(uid: &str) -> bool {

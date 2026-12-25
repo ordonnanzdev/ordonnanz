@@ -153,6 +153,18 @@ pub(crate) fn hold_kill_switch(args: &UpArgs) -> Result<()> {
     )
 }
 
+pub(crate) fn repair_interrupted_session(args: &UpArgs) -> Result<()> {
+    let helper = connect_helper(args)?;
+    let mut link = lock_helper(&helper)?;
+    let (reply, _) = link.request(Request::ReconcileOwnedState)?;
+    match reply.response {
+        Response::Reconciled { .. } | Response::Ok => {}
+        _ => bail!("helper refused recovery reconciliation"),
+    }
+    let _ = link.request(Request::FlushDnsCache);
+    Ok(())
+}
+
 pub(crate) fn with_guarded_endpoint_dns<T>(
     args: &UpArgs,
     needs_dns: bool,
@@ -234,12 +246,6 @@ pub(crate) fn resolve_guarded_endpoint(
 fn lock_helper(link: &SharedHelper) -> Result<MutexGuard<'_, HelperLink>> {
     link.lock()
         .map_err(|_| anyhow::anyhow!("helper link lock poisoned"))
-}
-
-fn teardown(link: &SharedHelper) {
-    if let Ok(mut guard) = link.lock() {
-        guard.shutdown();
-    }
 }
 
 #[derive(Default)]
@@ -578,6 +584,7 @@ impl SessionPlatform for LinuxSession {
             redirect_port,
             options.linux_networkmanager_connectivity_workaround,
             options.kill_switch,
+            options.private_direct,
         ) {
             Ok(tun) => Ok(tun),
             Err(error) => {
@@ -647,12 +654,43 @@ impl SessionPlatform for LinuxSession {
     }
 
     fn teardown(&mut self) {
+        let _ = self.teardown_checked();
+    }
+
+    fn teardown_checked(&mut self) -> Result<()> {
+        let mut errors = Vec::new();
         if let Some(mut manager) = self.resolver_manager.take() {
-            let _ = restore_resolver(&mut manager, "resolver restore on tunnel stop");
+            if let Err(error) = restore_resolver(&mut manager, "resolver restore on tunnel stop") {
+                errors.push(format!(
+                    "resolver restore: {}",
+                    ordonnanz_observe::redaction::redact(&error.to_string())
+                ));
+            }
         }
         self.marker_activation.take();
         if let Some(helper) = self.helper.take() {
-            teardown(&helper);
+            match helper.lock() {
+                Ok(mut link) => match link.request(Request::Shutdown) {
+                    Ok((reply, _)) => {
+                        if let Err(error) = expect_ok(&reply) {
+                            errors.push(format!(
+                                "helper shutdown: {}",
+                                ordonnanz_observe::redaction::redact(&format!("{error:#}"))
+                            ));
+                        }
+                    }
+                    Err(error) => errors.push(format!(
+                        "helper shutdown: {}",
+                        ordonnanz_observe::redaction::redact(&format!("{error:#}"))
+                    )),
+                },
+                Err(_) => errors.push("helper link lock is poisoned".to_string()),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!("Linux tunnel cleanup failed: {}", errors.join("; "))
         }
     }
 }
@@ -836,6 +874,7 @@ fn bring_up(
     redirect_port: Option<u16>,
     linux_networkmanager_connectivity_workaround: bool,
     kill_switch: bool,
+    private_direct: bool,
 ) -> Result<LinuxTun> {
     let (reply, descriptor) = link.request(Request::OpenTun {
         name: args.interface.clone(),
@@ -898,6 +937,15 @@ fn bring_up(
         },
     ];
     expect_ok(&link.request(Request::ApplyRoutes { routes })?.0)?;
+
+    expect_ok(
+        &link
+            .request(Request::ApplyBypass {
+                prefixes: Vec::new(),
+                private_direct,
+            })?
+            .0,
+    )?;
 
     expect_ok(
         &link

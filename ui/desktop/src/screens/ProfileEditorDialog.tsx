@@ -345,12 +345,17 @@ export const ProfileEditorDialog = ({
   const diagnostics = validation?.diagnostics ?? result?.diagnostics ?? [];
   const visibleConfig = mode === "ui" ? config : parseSafe(source).config;
   const dialogTitle = creating ? "Add profile" : name ? "Edit profile: " + name : "Edit profile";
+  const editorHelp = mode === "ui"
+    ? "Normal mode shows fields with explanations and choices for the selected protocol and transport."
+    : "Advanced JSON lets you edit the whole profile document, including comments, routing rules, DNS and fields not shown in Normal mode.";
+  const protocolHelp = "VLESS, VMess AEAD, Trojan, Hysteria 2 and TUIC can relay TCP and UDP with supported settings. AnyTLS, Shadowsocks 2022, SOCKS5 and HTTP CONNECT relay TCP. WireGuard profiles can be saved and edited.";
 
   return (
     <>
       <Dialog
         open={open}
         title={dialogTitle}
+        guidance={!loading && (!error || source) ? (creating ? `${editorHelp} ${protocolHelp}` : editorHelp) : undefined}
         onClose={requestClose}
         size="wide"
         footer={
@@ -408,8 +413,8 @@ export const ProfileEditorDialog = ({
         ) : (
           <>
             {error && <ErrorBanner message={error} />}
-            <div className="profile-editor__toolbar">
-              <div className="ui-tabs__list profile-editor__modes" role="tablist" aria-label="Editor mode"
+            <div className="ui-toolbar profile-editor__toolbar">
+              <div className="ui-tabs__list profile-editor__modes" role="tablist" aria-label="Editor mode" aria-orientation="horizontal"
                 onKeyDown={moveTabSelection}>
                 <button
                   type="button"
@@ -442,11 +447,6 @@ export const ProfileEditorDialog = ({
                 <StatusBadge status={dirty ? "unsaved" : "saved"} />
               </div>
             </div>
-            <p className="ui-field__hint">
-              {mode === "ui"
-                ? "Normal mode shows fields with explanations and choices for the selected protocol and transport."
-                : "Advanced JSON lets you edit the whole profile document, including comments, routing rules, DNS and fields not shown in Normal mode."}
-            </p>
             {mode === "ui" && config && (
               <SecurityPolicyField
                 value={profilePolicy(config)}
@@ -464,7 +464,6 @@ export const ProfileEditorDialog = ({
               visibleConfig && profilePolicy(visibleConfig) !== "require" && profileLacksHybrid(visibleConfig),
             )} />
             {modeError && <ErrorBanner message={modeError} />}
-            {creating && <p className="ui-field__hint">VLESS, VMess AEAD, Trojan, Hysteria 2 and TUIC can relay TCP and UDP with supported settings. AnyTLS, Shadowsocks 2022, SOCKS5 and HTTP CONNECT relay TCP. WireGuard profiles can be saved and edited.</p>}
             <div className="editor-meta-row">
               <TextField
                 label="Profile name"
@@ -573,6 +572,7 @@ export const ProfileEditorDialog = ({
                   onFormat={format}
                   onCheck={validate}
                   busy={busy}
+                  secret
                 />
               )}
             </div>

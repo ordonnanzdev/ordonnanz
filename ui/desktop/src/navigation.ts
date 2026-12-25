@@ -1,3 +1,5 @@
+import type { IconName } from "./components/Icon";
+
 export const SCREEN_IDS = [
   "connection",
   "profiles",
@@ -20,7 +22,8 @@ export interface ScreenDefinition {
   id: ScreenId;
   title: string;
   summary: string;
-  glyph: string;
+  icon: IconName;
+  routingTab?: RoutingTab;
 }
 
 export interface NavGroup {
@@ -29,11 +32,11 @@ export interface NavGroup {
   screens: ScreenDefinition[];
 }
 
-const def = (id: ScreenId, title: string, summary: string, glyph: string): ScreenDefinition => ({
+const def = (id: ScreenId, title: string, summary: string, icon: IconName): ScreenDefinition => ({
   id,
   title,
   summary,
-  glyph,
+  icon,
 });
 
 export const NAV_GROUPS: NavGroup[] = [
@@ -41,37 +44,37 @@ export const NAV_GROUPS: NavGroup[] = [
     id: "connection",
     label: "Connection",
     screens: [
-      def("connection", "Connection", "Connect or disconnect, inspect live status and egress", "◉"),
-      def("profiles", "Profiles", "Profiles, subscriptions, groups, import and export", "▤"),
+      def("connection", "Connection", "Connect or disconnect, inspect live status and egress", "power"),
+      def("profiles", "Profiles", "Profiles, subscriptions, groups, import and export", "layers"),
     ],
   },
   {
     id: "traffic",
     label: "Traffic",
     screens: [
-      def("connections", "Connections", "Live flows and traffic samples", "⇄"),
+      def("connections", "Connections", "Live flows and traffic samples", "waypoints"),
     ],
   },
   {
     id: "network",
     label: "Network",
     screens: [
-      def("routing", "Routing Core", "Routing rules, outbounds, bypass lists and DNS", "⑂"),
-      def("routing-system", "Routing System", "Live OS interfaces, routes, DNS and proxy map", "◈"),
-      def("route-tester", "Network Testing", "Run connection tests and trace routing decisions", "➤"),
+      def("routing", "Routing Core", "Routing rules, outbounds, bypass lists and DNS", "route"),
+      def("routing-system", "Routing System", "Live OS interfaces, routes, DNS and proxy map", "network"),
+      def("route-tester", "Network Testing", "Run connection tests and trace routing decisions", "activity"),
     ],
   },
   {
     id: "system",
     label: "System",
     screens: [
-      def("core", "Core", "Install core, CLI, manual pages and configure daemon runtime", "⬢"),
-      def("logs", "Logs & events", "Live logs and state-change events", "☰"),
-      def("monitoring", "Monitoring", "Storage, configs and component resource usage", "◫"),
-      def("gaming", "Optimizer", "App and game priorities, routes and latency", "⚡"),
-      def("settings", "Settings", "Appearance, language, window and backups", "⚙"),
-      def("onboarding", "Permissions", "Helper, TUN and system proxy readiness", "✓"),
-      def("diagnostics", "Diagnostics", "Build, capabilities and support bundle", "ⓘ"),
+      def("core", "Core", "Install core, CLI, manual pages and configure daemon runtime", "cpu"),
+      def("logs", "Logs & events", "Live logs and state-change events", "list"),
+      def("monitoring", "Monitoring", "Storage, configs and component resource usage", "chart"),
+      def("gaming", "Optimizer", "App and game priorities, routes and latency", "gauge"),
+      def("settings", "Settings", "Appearance, language, window and backups", "settings"),
+      def("onboarding", "Permissions", "Helper, TUN and system proxy readiness", "shieldCheck"),
+      def("diagnostics", "Diagnostics", "Build, capabilities and support bundle", "stethoscope"),
     ],
   },
 ];
@@ -90,6 +93,32 @@ export interface ScreenLocation {
 
 export type NetworkTestTab = "connection" | "route";
 export type RoutingTab = "rules" | "dns";
+
+export const COMPACT_NAV_GROUPS: NavGroup[] = [
+  {
+    id: "essentials",
+    label: "Essentials",
+    screens: [
+      screenById("connection"),
+      screenById("profiles"),
+      screenById("connections"),
+      { ...screenById("routing"), routingTab: "rules" },
+      { ...def("routing", "DNS", "Choose how the core resolves domain names", "globe"), routingTab: "dns" },
+      screenById("gaming"),
+      screenById("settings"),
+    ],
+  },
+  {
+    id: "tools",
+    label: "Tools",
+    screens: (["routing-system", "route-tester"] as const).map(screenById),
+  },
+  {
+    id: "system",
+    label: "System",
+    screens: (["core", "logs", "monitoring", "onboarding", "diagnostics"] as const).map(screenById),
+  },
+];
 
 export const networkTestHash = (tab: NetworkTestTab): string =>
   tab === "route" ? "#network-testing?tab=route" : "#network-testing";

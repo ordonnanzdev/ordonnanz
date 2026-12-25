@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../theme";
+import { DesktopLayoutProvider, type DesktopLayout } from "../desktopLayout";
 import type { ConnectionView, ConnectionsResponse, TrafficSnapshot, TrafficUsageResponse } from "../daemonApi";
 import { connectionRecommendations } from "../connectionRecommendations";
 import type { DesktopPlatform } from "../platform";
@@ -124,10 +125,10 @@ const richUsage: TrafficUsageResponse = {
   ],
 };
 
-const render = (element: ReactElement) =>
+const render = (element: ReactElement, layout: DesktopLayout = "detailed") =>
   renderToStaticMarkup(
     <ThemeProvider>
-      <I18nProvider>{element}</I18nProvider>
+      <I18nProvider><DesktopLayoutProvider initialLayout={layout}>{element}</DesktopLayoutProvider></I18nProvider>
     </ThemeProvider>,
   );
 
@@ -324,10 +325,10 @@ describe("connections and traffic monitoring", () => {
       />,
     );
     expect(html).toContain("Outcome summary");
-    const outcomeTable = html.match(/<table class="connections-outcomes">.*?<\/table>/)?.[0];
+    const outcomeTable = html.match(/<table class="ui-table connections-outcomes">.*?<\/table>/)?.[0];
     expect(outcomeTable).toContain(">Routing outcomes</caption>");
     for (const decision of ["Direct", "Proxy", "Blocked", "Pending", "Unknown"]) {
-      expect(outcomeTable).toContain(`<th scope="row">${decision}`);
+      expect(outcomeTable).toContain(`<th scope="row"><div class="connections-outcomes__label"><span>${decision}</span>`);
     }
     expect(outcomeTable).not.toContain("ui-tone--");
     expect(html).toContain("Active now");
@@ -391,6 +392,27 @@ describe("connections and traffic monitoring", () => {
     expect(html).toContain("Not reported");
     expect(html).not.toContain("undefined");
     expect(html).not.toContain("null");
+  });
+
+  it("keeps unavailable outcome totals and flow metadata out of the Compact tables", () => {
+    const html = render(
+      <ConnectionsScreen initialTraffic={richTraffic} initialUsage={richUsage}
+        initialConnections={{ ...richConnections, summary: undefined, apps: undefined }} />,
+      "compact",
+    );
+    const outcomes = html.match(/<table class="ui-table connections-outcomes">.*?<\/table>/)?.[0];
+    expect(outcomes).toContain("Active now");
+    expect(outcomes).toContain('aria-label="About Direct traffic"');
+    expect(outcomes).not.toContain("Session flows");
+    expect(outcomes).not.toContain("Not reported");
+    expect(html).toContain("This daemon does not report session totals by decision.");
+    expect(html).toContain("Traffic totals and rates");
+    expect(html).toContain("App usage unavailable");
+    expect(html).not.toContain("Update the daemon to see bounded per-app session usage");
+    expect(html).toContain('aria-label="Details for flow ');
+    expect(html).not.toContain('<th scope="col">Source</th>');
+    expect(html).not.toContain('<th scope="col">Ingress</th>');
+    expect(html.indexOf("Monthly usage")).toBeGreaterThan(html.indexOf("Recent closed and blocked flows"));
   });
 
   it("shows empty disconnected states for all sections", () => {
@@ -491,11 +513,13 @@ describe("connections and traffic monitoring", () => {
     const html = renderToStaticMarkup(
       <ThemeProvider>
         <I18nProvider initialLanguage="en" initialDirection="rtl">
-          <ConnectionsScreen
-            initialTraffic={richTraffic}
-            initialConnections={richConnections}
-            initialUsage={richUsage}
-          />
+          <DesktopLayoutProvider initialLayout="detailed">
+            <ConnectionsScreen
+              initialTraffic={richTraffic}
+              initialConnections={richConnections}
+              initialUsage={richUsage}
+            />
+          </DesktopLayoutProvider>
         </I18nProvider>
       </ThemeProvider>,
     );

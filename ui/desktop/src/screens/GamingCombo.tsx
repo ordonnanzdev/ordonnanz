@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import { Icon } from "../components/Icon";
 import { GamingIcon } from "./GamingIcon";
 
 export interface Choice { id: string; name: string }
@@ -66,7 +67,7 @@ export function GamingCombo({label, value, options, onSelect, shortcut, onEdit, 
           if (choice) pick(choice);
         }
       }} />
-    <span aria-hidden="true">▾</span>
+    <span aria-hidden="true"><Icon name="chevronDown" size={16} /></span>
     {query !== null && !matches.length && <small role="status">No match. Clear filters or change your search.</small>}
     {open && <ul id={id + "-list"} role="listbox" aria-label={label}>
       {matches.map((choice, i) => <li key={choice.id} role="option" aria-selected={i === index}

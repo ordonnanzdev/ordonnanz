@@ -191,6 +191,7 @@ pub fn run_up(args: &UpArgs) -> ExitCode {
     let request = UpRequest {
         profile: args.profile.clone(),
         wait: Some(!args.detach),
+        ..UpRequest::default()
     };
     match client.up(&request) {
         Ok(status) => {
@@ -222,6 +223,7 @@ pub fn run_down(args: &DownArgs) -> ExitCode {
     };
     let request = DownRequest {
         force: args.force.then_some(true),
+        reconcile: None,
     };
     match client.down(&request) {
         Ok(status) => {

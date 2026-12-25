@@ -249,7 +249,7 @@ mod tests {
         );
         assert_eq!(collect(unix), BTreeSet::from(["cs2", "steam"]));
         let windows = crate::detected_apps::parse_windows_processes(
-            r#"[{"ProcessId":1,"Name":"Discovery.exe","ExecutablePath":"D:\\THE FINALS\\Discovery.exe"},{"ProcessId":2,"Name":"RainbowSix.exe"},{"ProcessId":3,"Name":"PathOfExileSteam.exe","ExecutablePath":"D:\\Path of Exile 2\\PathOfExileSteam.exe"}]"#,
+            r#"[{"ProcessId":1,"Name":"Discovery.exe","ExecutablePath":"D:\\THE FINALS\\Discovery.exe"},{"ProcessId":2,"Name":"RainbowSix.exe"},{"ProcessId":3,"Name":"PathOfExileSteam.exe","ExecutablePath":"D:\\Path of Exile 2\\PathOfExileSteam.exe"},{"ProcessId":4,"Name":"Discovery-d.exe","ExecutablePath":"C:\\Program Files (x86)\\Steam\\steamapps\\common\\The Finals\\Discovery\\Binaries\\Win64\\Discovery-d.exe"},{"ProcessId":5,"Name":"Discovery-e.exe"}]"#,
         );
         assert_eq!(
             collect(windows),

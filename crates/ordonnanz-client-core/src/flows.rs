@@ -48,9 +48,37 @@ pub(crate) enum ReplyClass {
     Gaming,
     Interactive,
     Playback,
+    /// Detected video or audio streaming playback.
+    Video,
+    /// Detected image or other media responses.
+    Media,
     Upload,
     Download,
     Normal,
+}
+
+/// User-controlled priority for detected traffic types grouped under Other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficPriority {
+    /// Schedule detected bulk downloads ahead of ordinary traffic.
+    pub downloads: bool,
+    /// Give detected downloads the first turns even above prioritized apps.
+    pub downloads_over_apps: bool,
+    /// Schedule detected video and audio streams as playback.
+    pub video: bool,
+    /// Schedule detected image and other media responses ahead of ordinary traffic.
+    pub media: bool,
+}
+
+impl Default for TrafficPriority {
+    fn default() -> Self {
+        Self {
+            downloads: true,
+            downloads_over_apps: false,
+            video: true,
+            media: true,
+        }
+    }
 }
 
 /// Recent directional load. Decay both directions together to avoid a fixed
@@ -110,6 +138,60 @@ pub enum AppFocus {
     Media,
 }
 
+/// User-defined whole-app route preference reported by socket attribution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppRouteHint {
+    /// Keep the configured routing decision.
+    #[default]
+    Inherit,
+    /// Send the flow directly outside the VPN.
+    Direct,
+    /// Force the flow through the configured VPN outbound.
+    Vpn,
+}
+
+/// Resolved application route preference and destination overrides.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppRoutePolicy {
+    /// Whole-app route preference.
+    pub route: AppRouteHint,
+    /// Destination (domain suffix or IP) overrides in evaluation order.
+    pub rules: Vec<(String, AppRouteHint)>,
+}
+
+impl AppRoutePolicy {
+    /// Pick the first matching destination rule, then the whole-app choice.
+    pub fn hint_for(&self, domain: Option<&str>, ip: std::net::IpAddr) -> AppRouteHint {
+        let ip = ip.to_string();
+        for (destination, hint) in &self.rules {
+            if *hint == AppRouteHint::Inherit {
+                continue;
+            }
+            let destination = destination
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if destination.is_empty() {
+                continue;
+            }
+            if destination == ip {
+                return *hint;
+            }
+            if let Some(domain) = domain {
+                let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+                if domain == destination
+                    || domain
+                        .strip_suffix(&destination)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+                {
+                    return *hint;
+                }
+            }
+        }
+        self.route
+    }
+}
+
 /// Shared between the ownership worker and the TUN packet loop.
 #[derive(Default, Debug)]
 pub struct FocusSignal(std::sync::atomic::AtomicU8);
@@ -159,12 +241,14 @@ impl DownloadPace {
 
     /// Retain only the label match, never the hostname.
     pub(crate) fn with_domain(mut self, domain: Option<String>) -> Self {
-        self.download_host = domain.as_deref().is_some_and(|host| {
-            host.split('.').any(|label| {
-                label.eq_ignore_ascii_case("download") || label.eq_ignore_ascii_case("downloads")
-            })
-        });
+        self.download_host = domain.as_deref().is_some_and(crate::traffic::download_host);
         self.media_host = domain.as_deref().is_some_and(crate::traffic::media_host);
+        self
+    }
+
+    /// Mark a flow as a recognized download host independently of the scheduling hint.
+    pub(crate) fn with_download_host(mut self, download: bool) -> Self {
+        self.download_host |= download;
         self
     }
 
@@ -261,14 +345,17 @@ impl DownloadPace {
             return direction;
         }
         let response = self.received <= u64::from(self.response.end);
+        if response && self.response.media {
+            return ReplyClass::Media;
+        }
         if response && !self.response.streaming {
             return ReplyClass::Download;
         }
-        if response
+        if (response && self.response.video)
             || (self.recurring && self.burst_priority())
             || (!self.download_host && self.domain_priority())
         {
-            return ReplyClass::Playback;
+            return ReplyClass::Video;
         }
         // Keep small interactive replies in the protected queue, out of a long file FIFO.
         if self.burst_bytes < 16 * 1024 && direction == ReplyClass::Normal {
@@ -481,6 +568,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn steam_content_hosts_are_downloads_not_playback() {
+        let now = Instant::now();
+        let mut pace = DownloadPace::default().with_domain(Some("cache1.steamcontent.com".into()));
+        pace.record(now, 128 * 1024);
+        assert_eq!(pace.reply_class(now), ReplyClass::Download);
+        assert_eq!(
+            pace.focused_reply(now, AppFocus::Media),
+            ReplyClass::Download
+        );
+        let mut hidden = DownloadPace::default().with_download_host(true);
+        hidden.record(now, 128 * 1024);
+        assert_eq!(
+            hidden.focused_reply(now, AppFocus::Responsive),
+            ReplyClass::Download
+        );
+    }
+
+    #[test]
+    fn app_route_policy_prefers_matching_destination_rules() {
+        let policy = AppRoutePolicy {
+            route: AppRouteHint::Vpn,
+            rules: vec![
+                ("direct.example".into(), AppRouteHint::Direct),
+                ("203.0.113.9".into(), AppRouteHint::Direct),
+            ],
+        };
+        let ip = "203.0.113.10".parse().unwrap();
+        assert_eq!(
+            policy.hint_for(Some("api.direct.example"), ip),
+            AppRouteHint::Direct
+        );
+        assert_eq!(
+            policy.hint_for(Some("direct.example"), ip),
+            AppRouteHint::Direct
+        );
+        assert_eq!(
+            policy.hint_for(Some("other.example"), ip),
+            AppRouteHint::Vpn
+        );
+        assert_eq!(
+            policy.hint_for(None, "203.0.113.9".parse().unwrap()),
+            AppRouteHint::Direct
+        );
+        assert_eq!(
+            AppRoutePolicy::default().hint_for(Some("example"), ip),
+            AppRouteHint::Inherit
+        );
+    }
+
+    #[test]
     fn direction_follows_recent_transfers_and_expires() {
         let start = Instant::now();
         let mut pace = DownloadPace::default();
@@ -534,15 +671,25 @@ mod tests {
             (
                 "media.example",
                 "Content-Type: video/mp4",
-                ReplyClass::Playback,
+                ReplyClass::Video,
             ),
             (
                 "media.example",
                 "Content-Type: video/mp4\r\nContent-Disposition: attachment",
                 ReplyClass::Download,
             ),
+            (
+                "media.example",
+                "Content-Type: audio/webm",
+                ReplyClass::Media,
+            ),
+            (
+                "media.example",
+                "Content-Type: image/webp",
+                ReplyClass::Media,
+            ),
             ("download.example", "", ReplyClass::Download),
-            ("video.example", "", ReplyClass::Playback),
+            ("video.example", "", ReplyClass::Video),
         ] {
             let mut pace = DownloadPace::default().with_domain(Some(domain.into()));
             let mut hint = crate::traffic::ResponseHint::default();

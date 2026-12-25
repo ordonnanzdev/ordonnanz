@@ -67,6 +67,51 @@ fn confirm_quit(app: AppHandle, state: tauri::State<'_, QuitTip>) {
     app.exit(0);
 }
 
+#[tauri::command]
+async fn open_documentation(window: tauri::WebviewWindow) -> Result<(), &'static str> {
+    const DOCS_URL: &str = "https://ordonnanzdev.github.io/docs";
+    const OPEN_FAILED: &str = "Could not open documentation in the default browser.";
+    if window.label() != "main" {
+        return Err(OPEN_FAILED);
+    }
+
+    tauri::async_runtime::spawn_blocking(|| {
+        use std::process::{Command, Stdio};
+
+        #[cfg(target_os = "macos")]
+        let mut browser = Command::new("/usr/bin/open");
+        #[cfg(target_os = "linux")]
+        let mut browser = Command::new("xdg-open");
+        #[cfg(target_os = "windows")]
+        let mut browser = {
+            use std::os::windows::process::CommandExt as _;
+            use std::path::PathBuf;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+            let system_root = std::env::var_os("SystemRoot").ok_or(OPEN_FAILED)?;
+            let mut command =
+                Command::new(PathBuf::from(system_root).join("System32/rundll32.exe"));
+            command
+                .arg("url.dll,FileProtocolHandler")
+                .creation_flags(CREATE_NO_WINDOW.0);
+            command
+        };
+
+        browser
+            .arg(DOCS_URL)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+            .filter(std::process::ExitStatus::success)
+            .map(|_| ())
+            .ok_or(OPEN_FAILED)
+    })
+    .await
+    .map_err(|_| OPEN_FAILED)?
+}
+
 fn request_quit_tip(app: &AppHandle) -> bool {
     if !app.state::<QuitTip>().ready.load(Ordering::SeqCst) {
         return false;
@@ -527,10 +572,17 @@ fn main() {
             let _ = pid;
         }
     }
-    #[cfg(target_os = "windows")]
     supervisor.spawn_startup_watchdog();
+    supervisor.spawn_core_orphan_cleanup();
     let alerts = notifications::Alerts::default();
-    supervisor.auto_reconnect_after_reopen(alerts.clone());
+    let reconnect_supervisor = supervisor.clone();
+    let reconnect_alerts = alerts.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("ordonnanz-auto-reconnect-prepare".to_string())
+        .spawn(move || reconnect_supervisor.auto_reconnect_after_reopen(reconnect_alerts))
+    {
+        eprintln!("ordonnanz-desktop: auto-reconnect prepare worker failed: {error}");
+    }
     #[cfg(target_os = "macos")]
     std::thread::spawn(crate::macos_tun::request_local_network_permission);
     let startup_window =
@@ -538,7 +590,7 @@ fn main() {
             .settings()
             .ok()
             .map(|response| response.settings.window);
-    let bridge = DesktopBridge::from_env();
+    let bridge = DesktopBridge::from_env().with_supervisor(supervisor.clone());
     #[cfg(target_os = "macos")]
     let surface_bridge = bridge.clone();
     let mut context = tauri::generate_context!();
@@ -568,6 +620,7 @@ fn main() {
             bridge::daemon_up,
             bridge::daemon_down,
             bridge::daemon_recover,
+            bridge::daemon_recovery,
             bridge::daemon_apply,
             bridge::daemon_profiles,
             bridge::daemon_resolve_route,
@@ -582,6 +635,7 @@ fn main() {
             previous_mac_version,
             register_quit_tip,
             confirm_quit,
+            open_documentation,
             hide_to_tray,
             validate_deep_link,
             take_pending_deep_link,
@@ -688,7 +742,15 @@ fn main() {
     #[cfg(target_os = "macos")]
     native_surfaces::request_reload();
     #[cfg(target_os = "macos")]
-    let _ = macos_surfaces_agent::ensure_installed();
+    if let Err(error) = std::thread::Builder::new()
+        .name("ordonnanz-surfaces-agent".to_string())
+        .spawn(|| {
+            let _ = macos_surfaces_agent::ensure_installed();
+        })
+    {
+        eprintln!("ordonnanz-desktop: surfaces agent worker failed: {error}");
+        let _ = macos_surfaces_agent::ensure_installed();
+    }
     app.run(move |handle, event| {
         #[cfg(target_os = "macos")]
         if matches!(&event, tauri::RunEvent::Reopen { .. }) {

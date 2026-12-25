@@ -280,6 +280,11 @@ describe("desktop core screen", () => {
     expect(html).toContain("Reconnect automatically");
     expect(html).toContain("The core (ordonnanzd) is a separate background process");
     expect(html).toContain('aria-label="Core sections"');
-    expect(html).toMatch(/<button[^>]*role="tab"[^>]*aria-selected="true"[^>]*>Install &amp; PATH<\/button>/);
+    expect(html).toContain('aria-orientation="vertical"');
+    expect(html).toContain('aria-label="Core sections selector"');
+    expect(html).toContain('label="Runtime"');
+    expect(html).toContain('label="Defaults"');
+    expect(html).toContain('label="System"');
+    expect(html).toMatch(/<button[^>]*role="tab"[^>]*aria-selected="true"[^>]*>.*Install &amp; PATH<\/button>/);
   });
 });

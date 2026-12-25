@@ -73,6 +73,8 @@ pub struct Rule {
     pub domain_suffixes: Vec<String>,
     /// Substrings that must appear in the hostname.
     pub domain_keywords: Vec<String>,
+    /// Regular expressions matched against the hostname.
+    pub domain_regexes: Vec<String>,
     /// Destination CIDRs.
     pub cidrs: Vec<String>,
     /// Geosite tags resolved through a catalog.
@@ -117,6 +119,13 @@ impl Rule {
         self
     }
 
+    /// Add domain regular expressions.
+    #[must_use]
+    pub fn with_domain_regexes(mut self, regexes: &[&str]) -> Self {
+        self.domain_regexes = regexes.iter().map(|value| value.to_string()).collect();
+        self
+    }
+
     /// Add CIDRs.
     #[must_use]
     pub fn with_cidrs(mut self, cidrs: &[&str]) -> Self {
@@ -156,6 +165,7 @@ impl Rule {
         !self.domains.is_empty()
             || !self.domain_suffixes.is_empty()
             || !self.domain_keywords.is_empty()
+            || !self.domain_regexes.is_empty()
             || !self.geosites.is_empty()
             || !self.geoips.is_empty()
             || !self.cidrs.is_empty()
@@ -259,6 +269,19 @@ pub struct Decision {
     pub stage: Stage,
 }
 
+/// Validate hostname regular expressions with the router's compile limits.
+///
+/// # Errors
+///
+/// Returns the regex compiler message when an expression is invalid or oversized.
+pub fn validate_domain_regexes(patterns: &[String]) -> Result<(), String> {
+    regex::RegexSetBuilder::new(patterns.iter().map(String::as_str))
+        .size_limit(8 * 1024 * 1024)
+        .build()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Why a rule could not be compiled.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RouteError {
@@ -268,6 +291,14 @@ pub enum RouteError {
     /// A CIDR did not parse.
     #[error("rule {rule} has an invalid CIDR `{value}`")]
     InvalidCidr {
+        /// Rule index.
+        rule: usize,
+        /// The value as written.
+        value: String,
+    },
+    /// A domain regular expression did not compile.
+    #[error("rule {rule} has an invalid domain regular expression `{value}`")]
+    InvalidDomainRegex {
         /// Rule index.
         rule: usize,
         /// The value as written.
@@ -390,6 +421,16 @@ impl Router {
                     keyword_rules.push(index);
                 }
             }
+            if !rule.domain_regexes.is_empty() {
+                let expressions = regex::RegexSetBuilder::new(&rule.domain_regexes)
+                    .size_limit(8 * 1024 * 1024)
+                    .build()
+                    .map_err(|_| RouteError::InvalidDomainRegex {
+                        rule: index,
+                        value: rule.domain_regexes.join(", "),
+                    })?;
+                patterns.push((index, expressions));
+            }
 
             compiled.push(CompiledRule {
                 rule: rule.clone(),
@@ -444,6 +485,11 @@ impl Router {
 
     pub(crate) fn set_generation(&mut self, generation: u64) {
         self.generation = generation;
+    }
+
+    /// The configured final outbound for unmatched flows.
+    pub fn final_outbound(&self) -> &str {
+        &self.final_outbound
     }
 
     /// The number of rules.
@@ -877,6 +923,25 @@ mod tests {
         let address = Query::ip("203.0.113.9".parse().expect("fixture"), 443, Network::Tcp);
         assert_eq!(router.decide(&address).outbound, "direct");
         assert_eq!(router.decide(&address).stage, Stage::Ip);
+    }
+
+    #[test]
+    fn domain_regexes_match_and_invalid_patterns_are_refused() {
+        let router = Router::compile(
+            &[Rule::new("direct").with_domain_regexes(&["^[a-z][a-z0-9_-]*$"])],
+            "proxy",
+        )
+        .expect("compiles");
+        assert_eq!(router.decide(&tcp("router")).outbound, "direct");
+        assert_eq!(router.decide(&tcp("nas-1")).outbound, "direct");
+        assert_eq!(router.decide(&tcp("example.com")).outbound, "proxy");
+        assert!(matches!(
+            Router::compile(
+                &[Rule::new("direct").with_domain_regexes(&["[broken"])],
+                "proxy"
+            ),
+            Err(RouteError::InvalidDomainRegex { rule: 0, .. })
+        ));
     }
 
     #[test]

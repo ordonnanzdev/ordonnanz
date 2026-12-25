@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { desktopBuild, desktopVersion } from "../buildInfo";
 import { saveLogExport } from "../bridge/client";
-import { Button, Dialog, DialogActions, ErrorBanner, TextAreaField } from "../components/ui";
+import { ContextHelp, Button, Dialog, DialogActions, ErrorBanner, TextAreaField } from "../components/ui";
 import { networkApi, settingsApi, statusApi } from "../daemonApi";
 import { notify } from "../notifications";
 import { currentPlatform } from "../platform";
 import { logSourceLabels, serializeDiagnostics } from "./logExport";
 import { describeFailure } from "./SettingsScreen";
+import { useDesktopLayout } from "../desktopLayout";
 
 const sections = {
   ...logSourceLabels,
@@ -16,6 +17,8 @@ const sections = {
 type Section = keyof typeof sections;
 
 export function DiagnosticsExportDialog({ onClose }: { onClose: () => void }) {
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const [include, setInclude] = useState<Record<Section, boolean>>({
     logs: true, routing: true, events: true, details: true,
   });
@@ -136,9 +139,14 @@ export function DiagnosticsExportDialog({ onClose }: { onClose: () => void }) {
           ? <Button variant="primary" loading={operation === "save"} onClick={() => void save()}>Save report</Button>
           : <Button variant="primary" loading={operation === "preview"} disabled={!Object.values(include).some(Boolean)}
             onClick={() => void prepare()}>Preview report</Button>} />}>
-      <p>Choose what to include and review the exact JSON before saving a local copy in Downloads.</p>
+      {!compact && <p>Choose what to include and review the exact JSON before saving a local copy in Downloads.</p>}
       <fieldset className="diagnostics-export__sections" disabled={Boolean(operation)}>
-        <legend>Include in report</legend>
+        <legend><span className="ui-help-row">
+          Include in report
+          <ContextHelp label="Include in report">
+            <p>Preview the JSON before saving a local copy. Logs may contain profile names, timestamps, domains and IP addresses. Network details may include interface names, gateways and DNS addresses.</p>
+          </ContextHelp>
+        </span></legend>
         {(Object.keys(sections) as Section[]).map((section) => (
           <label key={section}>
             <input type="checkbox" checked={include[section]} onChange={(event) => {
@@ -151,11 +159,11 @@ export function DiagnosticsExportDialog({ onClose }: { onClose: () => void }) {
           </label>
         ))}
       </fieldset>
-      <p className="ui-field__hint">
+      {compact ? <p className="ui-field__hint">Review the report for private data before sharing.</p> : <p className="ui-field__hint">
         Logs can contain profile names, timestamps, domains and IP addresses. Network details add
         connection and DNS status, interface names, default gateways and DNS server addresses.
         Review the report before sharing. Saving writes only to this computer.
-      </p>
+      </p>}
       {error && <ErrorBanner message={error} />}
       {unavailable.length > 0 && <p role="status">Unavailable sources: {unavailable.join(", ")}.</p>}
       {content && <TextAreaField label="Report preview" ltr readOnly value={content}

@@ -1,5 +1,6 @@
 import { useRef, useState, type ReactNode } from "react";
 import type { ProfileView } from "../bridge/types";
+import { Icon } from "../components/Icon";
 import { Button, Dialog, DialogActions } from "../components/ui";
 
 const labels = {
@@ -48,9 +49,9 @@ export function ProfilesTable({ profiles, columns, saving, onColumns, onTestDeta
           onClick={() => setShowOptions(true)}>Columns</Button>
       </div>
       <Dialog open={showOptions} title="Table columns" onClose={closeOptions}
+        guidance="Drag column headers or use the arrow buttons to change their order. Profile and Group are always visible."
         footer={<DialogActions actions={<Button variant="primary" onClick={closeOptions}>Done</Button>} />}>
         <div className="profiles-column-options">
-          <p className="ui-field__hint">Drag column headers or use the arrow buttons to change their order. Profile and Group are always visible.</p>
           {(Object.keys(labels) as ProfileColumn[]).map((column) => {
             const visible = columns.includes(column);
             return (
@@ -61,8 +62,8 @@ export function ProfilesTable({ profiles, columns, saving, onColumns, onTestDeta
                   {labels[column]}
                 </label>
                 {visible && <>
-                  <Button size="sm" disabled={saving || columns[0] === column} onClick={() => move(column, -1)} aria-label={`Move ${labels[column]} left`}>←</Button>
-                  <Button size="sm" disabled={saving || columns.at(-1) === column} onClick={() => move(column, 1)} aria-label={`Move ${labels[column]} right`}>→</Button>
+                  <Button size="sm" icon={<Icon name="arrowLeft" size={15} />} disabled={saving || columns[0] === column} onClick={() => move(column, -1)} aria-label={`Move ${labels[column]} left`} />
+                  <Button size="sm" icon={<Icon name="arrowRight" size={15} />} disabled={saving || columns.at(-1) === column} onClick={() => move(column, 1)} aria-label={`Move ${labels[column]} right`} />
                 </>}
               </div>
             );
@@ -76,6 +77,9 @@ export function ProfilesTable({ profiles, columns, saving, onColumns, onTestDeta
           <thead onContextMenu={(event) => { event.preventDefault(); setShowOptions(true); }}>
             <tr>{columns.map((column) => (
               <th scope="col" key={column} draggable={!saving}
+                className={column === "actions" ? "ui-cell-actions" : undefined}
+                data-align={column === "traffic" ? "end" : undefined}
+                data-column={column}
                 onDragStart={(event) => { dragged.current = column; event.dataTransfer.setData("text/plain", column); }}
                 onDragOver={(event) => { if (!saving && dragged.current) event.preventDefault(); }}
                 onDragEnd={() => { dragged.current = null; }}
@@ -89,7 +93,14 @@ export function ProfilesTable({ profiles, columns, saving, onColumns, onTestDeta
           </thead>
           <tbody>{profiles.map((profile) => (
             <tr key={profile.name}>
-              {columns.map((column) => <td key={column}>{cell(profile, column)}</td>)}
+              {columns.map((column) => (
+                <td key={column}
+                  className={column === "actions" ? "ui-cell-actions" : undefined}
+                  data-align={column === "traffic" ? "end" : undefined}
+                  data-column={column}>
+                  {cell(profile, column)}
+                </td>
+              ))}
             </tr>
           ))}</tbody>
         </table>

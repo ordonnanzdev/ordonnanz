@@ -1810,6 +1810,7 @@ pub struct WindowsPlatform<R = SystemRunner> {
     saved_firewall_profiles: Option<Vec<(String, String)>>,
     tunnel_address: Option<String>,
     bypass_prefixes: Vec<String>,
+    private_direct: bool,
     profile_switch_paused: bool,
     strict_route: bool,
     wfp: Box<dyn WfpBackend>,
@@ -1851,6 +1852,7 @@ impl<R: CommandRunner> WindowsPlatform<R> {
             saved_firewall_profiles: None,
             tunnel_address: None,
             bypass_prefixes: Vec::new(),
+            private_direct: false,
             profile_switch_paused: false,
             strict_route: false,
             wfp,
@@ -1940,6 +1942,46 @@ impl<R: CommandRunner> WindowsPlatform<R> {
             .runner
             .run("powershell", &args, None)
             .map_err(|error| PlatformError::Refused(format!("powershell: {error}")))?;
+        Ok(())
+    }
+
+    fn run_scripts(&self, scripts: Vec<String>) -> Result<(), PlatformError> {
+        let mut parts = Vec::new();
+        for script in scripts {
+            let body = script_body(&script);
+            if !body.is_empty() {
+                parts.push(body);
+            }
+        }
+        if parts.is_empty() {
+            return Ok(());
+        }
+        parts.push("exit 0".to_string());
+        self.run_script(Ok(parts.join("; ")))
+    }
+
+    /// Remove every permit route in one PowerShell invocation and release WFP permits.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when the permit-route cleanup or WFP update fails.
+    pub fn remove_all_permits(&mut self) -> Result<(), PlatformError> {
+        let servers = self.state.permits.clone();
+        let mut scripts = Vec::new();
+        for server in &servers {
+            if !server.ip().is_loopback() {
+                scripts.push(
+                    self.permit_route_script("delete", *server)
+                        .map_err(|error| PlatformError::Refused(error.to_string()))?,
+                );
+            }
+        }
+        self.run_scripts(scripts)?;
+        self.wfp
+            .replace_permits(&[])
+            .map_err(|error| PlatformError::Refused(format!("WFP clear permits: {error}")))?;
+        self.state.permits.clear();
+        self.state.transport_protected = false;
         Ok(())
     }
 
@@ -2104,11 +2146,20 @@ impl<R: CommandRunner> WindowsPlatform<R> {
 
     /// Replace the optional OS bypass prefixes routed outside the tunnel.
     ///
+    /// When `private_direct` is enabled, built-in private network ranges are added to the WFP
+    /// permit set without installing physical routes. On-link LAN traffic already leaves the
+    /// physical interface, so this lets the system route it directly instead of dropping it at
+    /// the fail-closed guard; other private destinations keep flowing through the router.
+    ///
     /// # Errors
     ///
     /// Returns a refusal when a prefix is invalid, no physical interface is known or a route
     /// or WFP permit update fails; previous bypass routes are restored on failure.
-    pub fn apply_bypass_prefixes(&mut self, prefixes: &[String]) -> Result<(), PlatformError> {
+    pub fn apply_bypass_prefixes(
+        &mut self,
+        prefixes: &[String],
+        private_direct: bool,
+    ) -> Result<(), PlatformError> {
         if prefixes.len() > 128 {
             return Err(PlatformError::Refused(
                 "at most 128 Windows bypass prefixes are allowed".to_string(),
@@ -2122,6 +2173,7 @@ impl<R: CommandRunner> WindowsPlatform<R> {
             }
         }
         let previous = self.bypass_prefixes.clone();
+        let previous_wfp = effective_bypass_prefixes(&previous, self.private_direct);
         for prefix in &previous {
             let script = self.bypass_route_script("delete", prefix)?;
             self.run_script(Ok(script))?;
@@ -2146,7 +2198,8 @@ impl<R: CommandRunner> WindowsPlatform<R> {
             added.push(prefix.to_string());
         }
         if self.wfp.is_active() {
-            if let Err(error) = self.wfp.replace_bypass_prefixes(&normalized) {
+            let next_wfp = effective_bypass_prefixes(&normalized, private_direct);
+            if let Err(error) = self.wfp.replace_bypass_prefixes(&next_wfp) {
                 for added_prefix in added.iter().rev() {
                     if let Ok(rollback) = self.bypass_route_script("delete", added_prefix) {
                         let _ = self.run_script(Ok(rollback));
@@ -2157,13 +2210,14 @@ impl<R: CommandRunner> WindowsPlatform<R> {
                         let _ = self.run_script(Ok(restore));
                     }
                 }
-                let _ = self.wfp.replace_bypass_prefixes(&previous);
+                let _ = self.wfp.replace_bypass_prefixes(&previous_wfp);
                 return Err(PlatformError::Refused(format!(
                     "WFP bypass prefixes: {error}"
                 )));
             }
         }
         self.bypass_prefixes = normalized;
+        self.private_direct = private_direct;
         Ok(())
     }
 
@@ -2231,8 +2285,9 @@ impl<R: CommandRunner> WindowsPlatform<R> {
     ///
     /// Returns an error if WFP cannot replace the old tunnel filters atomically.
     pub fn hold_disconnected_guard(&mut self) -> Result<(), PlatformError> {
+        let wfp_prefixes = effective_bypass_prefixes(&self.bypass_prefixes, self.private_direct);
         self.wfp
-            .retain_idle_guard(&self.state.permits, &self.bypass_prefixes)
+            .retain_idle_guard(&self.state.permits, &wfp_prefixes)
             .map_err(|error| PlatformError::Refused(format!("WFP disconnected guard: {error}")))?;
         // Route cleanup still needs the old destinations, but must never re-add their permits.
         self.profile_switch_paused = true;
@@ -2281,26 +2336,29 @@ impl<R: CommandRunner> Platform for WindowsPlatform<R> {
             ));
         }
         let mut routed = Vec::new();
+        let mut scripts = Vec::new();
         if plan.families.contains(&Family::V4) {
-            for script in split_default_route_scripts("add", Family::V4, &alias)
-                .map_err(|error| PlatformError::Refused(error.to_string()))?
-            {
-                self.run_script(Ok(script))?;
-            }
+            scripts.extend(
+                split_default_route_scripts("add", Family::V4, &alias)
+                    .map_err(|error| PlatformError::Refused(error.to_string()))?,
+            );
             routed.push(Family::V4);
         }
         if plan.ipv6 == Ipv6Policy::Tunnel {
-            for script in split_default_route_scripts("add", Family::V6, &alias)
-                .map_err(|error| PlatformError::Refused(error.to_string()))?
-            {
-                self.run_script(Ok(script))?;
-            }
+            scripts.extend(
+                split_default_route_scripts("add", Family::V6, &alias)
+                    .map_err(|error| PlatformError::Refused(error.to_string()))?,
+            );
             routed.push(Family::V6);
         } else if plan.ipv6 == Ipv6Policy::Block {
-            self.run_script(blackhole_route_script("add"))?;
-            if !self.state.blocked_families.contains(&Family::V6) {
-                self.state.blocked_families.push(Family::V6);
-            }
+            scripts.push(
+                blackhole_route_script("add")
+                    .map_err(|error| PlatformError::Refused(error.to_string()))?,
+            );
+        }
+        self.run_scripts(scripts)?;
+        if plan.ipv6 == Ipv6Policy::Block && !self.state.blocked_families.contains(&Family::V6) {
+            self.state.blocked_families.push(Family::V6);
         }
         self.state.routed_families = routed;
         self.state.ipv6 = plan.ipv6;
@@ -2356,34 +2414,38 @@ impl<R: CommandRunner> Platform for WindowsPlatform<R> {
 
     fn remove_routes(&mut self) -> Result<(), PlatformError> {
         let alias = self.interface()?;
+        let mut scripts = Vec::new();
         for prefix in self.bypass_prefixes.clone() {
-            let script = self.bypass_route_script("delete", &prefix)?;
-            self.run_script(Ok(script))?;
+            scripts.push(self.bypass_route_script("delete", &prefix)?);
         }
-        if !self.bypass_prefixes.is_empty() {
+        for family in self.state.routed_families.clone() {
+            scripts.extend(
+                split_default_route_scripts("delete", family, &alias)
+                    .map_err(|error| PlatformError::Refused(error.to_string()))?,
+            );
+        }
+        if self.state.blocked_families.contains(&Family::V6) {
+            scripts.push(
+                blackhole_route_script("delete")
+                    .map_err(|error| PlatformError::Refused(error.to_string()))?,
+            );
+        }
+        if !self.state.dns_capture.is_empty() {
+            scripts.push(dns_capture_script(&[]));
+        }
+        self.run_scripts(scripts)?;
+        if !self.bypass_prefixes.is_empty() || self.private_direct {
             self.bypass_prefixes.clear();
+            self.private_direct = false;
             if self.wfp.is_active() {
                 self.wfp.replace_bypass_prefixes(&[]).map_err(|error| {
                     PlatformError::Refused(format!("WFP bypass clear: {error}"))
                 })?;
             }
         }
-        for family in self.state.routed_families.clone() {
-            for script in split_default_route_scripts("delete", family, &alias)
-                .map_err(|error| PlatformError::Refused(error.to_string()))?
-            {
-                self.run_script(Ok(script))?;
-            }
-        }
-        if self.state.blocked_families.contains(&Family::V6) {
-            self.run_script(blackhole_route_script("delete"))?;
-            self.state.blocked_families.clear();
-        }
-        if !self.state.dns_capture.is_empty() {
-            self.run_script(Ok(dns_capture_script(&[])))?;
-            self.state.dns_capture.clear();
-            self.state.resolver = None;
-        }
+        self.state.blocked_families.clear();
+        self.state.dns_capture.clear();
+        self.state.resolver = None;
         self.state.routed_families.clear();
         Ok(())
     }
@@ -2414,6 +2476,18 @@ impl<R: CommandRunner> Platform for WindowsPlatform<R> {
     fn state(&self) -> &PlatformState {
         &self.state
     }
+}
+
+fn effective_bypass_prefixes(prefixes: &[String], private_direct: bool) -> Vec<String> {
+    let mut effective = prefixes.to_vec();
+    if private_direct {
+        for prefix in crate::PRIVATE_NETWORK_CIDRS {
+            if !effective.iter().any(|existing| existing == prefix) {
+                effective.push(prefix.to_string());
+            }
+        }
+    }
+    effective
 }
 
 fn script_body(script: &str) -> String {
@@ -2504,11 +2578,6 @@ pub fn reconcile_windows_recovery_with_wfp<R: CommandRunner>(
                 parts.push(script_body(&script));
             }
         }
-        if state.ipv6_blocked {
-            let script = blackhole_route_script("delete")
-                .map_err(|error| PlatformError::Refused(error.to_string()))?;
-            parts.push(script_body(&script));
-        }
         if let Some(address) = &state.address {
             let script = address_script("delete", adapter, address)
                 .map_err(|error| PlatformError::Refused(error.to_string()))?;
@@ -2533,10 +2602,28 @@ pub fn reconcile_windows_recovery_with_wfp<R: CommandRunner>(
             ));
         }
     }
+    let blackhole = blackhole_route_script("delete")
+        .map_err(|error| PlatformError::Refused(error.to_string()))?;
+    parts.push(script_body(&blackhole));
+    parts.push(
+        "$ErrorActionPreference='SilentlyContinue'; Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'ordonnanz' -or $_.Comment -eq 'ordonnanz-split' -or ($_.Namespace -contains '.' -and $_.NameServers -contains '127.0.0.1') } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue".to_string(),
+    );
     parts.push(script_body(&dns_capture_script(&[])));
     let split_clear =
         split_dns_script(&[]).map_err(|error| PlatformError::Refused(error.to_string()))?;
     parts.push(script_body(&split_clear));
+    parts.push(
+        "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.ServerAddresses -contains '127.0.0.1' } | ForEach-Object { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ResetServerAddresses -ErrorAction SilentlyContinue }".to_string(),
+    );
+    parts.push(
+        "& (Join-Path $env:SystemRoot 'System32\\ipconfig.exe') /flushdns | Out-Null".to_string(),
+    );
+    parts.push(
+        "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'ordnzt*' -or $_.Name -like 'ordonnanz*' } | ForEach-Object { $alias = $_.Name; Get-NetRoute -InterfaceAlias $alias -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue; Disable-NetAdapter -Name $alias -Confirm:$false -ErrorAction SilentlyContinue }".to_string(),
+    );
+    parts.push(
+        "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { ($_.Name -like 'ordnzt*' -or $_.Name -like 'ordonnanz*') -and $_.InterfaceDescription -match 'Wintun|Ordonnanz' } | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue".to_string(),
+    );
     if let Some(adapter) = &state.adapter_alias {
         let alias =
             validated_alias(adapter).map_err(|error| PlatformError::Refused(error.to_string()))?;
@@ -2551,6 +2638,35 @@ pub fn reconcile_windows_recovery_with_wfp<R: CommandRunner>(
         .run("powershell", &args, None)
         .map_err(|error| PlatformError::Refused(format!("powershell: {error}")))?;
     Ok(())
+}
+
+/// Reconcile stale Ordonnanz-owned Windows state when no recovery journal is available.
+///
+/// # Errors
+///
+/// Returns a refusal when the WFP guard cleanup or recovery script cannot run.
+pub fn reconcile_windows_orphaned_state<R: CommandRunner>(runner: &R) -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    let mut wfp = NativeWfpBackend::new();
+    #[cfg(not(target_os = "windows"))]
+    let mut wfp = UnavailableWfpBackend;
+    reconcile_windows_orphaned_state_with_wfp(runner, &mut wfp)
+}
+
+/// Reconcile stale Ordonnanz-owned Windows state without a journal using injected backends.
+///
+/// # Errors
+///
+/// Returns a refusal when the WFP guard cleanup or recovery script cannot run.
+pub fn reconcile_windows_orphaned_state_with_wfp<R: CommandRunner>(
+    runner: &R,
+    wfp: &mut dyn WfpBackend,
+) -> Result<(), PlatformError> {
+    wfp.remove_guard()
+        .map_err(|error| PlatformError::Refused(format!("WFP orphaned recovery: {error}")))?;
+    let mut state = WindowsRecoveryState::empty();
+    state.firewall_guard = true;
+    reconcile_windows_recovery_with_wfp(runner, wfp, &state)
 }
 
 #[cfg(test)]
@@ -2904,17 +3020,17 @@ mod tests {
         );
 
         let recorded = calls.lock().expect("lock");
-        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded.len(), 3);
         assert!(recorded.iter().all(|call| call.program == "powershell"));
         let scripts: Vec<&str> = recorded
             .iter()
             .map(|call| call.args.last().expect("script").as_str())
             .collect();
         assert!(scripts[0].contains("New-NetRoute -DestinationPrefix '0.0.0.0/1'"));
-        assert!(scripts[1].contains("New-NetRoute -DestinationPrefix '128.0.0.0/1'"));
-        assert!(scripts[2].contains("-InterfaceIndex 1"));
-        assert!(scripts[3].contains("Add-DnsClientNrptRule"));
-        assert!(scripts[4].contains("-DestinationPrefix '203.0.113.9/32'"));
+        assert!(scripts[0].contains("New-NetRoute -DestinationPrefix '128.0.0.0/1'"));
+        assert!(scripts[0].contains("-InterfaceIndex 1"));
+        assert!(scripts[1].contains("Add-DnsClientNrptRule"));
+        assert!(scripts[2].contains("-DestinationPrefix '203.0.113.9/32'"));
         for script in &scripts {
             assert!(!script.contains("Set-NetFirewallProfile"));
             assert!(!script.contains("New-NetFirewallRule"));
@@ -2952,16 +3068,16 @@ mod tests {
             vec!["permits:".to_string()]
         );
         let recorded = calls.lock().expect("lock");
-        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded.len(), 2);
         let scripts: Vec<&str> = recorded
             .iter()
             .map(|call| call.args.last().expect("script").as_str())
             .collect();
         assert!(scripts[0].contains("Get-NetRoute -DestinationPrefix '0.0.0.0/1'"));
-        assert!(scripts[1].contains("Get-NetRoute -DestinationPrefix '128.0.0.0/1'"));
-        assert!(scripts[2].contains("Get-NetRoute -DestinationPrefix '::/0'"));
-        assert!(scripts[3].contains("Remove-DnsClientNrptRule"));
-        assert!(scripts[4].contains("Get-NetRoute -DestinationPrefix '203.0.113.9/32'"));
+        assert!(scripts[0].contains("Get-NetRoute -DestinationPrefix '128.0.0.0/1'"));
+        assert!(scripts[0].contains("Get-NetRoute -DestinationPrefix '::/0'"));
+        assert!(scripts[0].contains("Remove-DnsClientNrptRule"));
+        assert!(scripts[1].contains("Get-NetRoute -DestinationPrefix '203.0.113.9/32'"));
         for script in &scripts {
             assert!(!script.contains("Set-NetFirewallProfile"));
             assert!(!script.contains("New-NetFirewallRule"));
@@ -2974,6 +3090,39 @@ mod tests {
         assert!(!platform.state().drop_rule);
         assert!(!platform.wfp_guard_active());
         assert_eq!(*wfp_calls.lock().expect("wfp"), vec!["release".to_string()]);
+    }
+
+    #[test]
+    fn remove_all_permits_batches_route_cleanup_into_one_script() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let wfp_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut platform = WindowsPlatform::with_runner_and_wfp(
+            RecordingRunner {
+                calls: Arc::clone(&calls),
+            },
+            Box::new(RecordingWfp::new(Arc::clone(&wfp_calls))),
+        );
+        platform.set_physical_interface("Ethernet");
+        let first = SocketAddr::from(([203, 0, 113, 9], 443));
+        let second = SocketAddr::from(([198, 51, 100, 10], 8443));
+        platform.install_permit(first).expect("first permit");
+        platform.install_permit(second).expect("second permit");
+        assert_eq!(platform.state().permits, vec![first, second]);
+        calls.lock().expect("lock").clear();
+        wfp_calls.lock().expect("wfp").clear();
+
+        platform.remove_all_permits().expect("remove permits");
+
+        let recorded = calls.lock().expect("lock");
+        assert_eq!(recorded.len(), 1);
+        let script = recorded[0].args.last().expect("script");
+        assert!(script.contains("DestinationPrefix '203.0.113.9/32'"));
+        assert!(script.contains("DestinationPrefix '198.51.100.10/32'"));
+        assert!(platform.state().permits.is_empty());
+        assert_eq!(
+            *wfp_calls.lock().expect("wfp"),
+            vec!["permits:".to_string()]
+        );
     }
 
     #[test]
@@ -3355,7 +3504,10 @@ mod tests {
         }
 
         platform
-            .apply_bypass_prefixes(&["192.168.0.0/16".to_string(), "fd00::/8".to_string()])
+            .apply_bypass_prefixes(
+                &["192.168.0.0/16".to_string(), "fd00::/8".to_string()],
+                false,
+            )
             .expect("bypass prefixes");
         assert_eq!(
             platform.recovery_state().bypass_prefixes,
@@ -3385,7 +3537,7 @@ mod tests {
         );
         assert!(
             platform
-                .apply_bypass_prefixes(&["0.0.0.0/0".to_string()])
+                .apply_bypass_prefixes(&["0.0.0.0/0".to_string()], false)
                 .is_err()
         );
 
@@ -3419,6 +3571,112 @@ mod tests {
         let mut nat64 = plan.clone();
         nat64.ipv6 = Ipv6Policy::Nat64;
         assert!(platform.apply_routes(&nat64).is_err());
+    }
+
+    #[test]
+    fn platform_private_direct_permits_private_networks_without_os_bypass_routes() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = RecordingRunner {
+            calls: Arc::clone(&calls),
+        };
+        let wfp_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut platform = WindowsPlatform::with_runner_and_wfp(
+            runner,
+            Box::new(RecordingWfp::new(Arc::clone(&wfp_calls))),
+        );
+        platform.set_interface("ordnzt0");
+        platform.set_physical_interface("Ethernet");
+        platform.set_physical_gateways(
+            Some(IpAddr::from([10, 211, 55, 1])),
+            Some("fe80::1".parse().expect("v6 gateway")),
+        );
+        platform.install_drop_rule().expect("guard");
+        calls.lock().expect("lock").clear();
+        wfp_calls.lock().expect("wfp").clear();
+
+        platform
+            .apply_bypass_prefixes(&[], true)
+            .expect("automatic private direct");
+        {
+            let recorded = calls.lock().expect("lock");
+            let scripts = recorded
+                .iter()
+                .filter_map(|call| call.args.last())
+                .collect::<Vec<_>>();
+            assert!(
+                !scripts.iter().any(|script| script.contains("New-NetRoute")),
+                "automatic private direct must not install OS bypass routes"
+            );
+        }
+        let mut expected = crate::PRIVATE_NETWORK_CIDRS
+            .iter()
+            .map(|prefix| (*prefix).to_string())
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert!(
+            wfp_calls
+                .lock()
+                .expect("wfp")
+                .iter()
+                .any(|call| call == &format!("bypass:{}", expected.join(",")))
+        );
+        assert!(platform.recovery_state().bypass_prefixes.is_empty());
+
+        calls.lock().expect("lock").clear();
+        wfp_calls.lock().expect("wfp").clear();
+        platform
+            .apply_bypass_prefixes(&["203.0.113.0/24".to_string()], true)
+            .expect("custom and private");
+        let mut combined = vec!["203.0.113.0/24".to_string()];
+        combined.extend(
+            crate::PRIVATE_NETWORK_CIDRS
+                .iter()
+                .map(|prefix| (*prefix).to_string()),
+        );
+        combined.sort();
+        assert!(
+            wfp_calls
+                .lock()
+                .expect("wfp")
+                .iter()
+                .any(|call| call == &format!("bypass:{}", combined.join(",")))
+        );
+        {
+            let recorded = calls.lock().expect("lock");
+            let scripts = recorded
+                .iter()
+                .filter_map(|call| call.args.last())
+                .collect::<Vec<_>>();
+            assert!(
+                scripts
+                    .iter()
+                    .any(|script| { script.contains("DestinationPrefix '203.0.113.0/24'") })
+            );
+            assert!(
+                !scripts
+                    .iter()
+                    .any(|script| script.contains("DestinationPrefix '192.168.0.0/16'")),
+                "private ranges must not become explicit OS bypass routes"
+            );
+        }
+
+        calls.lock().expect("lock").clear();
+        wfp_calls.lock().expect("wfp").clear();
+        platform
+            .apply_bypass_prefixes(&["203.0.113.0/24".to_string()], false)
+            .expect("disable private direct");
+        assert!(
+            wfp_calls
+                .lock()
+                .expect("wfp")
+                .iter()
+                .any(|call| call == "bypass:203.0.113.0/24")
+        );
+        assert_eq!(
+            platform.recovery_state().bypass_prefixes,
+            vec!["203.0.113.0/24".to_string()]
+        );
+        platform.remove_routes().expect("remove routes");
     }
 
     #[tokio::test]
@@ -3628,5 +3886,38 @@ mod tests {
         let mut invalid = state.clone();
         invalid.adapter_alias = Some("bad'; Remove-NetRoute; '".to_string());
         assert!(reconcile_windows_recovery(&runner, &invalid).is_err());
+    }
+
+    #[test]
+    fn orphaned_recovery_cleans_product_state_without_a_journal() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = RecordingRunner {
+            calls: Arc::clone(&calls),
+        };
+        let wfp_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut wfp = RecordingWfp::new(Arc::clone(&wfp_calls));
+        reconcile_windows_orphaned_state_with_wfp(&runner, &mut wfp).expect("orphan cleanup");
+        assert_eq!(*wfp_calls.lock().expect("wfp"), ["release"]);
+        let recorded = calls.lock().expect("lock");
+        assert_eq!(recorded.len(), 1);
+        let script = recorded[0].args.last().expect("script");
+        assert!(script.contains(
+            "Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow"
+        ));
+        assert!(script.contains("Get-NetRoute -DestinationPrefix '::/0' -InterfaceIndex 1"));
+        assert!(script.contains("$_.Name -like 'ordnzt*'"));
+        assert!(script.contains("$_.Name -like 'ordonnanz*'"));
+        assert!(script.contains(
+            "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue"
+        ));
+        assert!(script.contains(
+            "Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ResetServerAddresses"
+        ));
+        assert!(script.contains("System32\\ipconfig.exe') /flushdns"));
+        assert!(
+            script.contains("$_.Namespace -contains '.' -and $_.NameServers -contains '127.0.0.1'")
+        );
+        assert!(script.contains("Remove-NetAdapter"));
+        assert!(script.ends_with("exit 0"));
     }
 }

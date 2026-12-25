@@ -40,6 +40,9 @@ pub enum DiagCode {
     /// Two listeners bind the same address and port.
     #[serde(rename = "ORD3103")]
     Ord3103,
+    /// A route matcher value cannot be compiled.
+    #[serde(rename = "ORD3104")]
+    Ord3104,
     /// A reference points at a tag that is not defined.
     #[serde(rename = "ORD3105")]
     Ord3105,
@@ -106,6 +109,7 @@ impl DiagCode {
             Self::Ord3101 => "ORD3101",
             Self::Ord3102 => "ORD3102",
             Self::Ord3103 => "ORD3103",
+            Self::Ord3104 => "ORD3104",
             Self::Ord3105 => "ORD3105",
             Self::Ord3108 => "ORD3108",
             Self::Ord3110 => "ORD3110",
@@ -134,6 +138,7 @@ impl DiagCode {
             Self::Ord3101
             | Self::Ord3102
             | Self::Ord3103
+            | Self::Ord3104
             | Self::Ord3105
             | Self::Ord3108
             | Self::Ord3110

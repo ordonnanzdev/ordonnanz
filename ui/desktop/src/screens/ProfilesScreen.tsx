@@ -14,13 +14,16 @@ import { useI18n } from "../i18n";
 import { useUiMode } from "../uiMode";
 import { shouldPoll } from "../polling";
 import {
+  DialogPresence,
   Button, Dialog, DialogActions, EmptyState, ErrorBanner, Panel,
-  SelectField, StatusBadge, TextAreaField, TextField,
+  SelectField, StatusBadge, TextAreaField, TextField, Toolbar,
 } from "../components/ui";
 import { TruncatedText } from "../components/TruncatedText";
 import { SharePanel } from "../share";
 import { ClientImportPanel } from "./ClientImportPanel";
 import { ActionPopover } from "../components/ActionPopover";
+import { Icon } from "../components/Icon";
+import { PROFILES_CHANGED_EVENT } from "../components/SidebarProfiles";
 import { ProfileImportDialog } from "./ProfileImportDialog";
 import { ProfileEditorDialog } from "./ProfileEditorDialog";
 import { ProfileTestChecks, ProfileTestsDialog } from "./ProfileTestsDialog";
@@ -35,6 +38,8 @@ export interface ProfilesScreenProps {
   initialTrafficUsage?: TrafficUsageResponse;
   initialSubscriptions?: SubscriptionListResponse;
   initialColumns?: string[];
+  openImportRequest?: number;
+  onImportRequestHandled?: () => void;
 }
 
 type ProfileModal =
@@ -160,6 +165,7 @@ function ProfileActionDialog({ kind, profile, localGroups, onClose, onChanged }:
 
 export function ProfilesScreen({
   initialProfiles, initialGroups, initialGroup, initialTrafficUsage, initialSubscriptions, initialColumns,
+  openImportRequest, onImportRequestHandled,
 }: ProfilesScreenProps) {
   const { t, formatBytes } = useI18n();
   const { isAdvanced } = useUiMode();
@@ -194,7 +200,14 @@ export function ProfilesScreen({
       const desired = newSelection ?? old;
       return nextGroups.groups.some((group) => group.name === desired) ? desired : null;
     });
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(PROFILES_CHANGED_EVENT));
   };
+
+  useEffect(() => {
+    if (!openImportRequest) return;
+    setModal({ kind: "import" });
+    onImportRequestHandled?.();
+  }, [openImportRequest, onImportRequestHandled]);
 
   useEffect(() => {
     if (initialProfiles) return;
@@ -275,19 +288,20 @@ export function ProfilesScreen({
       case "actions":
         return (
           <ActionPopover label={`Actions for ${profile.name}`} rowActions>
-            {!managed && <Button size="sm" onClick={() => setModal({ kind: "edit", profile })}>Edit profile</Button>}
-            <Button size="sm" disabled={!profile.valid || tests.running} onClick={() => openTest([profile.name])}>Test profile</Button>
+            {!managed && <Button size="sm" icon={<Icon name="pencil" size={15} />} onClick={() => setModal({ kind: "edit", profile })}>Edit profile</Button>}
+            <Button size="sm" icon={<Icon name="activity" size={15} />} disabled={!profile.valid || tests.running} onClick={() => openTest([profile.name])}>Test profile</Button>
             {hasFinishedProfileTest(tests.results.get(profile.name)) &&
-              <Button size="sm" onClick={() => clearFinishedProfileTests([profile.name])}>Clear test result</Button>}
+              <Button size="sm" icon={<Icon name="refresh" size={15} />} onClick={() => clearFinishedProfileTests([profile.name])}>Clear test result</Button>}
             {!columns.includes("test") && tests.results.has(profile.name) &&
-              <Button size="sm" onClick={() => setModal({ kind: "test-result", name: profile.name })}>View test result</Button>}
+              <Button size="sm" icon={<Icon name="chart" size={15} />} onClick={() => setModal({ kind: "test-result", name: profile.name })}>View test result</Button>}
             {managed ? (
-              <Button size="sm" onClick={() => setModal({ kind: "copy", profile })}>Copy to local group</Button>
+              <Button size="sm" icon={<Icon name="copy" size={15} />} onClick={() => setModal({ kind: "copy", profile })}>Copy to local group</Button>
             ) : (
-              <Button size="sm" disabled={localGroups.length < 2} onClick={() => setModal({ kind: "move", profile })}>Move group</Button>
+              <Button size="sm" icon={<Icon name="waypoints" size={15} />} disabled={localGroups.length < 2} onClick={() => setModal({ kind: "move", profile })}>Move group</Button>
             )}
-            <Button size="sm" onClick={() => setModal({ kind: "export", profile })}>Export profile</Button>
-            {!managed && <Button size="sm" variant="danger" disabled={profile.active}
+            <Button size="sm" icon={<Icon name="download" size={15} />} onClick={() => setModal({ kind: "export", profile })}>Export profile</Button>
+            {!managed && <hr className="ui-action-popover__separator" role="separator" />}
+            {!managed && <Button size="sm" variant="danger" icon={<Icon name="trash" size={15} />} disabled={profile.active}
               onClick={() => setModal({ kind: "delete", profile })}>Delete profile</Button>}
           </ActionPopover>
         );
@@ -298,27 +312,33 @@ export function ProfilesScreen({
     <div className="profiles-screen">
       <Panel title={t("profiles.title")} shortcut="profiles.list">
         {error && <ErrorBanner message={error} />}
-        <div className="profiles-toolbar">
-          <ActionPopover label="Add" shortcut="profiles.add">
-            <Button size="sm" disabled={subscription} onClick={() => setModal({ kind: "add" })}>Add profile</Button>
-            <Button size="sm" onClick={() => setModal({ kind: "group" })}>New local group</Button>
-            {subscription && <p className="ui-field__hint">Select a local group to add profiles.</p>}
-          </ActionPopover>
-          {!subscription && <Button shortcut="profiles.import-toggle" onClick={() => setModal({ kind: "import" })}>Import profile</Button>}
-          <Button shortcut="profiles.subscriptions-add" onClick={() => setModal({ kind: "subscription" })}>Add subscription</Button>
-          <Button shortcut="profiles.client-import" onClick={() => setModal({ kind: "external" })}>Import from other VPN apps</Button>
-          <Button shortcut="profiles.test" disabled={!testable.length || tests.running} onClick={() => openTest(testable)}>Test profiles</Button>
-          {completedTests.length > 0 && (
-            <Button onClick={() => clearFinishedProfileTests(completedTests.map((profile) => profile.name))}>
-              {selectedGroup === null ? "Clear test results" : "Clear group results"}
-            </Button>
-          )}
-          <Button shortcut="profiles.refresh" loading={busy} onClick={() => {
-            setBusy(true); setError("");
-            void refresh().catch((failure) => setError(describeFailure(failure))).finally(() => setBusy(false));
-          }}>{t("common.refresh")}</Button>
-        </div>
-        <nav className="profiles-toolbar" aria-label="Profile groups" data-shortcut="profiles.groups">
+        <Toolbar className="profiles-actions ui-action-surface" label="Profile actions">
+          <div className="profiles-toolbar" role="group" aria-label="Add and import profiles">
+            <ActionPopover label="Add" shortcut="profiles.add">
+              <Button size="sm" icon={<Icon name="plus" size={15} />} disabled={subscription} onClick={() => setModal({ kind: "add" })}>Add profile</Button>
+              <Button size="sm" icon={<Icon name="layers" size={15} />} onClick={() => setModal({ kind: "group" })}>New local group</Button>
+              {subscription && <p className="ui-field__hint">Select a local group to add profiles.</p>}
+            </ActionPopover>
+            {!subscription && <Button shortcut="profiles.import-toggle" onClick={() => setModal({ kind: "import" })}>Import profile</Button>}
+            <ActionPopover label="More add options">
+              <Button size="sm" icon={<Icon name="plus" size={15} />} shortcut="profiles.subscriptions-add" onClick={() => setModal({ kind: "subscription" })}>Add subscription</Button>
+              <Button size="sm" icon={<Icon name="download" size={15} />} shortcut="profiles.client-import" onClick={() => setModal({ kind: "external" })}>Import from other VPN apps</Button>
+            </ActionPopover>
+          </div>
+          <div className="profiles-toolbar profiles-actions__tools" role="group" aria-label="Test and refresh profiles">
+            <Button shortcut="profiles.test" disabled={!testable.length || tests.running} onClick={() => openTest(testable)}>Test profiles</Button>
+            {completedTests.length > 0 && (
+              <Button onClick={() => clearFinishedProfileTests(completedTests.map((profile) => profile.name))}>
+                {selectedGroup === null ? "Clear test results" : "Clear group results"}
+              </Button>
+            )}
+            <Button shortcut="profiles.refresh" loading={busy} onClick={() => {
+              setBusy(true); setError("");
+              void refresh().catch((failure) => setError(describeFailure(failure))).finally(() => setBusy(false));
+            }}>{t("common.refresh")}</Button>
+          </div>
+        </Toolbar>
+        <nav className="ui-segmented profiles-groups" aria-label="Profile groups" data-shortcut="profiles.groups">
           <Button size="sm" aria-pressed={selectedGroup === null} onClick={() => setSelectedGroup(null)}>All profiles</Button>
           {[...catalog].map(([name, managed]) => (
             <Button key={name} size="sm" aria-pressed={selectedGroup === name} onClick={() => setSelectedGroup(name)}>
@@ -350,81 +370,84 @@ export function ProfilesScreen({
             onTestDetails={() => setModal({ kind: "test-results" })} cell={cell} />
         )}
       </Panel>
-      {(modal?.kind === "import" || modal?.kind === "subscription") && (
-        <ProfileImportDialog
-          group={destination}
-          initialMode={modal.kind}
-          initialSubscriptions={initialSubscriptions}
-          onImported={(name) => reportChanged(`Imported ${name ?? "profile"} into ${destination}.`)}
-          onSubscriptionAdded={refresh}
-          onClose={close}
-        />
-      )}
-      {modal?.kind === "external" && (
-        <Dialog open title="Import from other VPN apps" size="wide" onClose={close} footer={<Button onClick={close}>Close</Button>}>
-          <ClientImportPanel embedded onImported={() => reportChanged("Profile list refreshed.")} />
-        </Dialog>
-      )}
-      {modal?.kind === "add" && (
-        <ProfileEditorDialog open name={null} createInGroup={destination} initialSource={newProfile} onClose={close}
-          onSaved={(name) => reportChanged(`Profile ${name} added to ${destination}.`)} />
-      )}
-      {modal?.kind === "edit" && (
-        <ProfileEditorDialog open name={modal.profile.name} onClose={close} onSaved={(name) => reportChanged("Profile saved.", name)} />
-      )}
-      {modal && "profile" in modal && modal.kind !== "edit" && (
-        <ProfileActionDialog kind={modal.kind} profile={modal.profile} localGroups={localGroups} onClose={close}
-          onChanged={(message) => reportChanged(message, modal.kind === "delete" ? modal.profile.name : undefined)} />
-      )}
-      {modal?.kind === "test" && (
-        <ProfileTestsDialog profiles={modal.profiles} defaultUrl={testUrl} onClose={close} />
-      )}
-      {modal?.kind === "test-results" && (
-        <Dialog open title="All profile test results" onClose={close}
-          footer={<Button onClick={close}>Close</Button>}>
-          {allTestResults.length === 0 ? (
-            <EmptyState title="No test results yet" description="Use Test profiles or Test profile to run a check." />
-          ) : allTestResults.map(({ name, result }) => (
-            <section key={name} className="profiles-test-result-section">
-              <h3 className="profiles-test-detail"><bdi>{name}</bdi></h3>
-              <ProfileTestDetails result={result} />
-            </section>
-          ))}
-        </Dialog>
-      )}
-      {modal?.kind === "test-result" && selectedResult && (
-        <Dialog open title="Profile test details" onClose={close}
-          footer={<DialogActions dismiss={<Button onClick={close}>Close</Button>} actions={
-            hasFinishedProfileTest(selectedResult) && <Button onClick={() => {
-              clearFinishedProfileTests([modal.name]);
-              close();
-            }}>Clear test result</Button>
+      <DialogPresence present={modal !== null}>
+        {(modal?.kind === "import" || modal?.kind === "subscription") && (
+          <ProfileImportDialog
+            group={destination}
+            initialMode={modal.kind}
+            initialSubscriptions={initialSubscriptions}
+            onImported={(name) => reportChanged(`Imported ${name ?? "profile"} into ${destination}.`)}
+            onSubscriptionAdded={refresh}
+            onClose={close}
+          />
+        )}
+        {modal?.kind === "external" && (
+          <Dialog open title="Import from other VPN apps" size="wide" onClose={close}
+            footer={<DialogActions dismiss={<Button onClick={close}>Close</Button>} actions={null} />}>
+            <ClientImportPanel embedded onImported={() => reportChanged("Profile list refreshed.")} />
+          </Dialog>
+        )}
+        {modal?.kind === "add" && (
+          <ProfileEditorDialog open name={null} createInGroup={destination} initialSource={newProfile} onClose={close}
+            onSaved={(name) => reportChanged(`Profile ${name} added to ${destination}.`)} />
+        )}
+        {modal?.kind === "edit" && (
+          <ProfileEditorDialog open name={modal.profile.name} onClose={close} onSaved={(name) => reportChanged("Profile saved.", name)} />
+        )}
+        {modal && "profile" in modal && modal.kind !== "edit" && (
+          <ProfileActionDialog kind={modal.kind} profile={modal.profile} localGroups={localGroups} onClose={close}
+            onChanged={(message) => reportChanged(message, modal.kind === "delete" ? modal.profile.name : undefined)} />
+        )}
+        {modal?.kind === "test" && (
+          <ProfileTestsDialog profiles={modal.profiles} defaultUrl={testUrl} onClose={close} />
+        )}
+        {modal?.kind === "test-results" && (
+          <Dialog open title="All profile test results" onClose={close}
+            footer={<DialogActions dismiss={<Button onClick={close}>Close</Button>} actions={null} />}>
+            {allTestResults.length === 0 ? (
+              <EmptyState title="No test results yet" description="Use Test profiles or Test profile to run a check." />
+            ) : allTestResults.map(({ name, result }) => (
+              <section key={name} className="profiles-test-result-section">
+                <h3 className="profiles-test-detail"><bdi>{name}</bdi></h3>
+                <ProfileTestDetails result={result} />
+              </section>
+            ))}
+          </Dialog>
+        )}
+        {modal?.kind === "test-result" && selectedResult && (
+          <Dialog open title="Profile test details" onClose={close}
+            footer={<DialogActions dismiss={<Button onClick={close}>Close</Button>} actions={
+              hasFinishedProfileTest(selectedResult) && <Button onClick={() => {
+                clearFinishedProfileTests([modal.name]);
+                close();
+              }}>Clear test result</Button>
+            } />}>
+            <strong className="profiles-test-detail"><bdi>{modal.name}</bdi></strong>
+            <ProfileTestDetails result={selectedResult} />
+          </Dialog>
+        )}
+        {modal?.kind === "group" && (
+          <Dialog open title="New local group" onClose={() => { if (!busy) close(); }} footer={<DialogActions dismiss={
+            <Button disabled={busy} onClick={close}>Cancel</Button>
+          } actions={
+            <Button variant="primary" shortcut="profiles.groups-add" loading={busy} disabled={!newGroup.trim()} onClick={() => {
+              setBusy(true);
+              setError("");
+              const name = newGroup.trim();
+              void profilesApi.createGroup(name).then((response) => {
+                setGroups(response.groups);
+                setSelectedGroup(name);
+                setNewGroup("");
+                close();
+              }).catch((failure) => setError(describeFailure(failure))).finally(() => setBusy(false));
+            }}>Add group</Button>
           } />}>
-          <strong className="profiles-test-detail"><bdi>{modal.name}</bdi></strong>
-          <ProfileTestDetails result={selectedResult} />
-        </Dialog>
-      )}
-      {modal?.kind === "group" && (
-        <Dialog open title="New local group" onClose={() => { if (!busy) close(); }} footer={<DialogActions dismiss={
-          <Button disabled={busy} onClick={close}>Cancel</Button>
-        } actions={
-          <Button variant="primary" shortcut="profiles.groups-add" loading={busy} disabled={!newGroup.trim()} onClick={() => {
-            setBusy(true);
-            setError("");
-            const name = newGroup.trim();
-            void profilesApi.createGroup(name).then((response) => {
-              setGroups(response.groups);
-              setSelectedGroup(name);
-              setNewGroup("");
-              close();
-            }).catch((failure) => setError(describeFailure(failure))).finally(() => setBusy(false));
-          }}>Add group</Button>
-        } />}>
-          {error && <ErrorBanner message={error} />}
-          <TextField label="Group name" shortcut="profiles.groups-new-name" value={newGroup}
-            maxLength={64} disabled={busy} onChange={(event) => setNewGroup(event.target.value)} />
-        </Dialog>
-      )}
+            {error && <ErrorBanner message={error} />}
+            <TextField label="Group name" shortcut="profiles.groups-new-name" value={newGroup}
+              maxLength={64} disabled={busy} onChange={(event) => setNewGroup(event.target.value)} />
+          </Dialog>
+        )}
+      </DialogPresence>
     </div>
   );
 }

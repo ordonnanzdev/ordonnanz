@@ -1,4 +1,7 @@
 .subscriptions-panel { display: flex; flex-direction: column; gap: var(--space-4); }
+/* A dialog is already a surface; do not nest a second framed card inside it. */
+.subscriptions-panel .subscription-add-form.ui-panel { padding: 0; border: 0; background: transparent; box-shadow: none; }
+.subscription-add-form .settings-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); }
 .subscriptions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: var(--space-3); }
 .subscription-card { border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-3); background: var(--surface-raised); display: flex; flex-direction: column; gap: var(--space-2); }
 .subscription-card__header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: var(--space-2); }

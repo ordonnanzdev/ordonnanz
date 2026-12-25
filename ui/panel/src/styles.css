@@ -471,3 +471,23 @@ button {
     padding: var(--space-5) var(--space-4);
   }
 }
+
+.secret-input { position: relative; display: flex; align-items: center; }
+.secret-input input { width: 100%; padding-right: 2.75rem; }
+.secret-input__toggle {
+  position: absolute;
+  right: 0.35rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted, #666);
+  cursor: pointer;
+}
+.secret-input__toggle:hover,
+.secret-input__toggle:focus-visible { background: var(--surface-raised, rgba(127,127,127,0.15)); color: var(--text, #111); }
+.secret-input__toggle:focus-visible { outline: 2px solid var(--focus-ring, #2563eb); outline-offset: 1px; }

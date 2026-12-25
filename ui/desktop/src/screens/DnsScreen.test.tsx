@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { DesktopLayoutProvider } from "../desktopLayout";
 import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../theme";
 import {
@@ -87,7 +88,7 @@ describe("DNS profiles and resolver catalog screen", () => {
       const html = renderToStaticMarkup(
         <ThemeProvider><I18nProvider><DnsScreen initialStatus={response} /></I18nProvider></ThemeProvider>,
       );
-      expect(html).toContain("Test DNS for multiple sites");
+      expect(html).toContain(">Test DNS<");
       expect(html).toContain("Active DNS pipeline");
       expect(html).toContain("Restart the updated core");
       expect(html).not.toContain("Apply DNS choices");
@@ -127,15 +128,36 @@ describe("DNS profiles and resolver catalog screen", () => {
       .toBe("Blocked before resolution");
   });
 
+  it("shows concise route labels, titled help and visible record types in Compact", () => {
+    const html = renderToStaticMarkup(
+      <ThemeProvider><I18nProvider><DnsScreen initialStatus={status} /></I18nProvider></ThemeProvider>,
+    );
+    expect(html).toContain("Outside the VPN");
+    expect(html).toContain("Through the VPN");
+    expect(html).toContain('aria-label="About DNS network path"');
+    expect(html).toContain('aria-label="Help for Sites to test"');
+    expect(html).toContain('<fieldset class="dns-query-record" data-shortcut="dns.query-type"');
+    expect(html).toContain("<strong>A</strong> <small>IPv4</small>");
+    expect(html).toContain("<strong>AAAA</strong> <small>IPv6</small>");
+    expect(html).toContain("<summary>Pipeline details</summary>");
+    expect(html).not.toContain("Direct rule or direct fallback");
+    expect(html).not.toContain("No DNS tests run");
+    expect(html).toContain("Edit DNS choices");
+    expect(html).toContain("Test sites");
+    expect(html).toContain("Flush cache");
+  });
+
   it("renders resolver choices, network paths, query results, catalog filters and rows", () => {
     const html = renderToStaticMarkup(
       <ThemeProvider>
         <I18nProvider>
-          <DnsScreen
-            initialStatus={status}
-            initialCatalog={catalog}
-            initialQuery={queryResult}
-          />
+          <DesktopLayoutProvider initialLayout="detailed">
+            <DnsScreen
+              initialStatus={status}
+              initialCatalog={catalog}
+              initialQuery={queryResult}
+            />
+          </DesktopLayoutProvider>
         </I18nProvider>
       </ThemeProvider>,
     );
@@ -171,7 +193,9 @@ describe("DNS profiles and resolver catalog screen", () => {
     const html = renderToStaticMarkup(
       <ThemeProvider>
         <I18nProvider>
-          <DnsScreen initialStatus={{ ...status, servers: [], final_server: null, local_server: null, remote_server: null, rules: [] }} />
+          <DesktopLayoutProvider initialLayout="detailed">
+            <DnsScreen initialStatus={{ ...status, servers: [], final_server: null, local_server: null, remote_server: null, rules: [] }} />
+          </DesktopLayoutProvider>
         </I18nProvider>
       </ThemeProvider>,
     );
@@ -204,28 +228,30 @@ describe("DNS profiles and resolver catalog screen", () => {
     const html = renderToStaticMarkup(
       <ThemeProvider>
         <I18nProvider>
-          <DnsScreen
-            initialStatus={visionStatus}
-            initialProbe={{
-              probes: [
-                {
-                  provider: "cloudflare", label: "Cloudflare", protocol: "doh",
-                  endpoint: "https://cloudflare-dns.com/dns-query", status: "reachable",
-                  latency_ms: 84, detail: "Answered a test query in 84 ms through the active profile.",
-                },
-                {
-                  provider: "cloudflare", label: "Cloudflare", protocol: "dot",
-                  endpoint: "tls://one.one.one.one:853", status: "failed",
-                  latency_ms: null, detail: "encrypted DNS query timed out",
-                },
-                {
-                  provider: "google", label: "Google", protocol: "doh",
-                  endpoint: "https://dns.google/dns-query", status: "reachable",
-                  latency_ms: 121, detail: "Answered a test query in 121 ms through the active profile.",
-                },
-              ],
-            }}
-          />
+          <DesktopLayoutProvider initialLayout="detailed">
+            <DnsScreen
+              initialStatus={visionStatus}
+              initialProbe={{
+                probes: [
+                  {
+                    provider: "cloudflare", label: "Cloudflare", protocol: "doh",
+                    endpoint: "https://cloudflare-dns.com/dns-query", status: "reachable",
+                    latency_ms: 84, detail: "Answered a test query in 84 ms through the active profile.",
+                  },
+                  {
+                    provider: "cloudflare", label: "Cloudflare", protocol: "dot",
+                    endpoint: "tls://one.one.one.one:853", status: "failed",
+                    latency_ms: null, detail: "encrypted DNS query timed out",
+                  },
+                  {
+                    provider: "google", label: "Google", protocol: "doh",
+                    endpoint: "https://dns.google/dns-query", status: "reachable",
+                    latency_ms: 121, detail: "Answered a test query in 121 ms through the active profile.",
+                  },
+                ],
+              }}
+            />
+          </DesktopLayoutProvider>
         </I18nProvider>
       </ThemeProvider>,
     );

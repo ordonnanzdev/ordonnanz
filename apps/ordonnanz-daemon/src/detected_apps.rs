@@ -1209,6 +1209,8 @@ fn resolve_game_image(row: &mut RunningProcess, lookup: impl FnOnce(u32) -> Opti
     if matches!(
         name.strip_suffix(".exe").unwrap_or(&name),
         "discovery"
+            | "discovery-d"
+            | "discovery-e"
             | "launcher"
             | "client-win64-shipping"
             | "pathofexile"
@@ -1639,7 +1641,13 @@ mod tests {
         );
         let mut game = process(11, "Discovery.EXE");
         resolve_game_image(&mut game, |_| None);
-        assert!(ordonnanz_gaming::catalog::identify(&game.command).is_none());
+        assert_eq!(
+            ordonnanz_gaming::catalog::identify(&game.command)
+                .unwrap()
+                .id,
+            "finals",
+            "a missing image path must still identify THE FINALS"
+        );
         resolve_game_image(&mut game, |_| Some("D:/Games/Steam.exe".into()));
         assert_eq!(game.command, "Discovery.EXE");
         resolve_game_image(&mut game, |_| {
@@ -1651,6 +1659,33 @@ mod tests {
                 .id,
             "finals"
         );
+        for name in ["Discovery-d.EXE", "Discovery-e.EXE"] {
+            let mut variant = process(12, name);
+            resolve_game_image(&mut variant, |_| None);
+            assert_eq!(
+                ordonnanz_gaming::catalog::identify(&variant.command)
+                    .unwrap()
+                    .id,
+                "finals",
+                "a missing image path must still identify THE FINALS ({name})"
+            );
+            resolve_game_image(&mut variant, |_| Some("D:/Games/Steam.exe".into()));
+            assert_eq!(variant.command, name);
+            let unrelated = format!("D:/Tools/{name}");
+            resolve_game_image(&mut variant, |_| Some(unrelated.clone()));
+            assert_eq!(variant.command, unrelated);
+            assert!(ordonnanz_gaming::catalog::identify(&variant.command).is_none());
+            let swapped = format!(r"D:\Games\The Finals\Discovery\Binaries\Win64\{name}");
+            let mut installed = process(13, name);
+            resolve_game_image(&mut installed, |_| Some(swapped.clone()));
+            assert_eq!(installed.command, swapped);
+            assert_eq!(
+                ordonnanz_gaming::catalog::identify(&installed.command)
+                    .unwrap()
+                    .id,
+                "finals"
+            );
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

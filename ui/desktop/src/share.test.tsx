@@ -41,6 +41,8 @@ describe("deep links and QR sharing", () => {
     expect(panel).toContain("Profile share QR code");
     expect(panel).toContain("Copy link");
     expect(panel).toContain("never logged");
+    expect(panel).toContain('type="password"');
+    expect(panel).toContain('aria-label="Show Share link"');
   });
 
   it("requires explicit confirmation before deep-link import or connect", () => {

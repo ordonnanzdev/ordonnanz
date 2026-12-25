@@ -19,6 +19,7 @@ reviewed as a behaviour change.
 | `configs/invalid/unterminated-string.ordn` | `ORD1005` with a fix |
 | `configs/invalid/shadowed-rule.json` | `ORD4102` |
 | `configs/invalid/unsatisfiable-rule.json` | `ORD4104` |
+| `configs/invalid/invalid-route-matchers.json` | `ORD3104` for invalid `domain_regex` and `ip_cidr` |
 
 `tests/fixtures/rulesets/` holds the text rule-sets that `geosite.<tag>.txt` and
 `geoip.<tag>.txt` tags resolve to in the `explain` tests, plus `bypass-probes.json`, the

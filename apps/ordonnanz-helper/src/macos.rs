@@ -3,7 +3,7 @@
 //! connection loss. The socket is owner-only for the invoking user; the process itself must
 //! run as root via the desktop host's one-time administrator authorization.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,7 +21,10 @@ use anyhow::{Context, Result, bail};
 use ordonnanz_client_core::platform::Platform;
 use ordonnanz_client_core::tun::TunDevice;
 use ordonnanz_ipc::{
-    IpcError, MAX_MESSAGE_BYTES, RejectReason, Reply, Request, Response, decode, encode_reply,
+    HelperStatusInfo, IpcError, MAX_MESSAGE_BYTES, PortOwner, PortTransport, RejectReason, Reply,
+    Request, Response, decode, encode_reply, is_own_product_process_name,
+    is_protected_process_name, validate_recovery_port, verify_owner_for_stop,
+    verify_service_for_stop,
 };
 use ordonnanz_platform::helper_client;
 use ordonnanz_platform::macos::{
@@ -28,6 +32,10 @@ use ordonnanz_platform::macos::{
 };
 
 const MAX_DIRECT_PERMITS: usize = 512;
+
+/// Helper-owned journal of launchd services stopped by Auto Recovery so they can be
+/// restored after disconnect.
+pub const RECOVERY_SERVICES_FILE: &str = "/var/lib/ordonnanz-helper/recovery-services";
 
 /// Run the macOS helper until the socket is removed or the process is stopped.
 ///
@@ -88,6 +96,7 @@ pub fn run(socket_path: &str, allowed_uid: u32) -> Result<()> {
         let _ = clear_pf_anchor();
     }
     state.platform.release_dns_capture_reservation();
+    let _ = restore_recovery_services(Path::new(RECOVERY_SERVICES_FILE));
     loop {
         if state.cleanup_pending {
             let _ = state.cleanup();
@@ -328,6 +337,7 @@ struct State {
     physical_gateway: Option<IpAddr>,
     permit_servers: Vec<SocketAddr>,
     direct_permits: HashSet<IpAddr>,
+    private_direct: bool,
     scoped_default_installed: bool,
     reconcile_pending: bool,
     last_reconcile_error: Option<String>,
@@ -353,6 +363,7 @@ impl Default for State {
             physical_gateway: None,
             permit_servers: Vec::new(),
             direct_permits: HashSet::new(),
+            private_direct: false,
             scoped_default_installed: false,
             reconcile_pending: false,
             last_reconcile_error: None,
@@ -599,7 +610,10 @@ impl State {
     }
 
     fn apply(&mut self, request: Request) -> (Response, Option<RawFd>) {
-        if self.cleanup_pending && !matches!(request, Request::Shutdown | Request::OpenTun { .. }) {
+        if self.cleanup_pending
+            && !matches!(request, Request::Shutdown | Request::OpenTun { .. })
+            && !request.is_recovery()
+        {
             return (
                 invalid("previous tunnel cleanup is still pending".into()),
                 None,
@@ -651,10 +665,29 @@ impl State {
             Request::SetAddress { cidr } => (self.set_address(&cidr), None),
             Request::ApplyFirewall { rules, .. } => (self.apply_firewall(&rules), None),
             Request::ApplyRoutes { .. } => (self.apply_routes(), None),
-            Request::ApplyBypass { .. } => (
-                invalid("OS prefix bypass is only supported by the Windows helper".to_string()),
-                None,
-            ),
+            Request::ApplyBypass {
+                prefixes,
+                private_direct,
+            } => {
+                if !prefixes.is_empty() {
+                    (
+                        invalid(
+                            "OS prefix bypass is only supported by the Windows helper".to_string(),
+                        ),
+                        None,
+                    )
+                } else if self.kill_switch {
+                    (Response::Ok, None)
+                } else {
+                    match self.platform.set_private_direct(private_direct) {
+                        Ok(()) => {
+                            self.private_direct = private_direct;
+                            (Response::Ok, None)
+                        }
+                        Err(error) => (invalid(format!("private-network firewall: {error}")), None),
+                    }
+                }
+            }
             Request::HoldKillSwitch { bootstrap_dns }
                 if bootstrap_dns.is_empty() && self.interface.is_none() =>
             {
@@ -751,6 +784,43 @@ impl State {
                 None,
             ),
             Request::Reconcile { .. } => (self.reconcile_routes(), None),
+            Request::HelperStatus => (Response::HelperStatus(HelperStatusInfo::current()), None),
+            Request::ListPortOwners { port } => match list_port_owners(port) {
+                Ok(owners) => (
+                    Response::PortOwners {
+                        port: ordonnanz_ipc::RECOVERY_PORT,
+                        owners,
+                    },
+                    None,
+                ),
+                Err(detail) => (invalid(detail), None),
+            },
+            Request::StopPortOwner {
+                port,
+                transport,
+                address,
+                pid,
+                identity,
+            } => (
+                stop_port_owner(port, transport, &address, pid, &identity),
+                None,
+            ),
+            Request::StopPortService { port, service_name } => (
+                stop_port_service(
+                    port,
+                    &service_name,
+                    self.peer_uid,
+                    Path::new(RECOVERY_SERVICES_FILE),
+                ),
+                None,
+            ),
+            Request::RestoreRecoveryServices => (
+                restore_recovery_services(Path::new(RECOVERY_SERVICES_FILE)),
+                None,
+            ),
+            Request::ReconcileOwnedState => (self.reconcile_owned_state(), None),
+            Request::FlushDnsCache => (flush_dns_cache(), None),
+            Request::ResetHelperSession => (self.reset_helper_session(), None),
             Request::Ping => (Response::Ok, None),
             Request::SetProfileSwitchGuard { enabled } => {
                 let result = if enabled {
@@ -803,7 +873,12 @@ impl State {
             ),
             Request::Shutdown => {
                 let response = match self.cleanup() {
-                    Ok(()) => Response::Ok,
+                    Ok(()) => {
+                        if !self.profile_switch_guard {
+                            let _ = restore_recovery_services(Path::new(RECOVERY_SERVICES_FILE));
+                        }
+                        Response::Ok
+                    }
                     Err(error) => invalid(format!("session cleanup: {error}")),
                 };
                 (response, None)
@@ -903,6 +978,36 @@ impl State {
         Response::Ok
     }
 
+    fn reconcile_owned_state(&mut self) -> Response {
+        if let Err(error) = self.cleanup() {
+            return invalid(format!("reconcile owned state: {error}"));
+        }
+        if !self.kill_switch && !self.profile_switch_guard {
+            if let Err(error) = clear_pf_anchor() {
+                return invalid(format!("reconcile owned state: PF cleanup: {error}"));
+            }
+        }
+        let _ = flush_dns_cache();
+        Response::Reconciled {
+            cleared: vec![
+                "routes".to_string(),
+                "pf".to_string(),
+                "dns".to_string(),
+                "permits".to_string(),
+                "helper-session".to_string(),
+            ],
+        }
+    }
+
+    fn reset_helper_session(&mut self) -> Response {
+        match self.cleanup() {
+            Ok(()) => Response::Reconciled {
+                cleared: vec!["helper-session".to_string()],
+            },
+            Err(error) => invalid(format!("reset helper session: {error}")),
+        }
+    }
+
     fn cleanup(&mut self) -> Result<()> {
         let result = self.try_cleanup();
         self.cleanup_pending = result.is_err();
@@ -953,6 +1058,7 @@ impl State {
         self.permit_servers.clear();
         self.direct_permits.clear();
         self.deferred_direct.clear();
+        self.private_direct = false;
         self.scoped_default_installed = false;
         self.reconcile_pending = false;
         self.last_reconcile_error = None;
@@ -963,6 +1069,436 @@ impl State {
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct LsofRecord {
+    pid: Option<u32>,
+    process_name: String,
+    transport: Option<PortTransport>,
+    addresses: Vec<String>,
+}
+
+fn endpoint_port_matches(address: &str, port: u16) -> bool {
+    address
+        .rsplit_once(':')
+        .and_then(|(_, value)| value.parse::<u16>().ok())
+        == Some(port)
+}
+
+fn flush_lsof_record(owners: &mut Vec<PortOwner>, record: &mut LsofRecord, port: u16) {
+    let Some(pid) = record.pid else {
+        *record = LsofRecord::default();
+        return;
+    };
+    let Some(transport) = record.transport else {
+        *record = LsofRecord::default();
+        return;
+    };
+    let process_name = if record.process_name.is_empty() {
+        "unknown".to_string()
+    } else {
+        record.process_name.clone()
+    };
+    let protected = is_protected_process_name(&process_name);
+    let own_product = is_own_product_process_name(&process_name);
+    let mut seen = BTreeSet::new();
+    for address in record.addresses.drain(..) {
+        if !endpoint_port_matches(&address, port) || !seen.insert(address.clone()) {
+            continue;
+        }
+        owners.push(PortOwner {
+            transport,
+            address: address.clone(),
+            pid,
+            process_name: process_name.clone(),
+            app_label: None,
+            service_name: None,
+            protected,
+            own_product,
+            identity: format!(
+                "{pid}:{transport:?}:{address}:{}",
+                process_name.to_ascii_lowercase()
+            ),
+        });
+    }
+    *record = LsofRecord::default();
+}
+
+fn parse_lsof_port_owners(text: &str, port: u16) -> Vec<PortOwner> {
+    let mut owners = Vec::new();
+    let mut record = LsofRecord::default();
+    for line in text.lines() {
+        let mut chars = line.chars();
+        let Some(tag) = chars.next() else {
+            continue;
+        };
+        let value = chars.as_str().trim();
+        match tag {
+            'p' => {
+                flush_lsof_record(&mut owners, &mut record, port);
+                record.pid = value.parse::<u32>().ok();
+            }
+            'c' => record.process_name = value.to_string(),
+            'P' => {
+                record.transport = match value.to_ascii_uppercase().as_str() {
+                    "UDP" => Some(PortTransport::Udp),
+                    "TCP" => Some(PortTransport::Tcp),
+                    _ => None,
+                };
+            }
+            'n' => record.addresses.push(value.to_string()),
+            _ => {}
+        }
+    }
+    flush_lsof_record(&mut owners, &mut record, port);
+    owners.sort_by(|left, right| {
+        (left.transport, &left.address, left.pid).cmp(&(right.transport, &right.address, right.pid))
+    });
+    owners
+}
+
+fn valid_launchd_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 200
+        && !label.starts_with('-')
+        && label.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ':')
+        })
+}
+
+fn parse_launchctl_list_pids(text: &str) -> HashMap<u32, String> {
+    let mut labels = HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(pid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let _status = fields.next();
+        let Some(label) = fields.next() else {
+            continue;
+        };
+        if pid > 1 && valid_launchd_label(label) {
+            labels.insert(pid, label.to_string());
+        }
+    }
+    labels
+}
+
+fn launchd_labels_by_pid() -> HashMap<u32, String> {
+    let Ok(output) = Command::new("/bin/launchctl").arg("list").output() else {
+        return HashMap::new();
+    };
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    parse_launchctl_list_pids(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn apply_launchd_labels(owners: &mut [PortOwner], labels: &HashMap<u32, String>) {
+    for owner in owners {
+        if owner.protected || owner.own_product || owner.service_name.is_some() {
+            continue;
+        }
+        let Some(label) = labels.get(&owner.pid) else {
+            continue;
+        };
+        if label.starts_with("com.apple.") {
+            owner.protected = true;
+        } else {
+            owner.service_name = Some(label.clone());
+        }
+    }
+}
+
+fn parse_launchctl_path(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(path) = trimmed.strip_prefix("path = ") else {
+            continue;
+        };
+        let path = path.trim();
+        if path.starts_with('/') && path.ends_with(".plist") && !path.contains(['\t', '\r', '\n']) {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+fn list_port_owners(port: u16) -> Result<Vec<PortOwner>, String> {
+    validate_recovery_port(port).map_err(str::to_string)?;
+    let candidates = ["/usr/sbin/lsof", "/usr/bin/lsof"];
+    let Some(program) = candidates
+        .iter()
+        .find(|candidate| Path::new(candidate).is_file())
+    else {
+        return Ok(Vec::new());
+    };
+    let udp = format!("-iUDP:{port}");
+    let tcp = format!("-iTCP:{port}");
+    let output = Command::new(program)
+        .args(["-nP", &udp, &tcp, "-sTCP:LISTEN", "-FpcPn"])
+        .output()
+        .map_err(|error| format!("cannot list port owners: {error}"))?;
+    if !output.status.success() && output.stdout.is_empty() {
+        return Err("cannot list port owners on this system".to_string());
+    }
+    let mut owners = parse_lsof_port_owners(&String::from_utf8_lossy(&output.stdout), port);
+    apply_launchd_labels(&mut owners, &launchd_labels_by_pid());
+    Ok(owners)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoveryServiceRecord {
+    domain: String,
+    label: String,
+    path: String,
+}
+
+fn valid_launchd_domain(domain: &str) -> bool {
+    if domain == "system" {
+        return true;
+    }
+    domain.strip_prefix("gui/").is_some_and(|uid| {
+        !uid.is_empty() && uid.chars().all(|character| character.is_ascii_digit())
+    })
+}
+
+fn parse_recovery_services(text: &str) -> Vec<RecoveryServiceRecord> {
+    let mut records = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(domain), Some(label), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !valid_launchd_domain(domain)
+            || !valid_launchd_label(label)
+            || !path.starts_with('/')
+            || !path.ends_with(".plist")
+            || path.contains(['\r', '\n'])
+        {
+            continue;
+        }
+        let record = RecoveryServiceRecord {
+            domain: domain.to_string(),
+            label: label.to_string(),
+            path: path.to_string(),
+        };
+        if !records.contains(&record) {
+            records.push(record);
+        }
+    }
+    records
+}
+
+fn format_recovery_services(records: &[RecoveryServiceRecord]) -> String {
+    let mut text = String::new();
+    for record in records {
+        if valid_launchd_domain(&record.domain)
+            && valid_launchd_label(&record.label)
+            && record.path.starts_with('/')
+            && record.path.ends_with(".plist")
+            && !record.path.contains(['\t', '\r', '\n'])
+        {
+            text.push_str(&record.domain);
+            text.push('\t');
+            text.push_str(&record.label);
+            text.push('\t');
+            text.push_str(&record.path);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+fn read_recovery_services(path: &Path) -> Vec<RecoveryServiceRecord> {
+    std::fs::read_to_string(path)
+        .map(|text| parse_recovery_services(&text))
+        .unwrap_or_default()
+}
+
+fn write_recovery_services(
+    path: &Path,
+    records: &[RecoveryServiceRecord],
+) -> std::result::Result<(), String> {
+    if records.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot clear recovery services: {error}")),
+        };
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot prepare recovery service state: {error}"))?;
+    }
+    std::fs::write(path, format_recovery_services(records))
+        .map_err(|error| format!("cannot save recovery service state: {error}"))?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+fn launchd_service_target(
+    label: &str,
+    uid: u32,
+) -> std::result::Result<(String, String, String), String> {
+    let system_domain = "system".to_string();
+    let system_target = format!("{system_domain}/{label}");
+    if let Ok(output) = Command::new("/bin/launchctl")
+        .args(["print", &system_target])
+        .output()
+    {
+        if output.status.success() {
+            if let Some(path) = parse_launchctl_path(&String::from_utf8_lossy(&output.stdout)) {
+                return Ok((system_domain, system_target, path));
+            }
+        }
+    }
+    let gui_domain = format!("gui/{uid}");
+    let gui_target = format!("{gui_domain}/{label}");
+    if let Ok(output) = Command::new("/bin/launchctl")
+        .args(["print", &gui_target])
+        .output()
+    {
+        if output.status.success() {
+            if let Some(path) = parse_launchctl_path(&String::from_utf8_lossy(&output.stdout)) {
+                return Ok((gui_domain, gui_target, path));
+            }
+        }
+    }
+    Err("cannot locate the launchd service definition".to_string())
+}
+
+fn launchd_service_loaded(record: &RecoveryServiceRecord) -> bool {
+    Command::new("/bin/launchctl")
+        .args(["print", &format!("{}/{}", record.domain, record.label)])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn stop_port_owner(
+    port: u16,
+    transport: PortTransport,
+    address: &str,
+    pid: u32,
+    identity: &str,
+) -> Response {
+    let owners = match list_port_owners(port) {
+        Ok(owners) => owners,
+        Err(detail) => return invalid(detail),
+    };
+    let verified = match verify_owner_for_stop(&owners, port, transport, address, pid, identity) {
+        Ok(owner) => owner,
+        Err(rejection) => return invalid(rejection.detail().to_string()),
+    };
+    if verified.pid <= 1 || verified.pid == std::process::id() {
+        return invalid("refusing to stop an invalid process".to_string());
+    }
+    let target = verified.pid as libc::pid_t;
+    // SAFETY: target is a verified pid above 1 and not this helper process; kill has no
+    // memory preconditions.
+    if unsafe { libc::kill(target, libc::SIGTERM) } != 0 {
+        return invalid(format!(
+            "cannot stop process: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    for _ in 0..30 {
+        // SAFETY: signal 0 only checks existence for the same verified pid.
+        if unsafe { libc::kill(target, 0) } != 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Response::PortOwnerStopped {
+        pid: verified.pid,
+        process_name: verified.process_name.clone(),
+    }
+}
+
+fn stop_port_service(port: u16, service_name: &str, uid: u32, journal_path: &Path) -> Response {
+    if !valid_launchd_label(service_name) {
+        return invalid("invalid service name".to_string());
+    }
+    let owners = match list_port_owners(port) {
+        Ok(owners) => owners,
+        Err(detail) => return invalid(detail),
+    };
+    if let Err(rejection) = verify_service_for_stop(&owners, port, service_name) {
+        return invalid(rejection.detail().to_string());
+    }
+    let (domain, target, path) = match launchd_service_target(service_name, uid) {
+        Ok(target) => target,
+        Err(detail) => return invalid(detail),
+    };
+    let record = RecoveryServiceRecord {
+        domain,
+        label: service_name.to_string(),
+        path,
+    };
+    let mut records = read_recovery_services(journal_path);
+    if !records.contains(&record) {
+        records.push(record.clone());
+        if let Err(error) = write_recovery_services(journal_path, &records) {
+            return invalid(error);
+        }
+    }
+    let output = Command::new("/bin/launchctl")
+        .args(["bootout", &target])
+        .output();
+    let stopped = matches!(output, Ok(output) if output.status.success());
+    if !stopped {
+        records.retain(|existing| existing != &record);
+        let _ = write_recovery_services(journal_path, &records);
+        return invalid("launchctl bootout failed".to_string());
+    }
+    Response::ServiceStopped {
+        service_name: service_name.to_string(),
+    }
+}
+
+fn restore_recovery_services(journal_path: &Path) -> Response {
+    let records = read_recovery_services(journal_path);
+    let mut restored = Vec::new();
+    let mut failed = Vec::new();
+    for record in records {
+        let domain = record.domain.clone();
+        let bootstrap = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain, &record.path])
+            .output();
+        let loaded = matches!(bootstrap, Ok(output) if output.status.success())
+            || launchd_service_loaded(&record);
+        if loaded {
+            restored.push(record.label);
+        } else {
+            failed.push(record);
+        }
+    }
+    if let Err(error) = write_recovery_services(journal_path, &failed) {
+        return invalid(error);
+    }
+    Response::ServicesRestored {
+        restored,
+        failed: failed.into_iter().map(|record| record.label).collect(),
+    }
+}
+
+fn flush_dns_cache() -> Response {
+    let output = match Command::new("/usr/bin/dscacheutil")
+        .args(["-flushcache"])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => return invalid(format!("cannot flush the DNS cache: {error}")),
+    };
+    if !output.status.success() {
+        return invalid("the DNS cache flush failed".to_string());
+    }
+    let _ = Command::new("/usr/bin/killall")
+        .args(["-HUP", "mDNSResponder"])
+        .output();
+    Response::Ok
 }
 
 fn parse_permit_servers(rules: &[String]) -> Option<Vec<SocketAddr>> {
@@ -1229,6 +1765,55 @@ mod tests {
     }
 
     #[test]
+    fn apply_bypass_toggles_private_direct_and_rejects_windows_prefixes() {
+        let mut state = State::default();
+        assert_eq!(
+            state
+                .apply(Request::ApplyBypass {
+                    prefixes: Vec::new(),
+                    private_direct: true,
+                })
+                .0,
+            Response::Ok
+        );
+        assert!(state.private_direct);
+        assert_eq!(
+            state
+                .apply(Request::ApplyBypass {
+                    prefixes: Vec::new(),
+                    private_direct: false,
+                })
+                .0,
+            Response::Ok
+        );
+        assert!(!state.private_direct);
+        let rejected = state
+            .apply(Request::ApplyBypass {
+                prefixes: vec!["203.0.113.0/24".to_string()],
+                private_direct: true,
+            })
+            .0;
+        assert!(matches!(
+            rejected,
+            Response::Rejected {
+                reason: RejectReason::Invalid { ref detail }
+            } if detail.contains("only supported by the Windows helper")
+        ));
+        assert!(!state.private_direct);
+        state.kill_switch = true;
+        assert_eq!(
+            state
+                .apply(Request::ApplyBypass {
+                    prefixes: Vec::new(),
+                    private_direct: true,
+                })
+                .0,
+            Response::Ok
+        );
+        assert!(!state.private_direct);
+    }
+
+    #[test]
     fn parses_server_permit_from_firewall_rules() {
         let servers = parse_permit_servers(&[
             "ip daddr 203.0.113.9 tcp dport 443 accept".to_string(),
@@ -1246,5 +1831,150 @@ mod tests {
             parse_permit_servers(&["ip daddr 2001:db8::8 tcp dport 8443 accept".to_string()])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parses_lsof_port_owners_and_classifies_identity() {
+        let fixture = "p501\ncExampleDNS\nPUDP\nn127.0.0.1:53\np99\ncordonnanzd\nPUDP\nn127.0.0.1:53\np7\nclaunchd\nPTCP\nn*:53\n";
+        let owners = parse_lsof_port_owners(fixture, 53);
+        assert_eq!(owners.len(), 3);
+        let ordinary = owners
+            .iter()
+            .find(|owner| owner.pid == 501)
+            .expect("ordinary owner");
+        assert_eq!(ordinary.transport, PortTransport::Udp);
+        assert_eq!(ordinary.address, "127.0.0.1:53");
+        assert_eq!(ordinary.process_name, "ExampleDNS");
+        assert!(!ordinary.protected && !ordinary.own_product);
+        assert!(ordinary.identity.contains("501"));
+        assert!(
+            owners
+                .iter()
+                .any(|owner| owner.pid == 99 && owner.own_product)
+        );
+        assert!(owners.iter().any(|owner| owner.pid == 7 && owner.protected));
+
+        let filtered = parse_lsof_port_owners(fixture, 54);
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn launchd_labels_classify_service_owners_and_protect_apple_jobs() {
+        let labels = parse_launchctl_list_pids(
+            "PID\tStatus\tLabel\n501\t0\tcom.example.dnscrypt-proxy\n7\t-9\tcom.apple.mDNSResponder\n-\t0\tcom.apple.idle\nbad\t0\tcom.example.invalid\n",
+        );
+        assert_eq!(
+            labels.get(&501).map(String::as_str),
+            Some("com.example.dnscrypt-proxy")
+        );
+        assert_eq!(
+            labels.get(&7).map(String::as_str),
+            Some("com.apple.mDNSResponder")
+        );
+        assert!(!labels.contains_key(&1));
+        let mut owners = vec![
+            PortOwner {
+                transport: PortTransport::Udp,
+                address: "127.0.0.1:53".to_string(),
+                pid: 501,
+                process_name: "dnscrypt-proxy".to_string(),
+                app_label: None,
+                service_name: None,
+                protected: false,
+                own_product: false,
+                identity: "501".to_string(),
+            },
+            PortOwner {
+                transport: PortTransport::Udp,
+                address: "127.0.0.1:53".to_string(),
+                pid: 7,
+                process_name: "mDNSResponder".to_string(),
+                app_label: None,
+                service_name: None,
+                protected: false,
+                own_product: false,
+                identity: "7".to_string(),
+            },
+        ];
+        apply_launchd_labels(&mut owners, &labels);
+        assert_eq!(
+            owners[0].service_name.as_deref(),
+            Some("com.example.dnscrypt-proxy")
+        );
+        assert!(!owners[0].protected);
+        assert!(owners[1].protected);
+        assert!(owners[1].service_name.is_none());
+
+        let printed = "system/com.example.dnscrypt-proxy = {\n\tpath = /Library/LaunchDaemons/com.example.dnscrypt-proxy.plist\n\tstate = running\n}\n";
+        assert_eq!(
+            parse_launchctl_path(printed).as_deref(),
+            Some("/Library/LaunchDaemons/com.example.dnscrypt-proxy.plist")
+        );
+        assert_eq!(
+            parse_launchctl_path("system/x = {\n\tpath = relative.plist\n}\n"),
+            None
+        );
+        assert_eq!(
+            parse_launchctl_path("system/x = {\n\tpath = /tmp/evil\n}\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn recovery_service_journal_round_trips_launchd_records() {
+        let records = vec![
+            RecoveryServiceRecord {
+                domain: "system".to_string(),
+                label: "com.example.dnscrypt-proxy".to_string(),
+                path: "/Library/LaunchDaemons/com.example.dnscrypt-proxy.plist".to_string(),
+            },
+            RecoveryServiceRecord {
+                domain: "gui/501".to_string(),
+                label: "com.example.agent".to_string(),
+                path: "/Library/LaunchAgents/com.example.agent.plist".to_string(),
+            },
+        ];
+        let formatted = format_recovery_services(&records);
+        assert_eq!(parse_recovery_services(&formatted), records);
+        let rejected = parse_recovery_services(
+            "system\tinvalid label\t/Library/LaunchDaemons/x.plist\nsystem\tcom.example.ok\trelative.plist\nsystem\tcom.example.ok\t/tmp/x\n",
+        );
+        assert!(rejected.is_empty());
+        assert!(!valid_launchd_label("-evil"));
+        assert!(!valid_launchd_domain("system/extra"));
+        assert!(valid_launchd_domain("gui/501"));
+    }
+
+    #[test]
+    fn recovery_requests_validate_port_and_status_shape() {
+        let mut state = State::default();
+        let (status, _) = state.apply(Request::HelperStatus);
+        match status {
+            Response::HelperStatus(info) => {
+                assert_eq!(info.protocol, ordonnanz_ipc::PROTOCOL_VERSION);
+                assert!(info.capabilities.iter().any(|cap| cap == "port-owner-list"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let (rejected, _) = state.apply(Request::ListPortOwners { port: 80 });
+        assert!(matches!(
+            rejected,
+            Response::Rejected {
+                reason: RejectReason::Invalid { .. }
+            }
+        ));
+        let (rejected, _) = state.apply(Request::StopPortOwner {
+            port: 53,
+            transport: PortTransport::Udp,
+            address: "127.0.0.1:53".to_string(),
+            pid: 42,
+            identity: "stale".to_string(),
+        });
+        assert!(matches!(
+            rejected,
+            Response::Rejected {
+                reason: RejectReason::Invalid { .. }
+            }
+        ));
     }
 }

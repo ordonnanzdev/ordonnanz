@@ -2057,6 +2057,54 @@
           }
         }
       },
+      "RecoveryOutcome": {
+        "type": "string",
+        "description": "Overall outcome of one recovery report.",
+        "enum": [
+          "recovered",
+          "retrying",
+          "failed",
+          "needs_confirmation",
+          "guide_only",
+          "skipped"
+        ]
+      },
+      "RecoveryStateView": {
+        "type": "object",
+        "description": "Compact recovery summary embedded in `StatusResponse`.",
+        "required": [
+          "report_id",
+          "outcome",
+          "attempts",
+          "pending_confirmations",
+          "summary"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of attempts recorded in the report.",
+            "minimum": 0
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/RecoveryOutcome",
+            "description": "Current or terminal outcome of that report."
+          },
+          "pending_confirmations": {
+            "type": "integer",
+            "description": "Number of findings waiting for one explicit confirmation.",
+            "minimum": 0
+          },
+          "report_id": {
+            "type": "string",
+            "description": "Identifier of the latest report."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Plain-language safe summary."
+          }
+        }
+      },
       "RoutingAction": {
         "oneOf": [
           {
@@ -2795,7 +2843,7 @@
           "binary_bytes": {
             "type": "integer",
             "format": "int64",
-            "description": "Size in bytes of the running daemon executable image captured at startup.",
+            "description": "Size in bytes of the active core executable, including a promoted live worker.",
             "minimum": 0
           },
           "bytes_down": {
@@ -2874,6 +2922,17 @@
             ],
             "description": "The daemon intends to resume the interrupted tunnel automatically."
           },
+          "recovery": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RecoveryStateView",
+                "description": "Compact summary of the latest Auto Recovery round, when one ran."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "resolver": {
             "type": [
               "string",
@@ -2931,7 +2990,7 @@
           },
           "version": {
             "type": "string",
-            "description": "Semantic version reported by the running daemon binary."
+            "description": "Semantic version reported by the running core build, including a promoted live worker."
           }
         }
       },

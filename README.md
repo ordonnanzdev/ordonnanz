@@ -25,7 +25,8 @@ check which apps the suggested mode covers before accepting it. Setup leaves
 the VPN disconnected.
 
 Already running a desktop TUN? Check [Live Update](docs/book/src/desktop-distribution.md#live-update)
-before opening a downloaded installer. A manual install cannot start the handoff.
+before opening a downloaded installer. Opening the installer directly cannot start the handoff.
+On macOS, `update-installer.sh` in the local handoff folder starts it for a supported active tunnel.
 
 For slow requests after connecting, check [connection reuse](docs/book/src/desktop.md#reusing-tunnel-connections)
 and [service timings](docs/book/src/troubleshooting.md#slow-first-request-or-repeated-tls-setup).

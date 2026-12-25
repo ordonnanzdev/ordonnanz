@@ -375,6 +375,35 @@ fn check_route<'a>(
     check_balancers(config, tree, outbound_tags, &mut referenced, diagnostics);
 
     for (index, rule) in config.route.rules.iter().enumerate() {
+        for (matcher_index, pattern) in rule.domain_regex.iter().enumerate() {
+            if let Err(error) =
+                ordonnanz_route::validate_domain_regexes(std::slice::from_ref(pattern))
+            {
+                let reason = error
+                    .lines()
+                    .last()
+                    .unwrap_or("invalid regular expression")
+                    .trim();
+                push_error(
+                    diagnostics,
+                    tree,
+                    DiagCode::Ord3104,
+                    format!("/route/rules/{index}/domain_regex/{matcher_index}"),
+                    format!("route rule {index} has invalid domain_regex: {reason}"),
+                );
+            }
+        }
+        for (matcher_index, cidr) in rule.ip_cidr.iter().enumerate() {
+            if cidr.parse::<ipnet::IpNet>().is_err() {
+                push_error(
+                    diagnostics,
+                    tree,
+                    DiagCode::Ord3104,
+                    format!("/route/rules/{index}/ip_cidr/{matcher_index}"),
+                    format!("route rule {index} has invalid ip_cidr `{cidr}`"),
+                );
+            }
+        }
         let Some(outbound) = rule.outbound.as_deref() else {
             continue;
         };

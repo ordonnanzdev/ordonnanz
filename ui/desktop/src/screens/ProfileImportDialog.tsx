@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { profilesApi, type ImportResponse, type SubscriptionListResponse } from "../daemonApi";
 import { notify } from "../notifications";
 import { Badge, Button, Dialog, DialogActions, ErrorBanner, StatusBadge, TextAreaField, TextField } from "../components/ui";
+import { useDesktopLayout } from "../desktopLayout";
 import { describeFailure } from "./SettingsScreen";
 import { SubscriptionsPanel } from "./SubscriptionsPanel";
 
@@ -21,6 +22,7 @@ export function ProfileImportDialog({
   onSubscriptionAdded: (name: string) => Promise<void>;
   onClose: () => void;
 }) {
+  const { layout } = useDesktopLayout();
   const [providerUrl, setProviderUrl] = useState<string | null>(initialMode === "subscription" ? "" : null);
   const [source, setSource] = useState("");
   const [manualName, setManualName] = useState<string | null>(null);
@@ -66,6 +68,7 @@ export function ProfileImportDialog({
 
   return (
     <Dialog open title={providerUrl === null ? "Import profile" : "Add subscription"}
+      guidance={providerUrl === null ? "A provider subscription can add and update a group of profiles." : undefined}
       size={providerUrl === null ? "default" : "wide"} onClose={() => { if (!busy) onClose(); }}
       footer={providerUrl === null && <DialogActions dismiss={
         <Button disabled={busy} onClick={onClose}>Cancel</Button>
@@ -85,15 +88,14 @@ export function ProfileImportDialog({
           value={source} disabled={busy} onChange={(event) => {
             setSuggestion("");
             setSource(event.target.value);
-          }} hint={`The profile will be saved in ${group}.`} />
+          }} essentialHint hint={layout === "compact" ? `Destination: ${group}` : `The profile will be saved in ${group}.`} />
         <TextField label="Profile name" shortcut="profiles.import-name" value={name} disabled={busy}
           onChange={(event) => setManualName(event.target.value)}
           hint="The name is filled from the pasted link when available. You can edit it before importing." />
-        <p className="ui-field__hint">A provider subscription can add and update a group of profiles.</p>
-        <Button size="sm" disabled={busy} onClick={() => {
+        <div className="ui-actions-end ui-action-footer"><Button size="sm" disabled={busy} onClick={() => {
           const pasted = source.trim();
           setProviderUrl(/^https?:\/\//i.test(pasted) ? pasted : "");
-        }}>Add subscription</Button>
+        }}>Add subscription</Button></div>
         {error && <ErrorBanner message={error} />}
         {result && (
           <div role="status">

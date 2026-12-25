@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import QRCode from "qrcode";
-import { Button, Dialog, DialogActions, Panel, TextAreaField, TextField } from "./components/ui";
+import { Button, Dialog, DialogActions, DialogPresence, Panel } from "./components/ui";
 import { CopyButton } from "./components/CopyButton";
+import { SecretInput } from "./components/SecretInput";
 import type { DeepLinkAction } from "./deepLinks";
 
 const cx = (...values: Array<string | false | null | undefined>): string =>
@@ -65,11 +66,18 @@ export interface SharePanelProps {
 
 export const SharePanel = ({ title = "Share profile", link, onImport }: SharePanelProps) => {
   return (
-    <Panel title={title} description="Scan the QR code with another device or copy the link.">
+    <Panel title={title} guidance="Scan the QR code with another device or copy the link.">
       <div className="share-panel">
         <QrCode value={link} label="Profile share QR code" />
         <div className="share-panel__details">
-          <TextField label="Share link" value={link} readOnly ltr onFocus={(event) => event.target.select()} />
+          <SecretInput
+            id="share-link"
+            label="Share link"
+            value={link}
+            onChange={() => undefined}
+            dir="ltr"
+            readOnly
+          />
           <div className="share-panel__actions">
             <CopyButton label="Copy link" getText={() => link} />
             {onImport && (
@@ -163,14 +171,18 @@ const QrImportBody = ({
       aria-label="Choose QR image"
       onChange={onFile}
     />
-    <TextAreaField
-      label="Share link"
-      value={manual}
-      ltr
-      rows={3}
-      onChange={(event) => onManual(event.target.value)}
-      hint={status}
-    />
+    <div className="ui-field">
+      <label className="ui-field__label" htmlFor="share-import-link">Share link</label>
+      <SecretInput
+        id="share-import-link"
+        label="Share link"
+        value={manual}
+        onChange={onManual}
+        dir="ltr"
+        describedBy="share-import-status"
+      />
+      <p id="share-import-status" className="ui-field__hint">{status}</p>
+    </div>
     <div>
       <Button variant="primary" disabled={!manual.trim()} onClick={onImport}>
         Review import
@@ -192,44 +204,48 @@ export const DeepLinkConfirmation = ({
   useEffect(() => {
     setConfirmed(false);
   }, [action]);
-  if (!action || !("requires_confirmation" in action)) return null;
+  const pending = action && "requires_confirmation" in action ? action : null;
   return (
-    <Dialog
-      open
-      title={action.action === "connect" ? "Confirm connection from link" : "Confirm import from link"}
-      onClose={onCancel}
-      footer={<DialogActions dismiss={
-        <Button onClick={onCancel}>Cancel</Button>
-      } actions={
-        <Button
-            variant="primary"
-            disabled={!confirmed}
-            onClick={() => {
-              onConfirm(action);
-            }}
-          >
-            {action.action === "connect" ? "Connect" : "Import profile"}
-          </Button>
-      } />}
-    >
-      <label className="ui-switch-row">
-        <span>
-          {action.action === "connect"
-            ? `Enable the connection for ${action.profile ?? "the active profile"}?`
-            : "Import this share link into profiles without activating it?"}
-        </span>
-        <input
-          type="checkbox"
-          checked={confirmed}
-          onChange={(event) => setConfirmed(event.target.checked)}
-        />
-      </label>
-      {action.action === "import" && (
-        <p className="ui-code" dir="ltr">
-          {action.link.slice(0, 96)}
-          {action.link.length > 96 ? "…" : ""}
-        </p>
+    <DialogPresence present={pending !== null}>
+      {pending && (
+        <Dialog
+          open
+          title={pending.action === "connect" ? "Confirm connection from link" : "Confirm import from link"}
+          onClose={onCancel}
+          footer={<DialogActions dismiss={
+            <Button onClick={onCancel}>Cancel</Button>
+          } actions={
+            <Button
+              variant="primary"
+              disabled={!confirmed}
+              onClick={() => {
+                onConfirm(pending);
+              }}
+            >
+              {pending.action === "connect" ? "Connect" : "Import profile"}
+            </Button>
+          } />}
+        >
+          <label className="ui-switch-row">
+            <span>
+              {pending.action === "connect"
+                ? `Enable the connection for ${pending.profile ?? "the active profile"}?`
+                : "Import this share link into profiles without activating it?"}
+            </span>
+            <input
+              type="checkbox"
+              checked={confirmed}
+              onChange={(event) => setConfirmed(event.target.checked)}
+            />
+          </label>
+          {pending.action === "import" && (
+            <p className="ui-code" dir="ltr">
+              {pending.link.slice(0, 96)}
+              {pending.link.length > 96 ? "…" : ""}
+            </p>
+          )}
+        </Dialog>
       )}
-    </Dialog>
+    </DialogPresence>
   );
 };

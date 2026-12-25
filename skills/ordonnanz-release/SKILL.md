@@ -66,13 +66,21 @@ distribution. Never reuse an earlier installer based on its name or version.
   recheck SHA-256 after copying. Preserve earlier files and report untested
   platforms. Stop the affected handoff on a payload or architecture mismatch.
 - For an unsigned local macOS handoff, copy `packaging/macos/prepare-installer.sh`
-  beside the PKG. After the checksum instructions in the handoff README, recommend
-  `bash ./prepare-installer.sh` from the installer folder for a trusted build.
-  Show `xattr -d com.apple.quarantine` with the actual PKG path under `~/Downloads`
-  as the manual alternative. The script finds every Ordonnanz macOS PKG beside itself
-  regardless of version, architecture label or signing suffix, removes only their
-  quarantine attribute, and confirms when each PKG is ready to open. Keep the release
-  signing and notarization requirements for distribution.
+  and `packaging/macos/update-installer.sh` beside the PKG. After the checksum
+  instructions in the handoff README, recommend `bash ./update-installer.sh` for
+  updates: it verifies the checksum when `SHA256SUMS.txt` lists the PKG, clears
+  quarantine, and opens the PKG in Installer. On an active supported TUN session with
+  the background surfaces agent running, it first prepares Live Update, promotes the
+  installed worker afterward, and reopens the new app without dropping the connection;
+  otherwise it closes the running desktop and managed core before opening Installer and
+  reopens the updated app after Installer closes. Verify with
+  `python3 packaging/macos/test_update_installer.py`. Recommend
+  `bash ./prepare-installer.sh` when only quarantine removal is needed; it finds
+  every Ordonnanz macOS PKG beside itself regardless of version, architecture label
+  or signing suffix and confirms when each PKG is ready to open. Show
+  `xattr -d com.apple.quarantine` with the actual PKG path under `~/Downloads` as the
+  manual alternative. Keep the release signing and notarization requirements for
+  distribution.
 
 ## Preconditions
 

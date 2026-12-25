@@ -1,9 +1,10 @@
 import { notify } from "../notifications";
 import { useEffect, useMemo, useState } from "react";
-import { TruncatedText } from "../components/TruncatedText";
+import { SecretInput, SecretTextArea } from "../components/SecretInput";
 import { TestUrlField } from "../components/TestUrlField";
 import { CheckForUpdatesButton } from "../components/ReleaseUpdate";
 import { useI18n } from "../i18n";
+import { useDesktopLayout } from "../desktopLayout";
 import {
   settingsApi,
   type CapabilityView,
@@ -33,6 +34,7 @@ import {
 import { currentPlatform, type DesktopPlatform } from "../platform";
 import {
   Button,
+  ContextHelp,
   Dialog,
   DialogActions,
   ErrorBanner,
@@ -45,6 +47,7 @@ import {
   Tabs,
   TextAreaField,
   TextField,
+  Toolbar,
 } from "../components/ui";
 import { describeFailure } from "./SettingsScreen";
 
@@ -151,6 +154,8 @@ export const CoreScreen = ({
   onOpenPermissions,
 }: CoreScreenProps) => {
   const { t } = useI18n();
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const [saved, setSaved] = useState<SettingsDocument | null>(initial?.settings ?? null);
   const [draft, setDraft] = useState<SettingsDocument | null>(initial?.settings ?? null);
   const [capabilities, setCapabilities] = useState<CapabilityView[]>(initial?.capabilities ?? []);
@@ -430,26 +435,37 @@ export const CoreScreen = ({
         />
       )}
       <LiveRegion message={saving ? "Saving changes…" : dirty ? "Unsaved changes" : ""} />
-      <div className="settings-toolbar">
-        <p className="ui-field__hint">
-          <TruncatedText
-            text="Install the core and configure daemon-backed connection, testing, subscription, logging and integration defaults. Changes are validated by the daemon before they become active."
-            maxChars={140}
-          />
-        </p>
-        <div className="settings-toolbar__actions">
+      <Toolbar
+        className="settings-toolbar"
+        label="Core settings"
+        actions={<>
           <Button shortcut="core.reset" onClick={() => setConfirmReset(true)} disabled={saving}>
             {t("common.reset")}
           </Button>
           <Button shortcut="core.save" variant="primary" loading={saving} disabled={!dirty || saving} onClick={save}>
             {t("common.save")}
           </Button>
+        </>}
+      >
+        <div className={compact ? "ui-help-row" : "settings-toolbar__intro"}>
+        <strong>Core settings</strong>
+        <ContextHelp label="About core settings">
+          <p className="ui-field__hint">
+            Install the core and configure daemon-backed connection, testing, subscription, logging and integration defaults. Changes are validated by the daemon before they become active.
+          </p>
+        </ContextHelp>
+        {!compact && (
+          <p className="ui-field__hint">
+            Install the core and configure daemon-backed connection, testing, subscription, logging and integration defaults. Changes are validated before they become active.
+          </p>
+        )}
         </div>
-      </div>
+      </Toolbar>
 
       <div className="settings-tabs">
         <Tabs
           ariaLabel="Core sections"
+          orientation="vertical"
           active={activeSection}
           onChange={setActiveSection}
           keepMounted
@@ -457,13 +473,17 @@ export const CoreScreen = ({
             {
               id: "core-install",
               label: "Install & PATH",
+              group: "Runtime",
+              icon: "download",
               shortcut: "core.tab.install",
               content: (
                 <div className="core-panel-stack">
                   <Panel
                     id="core-install"
                     title="Core installation"
-                    description="Install the core daemon, CLI, server and MCP helper plus manual pages and complete documentation for this user."
+                    guidance={compact
+                      ? "Installs the daemon, CLI, server, helpers and documentation for your account using bundled files."
+                      : "Install the core daemon, CLI, server and MCP helper plus manual pages and complete documentation for this user. Installation copies files only for your account and never downloads anything."}
                     actions={
                       coreStatus ? (
                         <StatusBadge status={coreStatus.installed ? "supported" : "unavailable"} />
@@ -492,50 +512,51 @@ export const CoreScreen = ({
                               ? "The bundled core is ready to install."
                               : "The bundled core binaries could not be found."}
                         </p>
-                        <p className="ui-field__hint" role="note">
-                          This installs the core daemon (<code dir="ltr">ordonnanzd</code>),
-                          command-line client (<code dir="ltr">ordonnanz</code>), helper,
-                          server and MCP binaries, plus manual pages and the complete user
-                          guide. Installation copies files only for your user account and
-                          never downloads anything.
-                        </p>
-                        <div className="core-install-locations">
-                          <div>
-                            <span className="core-install-label">Platform</span>
-                            <span>{platformLabel(coreStatus.platform)}</span>
-                          </div>
-                          <div>
-                            <span className="core-install-label">Binaries</span>
-                            <code className="core-path-code" dir="ltr">{coreStatus.binaries_dir}</code>
-                          </div>
-                          <div>
-                            <span className="core-install-label">Manual pages</span>
-                            <code className="core-path-code" dir="ltr">{coreStatus.man_dir}</code>
-                          </div>
-                          <div>
-                            <span className="core-install-label">Documentation</span>
-                            <code className="core-path-code" dir="ltr">{coreStatus.docs_dir}</code>
-                          </div>
+                        <div className="core-install-overview">
+                          <section className="core-install-card" aria-label="Installation paths">
+                            <h4>Installation paths</h4>
+                            <div className="core-install-locations">
+                              <div>
+                                <span className="core-install-label">Platform</span>
+                                <span>{platformLabel(coreStatus.platform)}</span>
+                              </div>
+                              <div>
+                                <span className="core-install-label">Binaries</span>
+                                <code className="core-path-code" dir="ltr">{coreStatus.binaries_dir}</code>
+                              </div>
+                              <div>
+                                <span className="core-install-label">Manual pages</span>
+                                <code className="core-path-code" dir="ltr">{coreStatus.man_dir}</code>
+                              </div>
+                              <div>
+                                <span className="core-install-label">Documentation</span>
+                                <code className="core-path-code" dir="ltr">{coreStatus.docs_dir}</code>
+                              </div>
+                            </div>
+                          </section>
+                          <section className="core-install-card" aria-label="Installed components">
+                            <h4>Installed components and documentation</h4>
+                            <ul className="core-binary-list" aria-label="Core binaries">
+                              {coreStatus.binaries.map((binary) => (
+                                <li key={binary.name}>
+                                  <StatusBadge status={binary.installed ? "installed" : "missing"} />
+                                  <strong dir="ltr">{binary.name}</strong>
+                                  <code className="core-path-code" dir="ltr">{binary.path}</code>
+                                </li>
+                              ))}
+                            </ul>
+                            <p className="ui-field__hint">
+                              Manual pages: {coreStatus.man_pages_installed ? "installed" : "not installed"}
+                              {" "}({coreStatus.man_pages.length}) · Documentation:{" "}
+                              {coreStatus.docs_installed ? "installed" : "not installed"} ({coreStatus.doc_count} pages)
+                              {coreStatus.source_dir && (
+                                <>
+                                  {" "}· Source: <code dir="ltr">{coreStatus.source_dir}</code>
+                                </>
+                              )}
+                            </p>
+                          </section>
                         </div>
-                        <ul className="core-binary-list" aria-label="Core binaries">
-                          {coreStatus.binaries.map((binary) => (
-                            <li key={binary.name}>
-                              <StatusBadge status={binary.installed ? "installed" : "missing"} />
-                              <strong dir="ltr">{binary.name}</strong>
-                              <code className="core-path-code" dir="ltr">{binary.path}</code>
-                            </li>
-                          ))}
-                        </ul>
-                        <p className="ui-field__hint">
-                          Manual pages: {coreStatus.man_pages_installed ? "installed" : "not installed"}
-                          {" "}({coreStatus.man_pages.length}) · Documentation:{" "}
-                          {coreStatus.docs_installed ? "installed" : "not installed"} ({coreStatus.doc_count} pages)
-                          {coreStatus.source_dir && (
-                            <>
-                              {" "}· Source: <code dir="ltr">{coreStatus.source_dir}</code>
-                            </>
-                          )}
-                        </p>
                         {!coreStatus.can_install && coreStatus.source_missing.length > 0 && (
                           <p className="ui-field__error" role="alert">
                             Missing source binaries: {coreStatus.source_missing.join(", ")}.
@@ -543,7 +564,7 @@ export const CoreScreen = ({
                             its bundled core, then retry.
                           </p>
                         )}
-                        <div dir="ltr">
+                        <div dir="ltr" className={compact ? "ui-action-footer" : undefined}>
                           <DialogActions dismiss={
                             <>
                               {(coreStatus.can_uninstall ?? coreStatus.binaries.some((binary) => binary.installed)) && (
@@ -592,13 +613,15 @@ export const CoreScreen = ({
                     <Panel
                       id="core-path"
                       title="Add core to PATH"
-                      description={
-                        windowsPaths
+                      guidance={
+                        compact
+                          ? `Add ${coreStatus.path_entry} to PATH to run the core from a new terminal. Existing terminals keep their old PATH.`
+                          : windowsPaths
                           ? "Expose the installed core commands to new terminals through your Windows user environment PATH."
                           : "Expose the installed core commands to terminal sessions for the shells available on this platform."
                       }
                     >
-                      <p className="ui-field__hint" role="note">
+                      {!compact && <p className="ui-field__hint" role="note">
                         The core is installed at{" "}
                         <code className="core-path-code" dir="ltr">{coreStatus.path_entry}</code>.
                         {windowsPaths ? (
@@ -612,7 +635,7 @@ export const CoreScreen = ({
                         )}
                         <code dir="ltr">ordonnanz</code>,{" "}
                         <code dir="ltr">ordonnanzd</code> and the manual pages by name.
-                      </p>
+                      </p>}
                       <ul className="core-path-list">
                         {pathTargets.map((target) => (
                           <li key={target.id} className="core-path-target">
@@ -646,13 +669,15 @@ export const CoreScreen = ({
                           </li>
                         ))}
                       </ul>
-                      <p className="ui-field__hint">
+                      {compact ? <p className="ui-field__hint">
+                        {pathTargets.length ? "Open a new terminal after changing PATH." : "No PATH targets reported."}
+                      </p> : <p className="ui-field__hint">
                         After changing PATH, open a new terminal window. Existing terminals keep the
                         old PATH until they are restarted.{" "}
                         {windowsPaths
                           ? "The installer updates only the HKCU user PATH environment variable and preserves other entries."
                           : "The app adds or removes only its marked Ordonnanz block. If you added the directory yourself, edit that line in your shell profile."}
-                      </p>
+                      </p>}
                     </Panel>
                   )}
                 </div>
@@ -661,28 +686,30 @@ export const CoreScreen = ({
             {
               id: "core-connection",
               label: "Connection",
+              group: "Runtime",
+              icon: "network",
               shortcut: "core.tab.connection",
               content: (
                 <Panel
                   id="core-connection"
                   title={t("settings.connection")}
-                  description="Tunnel or system-proxy mode and local listener options for the daemon core."
+                  guidance="Tunnel or system-proxy mode and local listener options for the daemon core."
                 >
                   {tunCap && (
                     <p className="settings-capability" data-supported={String(tunCap.supported)}>
                       <StatusBadge status={tunCap.supported ? "supported" : "unimplemented"} />
-                      <TruncatedText text={tunCap.detail} maxChars={110} />
+                      {tunCap.detail}
                     </p>
                   )}
                   {systemProxyCap && (
                     <p className="settings-capability" data-supported={String(systemProxyCap.supported)}>
                       <StatusBadge status={systemProxyCap.supported ? "supported" : "unimplemented"} />
-                      <TruncatedText text={systemProxyCap.detail} maxChars={110} />
+                      {systemProxyCap.detail}
                     </p>
                   )}
                   {currentModeIssue && (
                     <p className="ui-field__error" role="alert">
-                      <TruncatedText text={currentModeIssue} maxChars={140} />
+                      {currentModeIssue}
                     </p>
                   )}
                   {showNativeSetupTip && nativeSetupIssue && (
@@ -690,7 +717,7 @@ export const CoreScreen = ({
                       <div className="connection-tip__body">
                         <strong>Native macOS VPN profile (TUN) is disabled until setup is complete</strong>
                         <p className="ui-field__hint connection-tip__text">
-                          <TruncatedText text={nativeSetupIssue} maxChars={200} />
+                          {nativeSetupIssue}
                         </p>
                       </div>
                       {onOpenPermissions && (
@@ -775,7 +802,7 @@ export const CoreScreen = ({
                               .filter((line) => line.length > 0);
                           })
                         }
-                        hint="Optional, off by default. One IPv4 or IPv6 CIDR per line (for example 192.168.0.0/16). Bypassed traffic goes outside the tunnel, is not captured and does not appear in the flow ledger; large lists can slow route changes."
+                        essentialHint hint="Optional, off by default. Add non-private IPv4 or IPv6 CIDRs that must bypass the tunnel, one per line. Private IPv4/IPv6 networks are permitted automatically when Route private networks directly is on. Bypassed traffic goes outside the tunnel, is not captured and does not appear in the flow ledger; large lists can slow route changes."
                       />
                     )}
                   </div>
@@ -784,7 +811,7 @@ export const CoreScreen = ({
                       checked={draft.connection.strict_route ?? true}
                       onChange={(checked) => update((next) => { next.connection.strict_route = checked; })}
                       label="Strict route (block off-tunnel DNS and DNS-over-TLS)"
-                      hint="On by default. Blocks non-permitted outbound port 53 and 853 traffic outside loopback and ordonnanz paths. Turning it off is explicit and may allow DNS leaks to bypass the tunnel; DNS-over-HTTPS on port 443 is not covered by this rule."
+                      essentialHint hint="On by default. Blocks non-permitted outbound port 53 and 853 traffic outside loopback and ordonnanz paths. Turning it off is explicit and may allow DNS leaks to bypass the tunnel; DNS-over-HTTPS on port 443 is not covered by this rule."
                     />
                   )}
                   <Switch
@@ -792,14 +819,14 @@ export const CoreScreen = ({
                     onChange={(checked) => update((next) => { next.connection.allow_lan = checked; })}
                     shortcut="core.allow-lan"
                     label="Allow LAN clients to use the local proxy"
-                    hint="Binds the local proxy on 0.0.0.0 instead of loopback."
+                    essentialHint hint="Binds the local proxy on 0.0.0.0 instead of loopback."
                   />
                   <Switch
                     checked={draft.connection.allow_insecure_tls}
                     onChange={(checked) => update((next) => { next.connection.allow_insecure_tls = checked; })}
                     shortcut="core.insecure-tls"
                     label="Allow insecure TLS where a profile explicitly permits it"
-                    hint="Only stored preference; certificate validation stays enforced unless the profile opts in."
+                    essentialHint hint="Only stored preference; certificate validation stays enforced unless the profile opts in."
                   />
                 </Panel>
               ),
@@ -807,12 +834,14 @@ export const CoreScreen = ({
             {
               id: "core-limits",
               label: "Connection limits",
+              group: "Runtime",
+              icon: "gauge",
               shortcut: "core.tab.limits",
               content: (
                 <Panel
                   id="core-limits"
                   title="Connection limits"
-                  description="Set memory use for local proxy transfers and tune tunnel performance."
+                  guidance="Set memory use for local proxy transfers and tune tunnel performance. Raise the budget if pages wait during downloads; lower it to save buffer memory. Socket and protocol memory are separate."
                 >
                   <div className="settings-fields">
                     <TextField
@@ -823,13 +852,10 @@ export const CoreScreen = ({
                       max={4096}
                       value={draft.connection.max_connections ?? 384}
                       onChange={(event) => update((next) => { next.connection.max_connections = Number(event.target.value); })}
-                      hint="Default 384 units (3 MiB). Each connection starts with 4 KiB of read buffers. Busy transfers can use more. New connections wait when the budget is full."
+                      hint={compact ? "Default 384 units (3 MiB). Raise the budget if new connections wait during downloads, or lower it to save memory. Save to apply."
+                        : "Default 384 units (3 MiB). Each connection starts with 4 KiB of read buffers. Busy transfers can use more. New connections wait when the budget is full."}
                     />
                   </div>
-                  <p className="ui-field__hint">
-                    Raise the budget if pages wait during downloads. Lower it to save buffer memory.
-                    Socket and protocol memory are separate. Save to apply the budget.
-                  </p>
                   <h3>Advanced tunnel settings</h3>
                   {bufferKiB === undefined || queueChunks === undefined || pollMs === undefined ? (
                     <p className="ui-field__hint">Update the core to tune tunnel memory and CPU usage.</p>
@@ -962,12 +988,14 @@ export const CoreScreen = ({
             {
               id: "core-testing",
               label: "Testing defaults",
+              group: "Defaults",
+              icon: "activity",
               shortcut: "core.tab.testing",
               content: (
                 <Panel
                   id="core-testing"
                   title="Testing defaults"
-                  description="Used by network test jobs and latency checks run by the daemon."
+                  guidance="Used by network test jobs and latency checks run by the daemon."
                 >
                   <TestUrlField
                     label="Test URL"
@@ -1022,12 +1050,14 @@ export const CoreScreen = ({
             {
               id: "core-subscriptions",
               label: "Subscriptions",
+              group: "Defaults",
+              icon: "layers",
               shortcut: "core.tab.subscriptions",
               content: (
                 <Panel
                   id="core-subscriptions"
                   title={t("settings.subscriptions")}
-                  description="Defaults for new subscription providers used by the daemon."
+                  guidance="Defaults for new subscription providers used by the daemon."
                 >
                   <div className="settings-fields">
                     <TextField
@@ -1038,43 +1068,61 @@ export const CoreScreen = ({
                       value={draft.subscriptions.interval_secs}
                       onChange={(event) => update((next) => { next.subscriptions.interval_secs = Number(event.target.value); })}
                     />
-                    <TextField
-                      label="HWID"
-                      ltr
-                      value={draft.subscriptions.hwid}
-                      onChange={(event) => update((next) => { next.subscriptions.hwid = event.target.value; })}
-                      hint="Secret; never logged. Included in backups only when you turn on Include secrets in backup."
-                    />
+                    <div className="ui-field">
+                      <label className="ui-field__label" htmlFor="core-subscriptions-hwid">HWID</label>
+                      <SecretInput
+                        id="core-subscriptions-hwid"
+                        label="HWID"
+                        value={draft.subscriptions.hwid}
+                        onChange={(value) => update((next) => { next.subscriptions.hwid = value; })}
+                        dir="ltr"
+                        describedBy="core-subscriptions-hwid-hint"
+                      />
+                      <p id="core-subscriptions-hwid-hint" className="ui-field__hint">
+                        Masked by default with its own eye control; never logged. Included in backups only when you turn on Include secrets in backup.
+                      </p>
+                    </div>
                   </div>
-                  <TextAreaField
-                    label="Custom provider parameters (JSON)"
-                    ltr
-                    rows={3}
-                    value={JSON.stringify(draft.subscriptions.custom_params, null, 2)}
-                    onChange={(event) => {
-                      try {
-                        const parsed = JSON.parse(event.target.value) as Record<string, string>;
-                        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                          update((next) => { next.subscriptions.custom_params = parsed; });
+                  <div className="ui-field">
+                    <label className="ui-field__label" htmlFor="core-subscriptions-custom-params">
+                      Custom provider parameters (JSON)
+                    </label>
+                    <SecretTextArea
+                      id="core-subscriptions-custom-params"
+                      label="Custom provider parameters"
+                      rows={3}
+                      dir="ltr"
+                      describedBy="core-subscriptions-custom-params-hint"
+                      value={JSON.stringify(draft.subscriptions.custom_params, null, 2)}
+                      onChange={(value) => {
+                        try {
+                          const parsed = JSON.parse(value) as Record<string, string>;
+                          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                            update((next) => { next.subscriptions.custom_params = parsed; });
+                          }
+                        } catch {
+                          // Keep the previous valid object while the user is typing.
                         }
-                      } catch {
-                        // Keep the previous valid object while the user is typing.
-                      }
-                    }}
-                    hint="Secret; never logged. Included only when Include secrets in backup is on; keys/values are validated by the daemon."
-                  />
+                      }}
+                    />
+                    <p id="core-subscriptions-custom-params-hint" className="ui-field__hint">
+                      Masked by default; use the eye control to reveal and edit locally. Never logged; included in backups only when Include secrets in backup is on.
+                    </p>
+                  </div>
                 </Panel>
               ),
             },
             {
               id: "core-logging",
               label: "Logging",
+              group: "Defaults",
+              icon: "list",
               shortcut: "core.tab.logging",
               content: (
                 <Panel
                   id="core-logging"
                   title={t("settings.logging")}
-                  description="Log stream filtering and retention for the daemon core."
+                  guidance="Log stream filtering and retention for the daemon core."
                 >
                   <div className="settings-fields">
                     <SelectField
@@ -1108,17 +1156,19 @@ export const CoreScreen = ({
             {
               id: "core-integrations",
               label: "Integrations",
+              group: "System",
+              icon: "waypoints",
               shortcut: "core.tab.integrations",
               content: (
                 <Panel
                   id="core-integrations"
                   title={t("settings.integrations")}
-                  description="Local control API metadata, update channel and automatic update checks."
+                  guidance="Local control API metadata, update channel and automatic update checks."
                 >
                   {remoteBindCap && (
                     <p className="settings-capability" data-supported={String(remoteBindCap.supported)}>
                       <StatusBadge status={remoteBindCap.supported ? "supported" : "unimplemented"} />
-                      <TruncatedText text={remoteBindCap.detail} maxChars={110} />
+                      {remoteBindCap.detail}
                     </p>
                   )}
                   <div className="settings-fields">
@@ -1165,12 +1215,14 @@ export const CoreScreen = ({
             {
               id: "core-behavior",
               label: "Core behavior",
+              group: "System",
+              icon: "settings",
               shortcut: "core.tab.behavior",
               content: (
                 <Panel
                   id="core-behavior"
                   title="Background core behavior"
-                  description="What happens to the daemon core when you close or quit the desktop app."
+                  guidance="The core (ordonnanzd) is a separate background process. Save these options before quitting. If a separate service starts the core, that service controls whether it stays active. When Keep core running in background is on, quitting the app leaves the core running; Reconnect automatically remembers this profile when you open it again."
                 >
                   <div className="settings-fields">
                     <Switch
@@ -1188,18 +1240,6 @@ export const CoreScreen = ({
                       hint="After you quit while connected, reopening reconnects the same profile if the core was not kept in the background."
                     />
                   </div>
-                  <p className="ui-field__hint" role="note">
-                    The core (ordonnanzd) is a separate background process that carries the tunnel. When
-                    Keep core running in background is on, quitting the desktop app leaves only the core
-                    running and keeps an active connection connected; reopening the app reconnects to the
-                    same core and reads its live status, traffic, logs and settings from it. When it is
-                    off, quitting the app closes the core safely and restores the system proxy settings it
-                    changed so internet access keeps working. If Reconnect automatically is on, the app
-                    remembers that you were connected and reconnects the same profile when you open it
-                    again; turn it off to always start disconnected. If a system service starts the core
-                    separately, that service decides whether it stays running. Press Save first; the
-                    choice applies the next time you quit or open the app.
-                  </p>
                 </Panel>
               ),
             },

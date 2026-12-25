@@ -1,6 +1,6 @@
 import { createBackgroundTests } from "../backgroundTests";
 import { notify } from "../notifications";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   networkApi,
   type DnsProbeResponse,
@@ -8,6 +8,7 @@ import {
   type DnsStatusResponse,
 } from "../daemonApi";
 import { useI18n } from "../i18n";
+import { useDesktopLayout } from "../desktopLayout";
 import {
   Badge,
   Button,
@@ -23,6 +24,11 @@ import {
 import { TruncatedText } from "../components/TruncatedText";
 import { describeFailure } from "./SettingsScreen";
 import { DnsResolverChoices, findResolverOption } from "./DnsResolverChoices";
+
+const dnsRecordTypes = [
+  { value: "A", version: "IPv4" },
+  { value: "AAAA", version: "IPv6" },
+] as const;
 
 export interface ResolverCatalogEntry {
   id: string;
@@ -189,6 +195,8 @@ const ruleSummary = (rule: ResolverStatus["rules"][number]): string => {
 };
 
 const DnsNetworkMap = ({ status }: { status: ResolverStatus }) => {
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const localOption = findResolverOption(status, "local", status.local_preference);
   const remoteOption = findResolverOption(status, "remote", status.remote_preference);
   const localServer = findServer(status, status.local_server);
@@ -199,6 +207,7 @@ const DnsNetworkMap = ({ status }: { status: ResolverStatus }) => {
   const remoteName = remoteOption?.label ?? "Custom DNS";
   const remoteProtocol = protocolLabel(remoteOption?.protocol ??
     (status.remote_preference.startsWith("https://") ? "doh" : status.remote_preference.startsWith("tls://") ? "dot" : "udp"));
+  const remoteProtocolBadge = <Badge tone={remoteProtocol === "UDP" ? "neutral" : "info"}>{remoteProtocol}</Badge>;
 
   return (
     <>
@@ -206,41 +215,41 @@ const DnsNetworkMap = ({ status }: { status: ResolverStatus }) => {
         <section className="dns-map-lane" aria-labelledby="dns-map-local-title">
           <header className="dns-map-lane__header">
             <h3 id="dns-map-local-title">Local DNS path</h3>
-            <p className="ui-field__hint">
+            {!compact && <p className="ui-field__hint">
               Names routed direct resolve on the physical network without entering the tunnel.
-            </p>
+            </p>}
           </header>
           <ol className="dns-map-steps">
             <li className="dns-map-step">
               <span className="dns-map-step__eyebrow">Routing decision</span>
-              <strong>Direct rule or direct fallback</strong>
-              <span className="ui-field__hint">The route picks the local resolver for this name.</span>
+              <strong>{compact ? "Direct" : "Direct rule or direct fallback"}</strong>
+              {!compact && <span className="ui-field__hint">The route picks the local resolver for this name.</span>}
             </li>
             <li className="dns-map-step">
               <span className="dns-map-step__eyebrow">Local resolver</span>
               <strong>{localName}</strong>
-              {localServer && (
+              {!compact && localServer && (
                 <span className="ui-field__hint" dir="ltr">
                   <code>{localServer.tag}</code>
                   {" · "}
                   {localAddress === "local" ? "captured system DNS" : localAddress}
                 </span>
               )}
-              {!localServer && (
+              {!compact && !localServer && (
                 <span className="ui-field__hint">
                   {localAddress && localAddress !== "local"
                     ? localAddress
                     : "The selected resolver becomes active on the next connection."}
                 </span>
               )}
-              <Badge tone="success">System or explicit UDP</Badge>
+              {!compact && <Badge tone="success">System or explicit UDP</Badge>}
             </li>
             <li className="dns-map-step">
               <span className="dns-map-step__eyebrow">Network path</span>
-              <strong>Physical interface · outside the tunnel</strong>
-              <span className="ui-field__hint">
+              <strong>{compact ? "Outside the VPN" : "Physical interface · outside the tunnel"}</strong>
+              {!compact && <span className="ui-field__hint">
                 DNS uses the physical network interface selected for direct traffic.
-              </span>
+              </span>}
             </li>
           </ol>
         </section>
@@ -248,42 +257,44 @@ const DnsNetworkMap = ({ status }: { status: ResolverStatus }) => {
         <section className="dns-map-lane" aria-labelledby="dns-map-remote-title">
           <header className="dns-map-lane__header">
             <h3 id="dns-map-remote-title">Remote DNS path</h3>
-            <p className="ui-field__hint">
+            {!compact && <p className="ui-field__hint">
               Names routed through the proxy resolve through the VPN.
-            </p>
+            </p>}
           </header>
           <ol className="dns-map-steps">
             <li className="dns-map-step">
               <span className="dns-map-step__eyebrow">Routing decision</span>
-              <strong>Proxy rule or final fallback</strong>
-              <span className="ui-field__hint">The route picks the remote resolver inside the tunnel.</span>
+              <strong>{compact ? "Proxy" : "Proxy rule or final fallback"}</strong>
+              {!compact && <span className="ui-field__hint">The route picks the remote resolver inside the tunnel.</span>}
             </li>
             <li className="dns-map-step">
               <span className="dns-map-step__eyebrow">Remote resolver</span>
-              <strong>{remoteName}</strong>
-              {remoteServer && (
+              {compact ? <span className="dns-map-resolver">
+                <strong>{remoteName}</strong>{" "}{remoteProtocolBadge}
+              </span> : <strong>{remoteName}</strong>}
+              {!compact && remoteServer && (
                 <span className="ui-field__hint" dir="ltr">
                   <code>{remoteServer.tag}</code>
                   {" · "}
                   {remoteAddress}
                 </span>
               )}
-              {!remoteServer && (
+              {!compact && !remoteServer && (
                 <span className="ui-field__hint">
                   {remoteAddress || "The selected resolver becomes active on the next connection."}
                 </span>
               )}
-              <Badge tone={remoteProtocol === "UDP" ? "neutral" : "info"}>{remoteProtocol}</Badge>
+              {!compact && remoteProtocolBadge}
             </li>
             <li className="dns-map-step">
               <span className="dns-map-step__eyebrow">Network path</span>
-              <strong>VPN tunnel · remote egress</strong>
-              <span className="ui-field__hint">
+              <strong>{compact ? "Through the VPN" : "VPN tunnel · remote egress"}</strong>
+              {!compact && <span className="ui-field__hint">
                 {status.udp_dns_available
                   ? "Remote DNS travels inside the active VPN tunnel to the selected resolver."
                   : "This profile cannot carry UDP DNS, so remote DNS uses DoH or DoT inside the tunnel."}
-              </span>
-              {status.encrypted_dns_fallback && (
+              </span>}
+              {!compact && status.encrypted_dns_fallback && (
                 <span className="ui-field__hint">
                   Encrypted public fallbacks remain available if the primary resolver fails.
                 </span>
@@ -294,10 +305,10 @@ const DnsNetworkMap = ({ status }: { status: ResolverStatus }) => {
       </div>
       <div className="dns-map-footer">
         <p className="dns-map-blocked">
-          <StatusBadge status="Blocked" />{" "}
-          <span className="ui-field__hint">
+          <StatusBadge status={compact ? "Blocked before DNS" : "Blocked"} tone={compact ? "danger" : undefined} />{" "}
+          {!compact && <span className="ui-field__hint">
             Names rejected by the route or DNS policy stop before any resolver is contacted.
-          </span>
+          </span>}
         </p>
         {status.rules.length > 0 && (
           <div className="dns-map-rules">
@@ -335,7 +346,7 @@ const SiteResult = ({ outcome }: { outcome: DnsSiteOutcome }) => {
       </div>
       {outcome.error ? (
         <p role="alert" className="dns-site-result__error">
-          <TruncatedText text={outcome.error} maxChars={160} />
+          {outcome.error}
         </p>
       ) : result ? (
         <>
@@ -369,7 +380,7 @@ const SiteResult = ({ outcome }: { outcome: DnsSiteOutcome }) => {
             </ul>
           ) : (
             <p className="ui-field__hint">
-              <TruncatedText text={result.detail ?? "No answer records."} maxChars={140} />
+              {result.detail ?? "No answer records."}
             </p>
           )}
           <p className="ui-field__hint dns-site-result__meta">
@@ -397,6 +408,9 @@ export const DnsScreen = ({
   initialProbe,
 }: DnsScreenProps) => {
   const { t } = useI18n();
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
+  const recordTypeGroup = useId();
   const [status, setStatus] = useState<DnsStatusResponse | null>(initialStatus ?? null);
   const [catalog] = useState<ResolverCatalogEntry[]>(initialCatalog);
   const siteTest = siteTests.useTests().get("sites");
@@ -509,6 +523,24 @@ export const DnsScreen = ({
     return <Panel title={t("nav.dns")}><p role="status">Loading DNS status…</p></Panel>;
   }
 
+  const resolverPreferences = status && <>
+    <KeyValue label="Remote choice"><code dir="ltr">{status.remote_preference ?? "Unavailable"}</code></KeyValue>
+    <KeyValue label="Local choice"><code dir="ltr">{status.local_preference ?? "Unavailable"}</code></KeyValue>
+  </>;
+  const resolverTags = status && <>
+    <KeyValue label="Remote server">
+      <span className="ui-code" dir="ltr">
+        <TruncatedText text={status.remote_server ?? (supportsChoices ? "none" : "Unavailable")} maxChars={40} dir="ltr" />
+      </span>
+    </KeyValue>
+    <KeyValue label="Local server">
+      <span className="ui-code" dir="ltr">
+        <TruncatedText text={status.local_server ?? (supportsChoices ? "none" : "Unavailable")} maxChars={40} dir="ltr" />
+      </span>
+    </KeyValue>
+  </>;
+  const pipelineGeneration = status && <KeyValue label="Generation"><span dir="ltr">{status.generation}</span></KeyValue>;
+
   return (
     <div className="dns-screen">
       {error && <ErrorBanner message={error} />}
@@ -517,6 +549,7 @@ export const DnsScreen = ({
         <Panel
           title="Plain DNS cannot work with this profile"
           className="dns-encrypted-guidance"
+          guidance="This profile cannot carry UDP DNS. Check which public resolvers work through the tunnel, then choose a remote DoH or DoT resolver or keep Automatic for encrypted fallback. Recommended public resolvers include Cloudflare, Quad9 and Google."
           actions={
             <>
               <Button loading={probing} onClick={() => void checkPublicResolvers()}>Check public resolvers</Button>
@@ -528,15 +561,19 @@ export const DnsScreen = ({
           }
         >
           <div className="dns-encrypted-guidance__body">
-            <p>
-              The active profile cannot carry UDP DNS. Ordonnanz can still resolve names inside
-              the tunnel using DNS over HTTPS (DoH) or DNS over TLS (DoT).
-            </p>
-            <p className="ui-field__hint">
-              Recommended public resolvers: Cloudflare (1.1.1.1), Quad9 (9.9.9.9) and Google
-              (8.8.8.8). Choose a remote DoH or DoT resolver below, or keep Automatic to use the
-              encrypted fallback list.
-            </p>
+            {compact ? <p>Use DoH or DoT for remote DNS.</p> : (
+              <>
+                <p>
+                  The active profile cannot carry UDP DNS. Ordonnanz can still resolve names inside
+                  the tunnel using DNS over HTTPS (DoH) or DNS over TLS (DoT).
+                </p>
+                <p className="ui-field__hint">
+                  Recommended public resolvers: Cloudflare (1.1.1.1), Quad9 (9.9.9.9) and Google
+                  (8.8.8.8). Choose a remote DoH or DoT resolver below, or keep Automatic to use the
+                  encrypted fallback list.
+                </p>
+              </>
+            )}
             {resolverTest?.error && (
               <p role="alert" className="dns-encrypted-guidance__error">
                 {resolverTest.error}
@@ -547,7 +584,7 @@ export const DnsScreen = ({
             )}
             {probe ? (
               <div className="log-table-wrap">
-                <table className="log-table dns-probe-table">
+                <table className="ui-table log-table dns-probe-table">
                   <caption className="ui-visually-hidden">
                     Public encrypted DNS resolver reachability
                   </caption>
@@ -579,7 +616,7 @@ export const DnsScreen = ({
                           {entry.status !== "reachable" && (
                             <span className="ui-field__hint dns-probe-detail">
                               {" "}
-                              <TruncatedText text={entry.detail} maxChars={80} />
+                              {entry.detail}
                             </span>
                           )}
                         </td>
@@ -588,7 +625,7 @@ export const DnsScreen = ({
                   </tbody>
                 </table>
               </div>
-            ) : !probing && (
+            ) : !probing && !compact && (
               <p className="ui-field__hint">Run the check to see which public resolvers answer from this exit.</p>
             )}
             {probe && !probe.probes.some((entry) => entry.status === "reachable") && (
@@ -601,13 +638,15 @@ export const DnsScreen = ({
         </Panel>
       )}
 
+      <div className="dns-workspace">
+      <div className="dns-workspace__main">
       {supportsChoices ? (
         <DnsResolverChoices status={status} active={active} onSaved={setStatus} />
       ) : (
         <Panel title="DNS resolver choices" shortcut="dns.resolvers">
-          <p role="status">{status
-            ? "The running core does not report DNS choices. Restart the updated core when you can disconnect safely. You can still test sites and inspect the active DNS pipeline below."
-            : "DNS status unavailable."}</p>
+          <p role="status">{!status ? "DNS status unavailable."
+            : compact ? "Restart the updated core when you can disconnect safely."
+              : "The running core does not report DNS choices. Restart the updated core when you can disconnect safely. You can still test sites and inspect the active DNS pipeline below."}</p>
         </Panel>
       )}
 
@@ -615,17 +654,18 @@ export const DnsScreen = ({
         <Panel
           title="DNS network path"
           shortcut="dns.map"
-          description="How direct and proxied names move from the routing decision to a resolver and out to the network."
+          guidance={compact
+            ? "Direct names use the local resolver on the physical network. Proxied names use the remote resolver inside the VPN. Blocked names stop before reaching either resolver."
+            : "How direct and proxied names move from the routing decision to a resolver and out to the network."}
         >
           <DnsNetworkMap status={status} />
         </Panel>
       )}
 
-      <div className="dns-layout">
         <Panel
-          title="Test DNS for multiple sites"
+          title={compact ? "Test DNS" : "Test DNS for multiple sites"}
           shortcut="dns.tester"
-          description="Test several domains at once and see each query's routing decision, resolver and network path."
+          guidance="Test several domains at once and see each query's routing decision, resolver and network path."
           actions={!siteTest?.running && results.length > 0 && <Button onClick={() => {
             siteTests.clearFinished("sites", { keepInput: true });
             setSeedQuery(undefined);
@@ -641,23 +681,45 @@ export const DnsScreen = ({
             <TextAreaField
               label="Sites to test"
               shortcut="dns.sites"
+              className="dns-query-sites"
               ltr
-              rows={4}
+              rows={compact ? 3 : 4}
               value={queryText}
               onChange={(event) => setQueryText(event.target.value)}
-              placeholder={"example.com\ncdn.local.example\ngithub.com"}
+              placeholder={compact ? "example.com\ncdn.local.example" : "example.com\ncdn.local.example\ngithub.com"}
               hint="One domain per line; commas also work. Duplicate names are tested once."
               required
             />
-            <SelectField
-              label="Record type"
-              shortcut="dns.query-type"
-              value={qtype}
-              onChange={(event) => setQtype(event.target.value as "A" | "AAAA")}
-            >
-              <option value="A">A (IPv4)</option>
-              <option value="AAAA">AAAA (IPv6)</option>
-            </SelectField>
+            {compact ? (
+              <fieldset className="dns-query-record" data-shortcut="dns.query-type" tabIndex={-1}
+                onFocus={(event) => {
+                  if (event.target === event.currentTarget) {
+                    event.currentTarget.querySelector<HTMLInputElement>("input:checked")?.focus({ preventScroll: true });
+                  }
+                }}>
+                <legend className="ui-field__label">Record type</legend>
+                <div className="dns-query-record__options">
+                  {dnsRecordTypes.map(({ value, version }) => (
+                    <label className="dns-query-record__option" key={value}>
+                      <input type="radio" name={recordTypeGroup} value={value}
+                        checked={qtype === value} onChange={() => setQtype(value)} />
+                      <span>
+                        <strong>{value}</strong>{" "}<small>{version}</small>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+            ) : (
+              <SelectField
+                label="Record type"
+                shortcut="dns.query-type"
+                value={qtype}
+                onChange={(event) => setQtype(event.target.value as DnsSiteOutcome["qtype"])}
+              >
+                {dnsRecordTypes.map(({ value, version }) => <option key={value} value={value}>{value} ({version})</option>)}
+              </SelectField>
+            )}
             <Button type="submit" variant="primary" shortcut="dns.query-run" loading={siteTest?.running}>
               Test sites
             </Button>
@@ -667,7 +729,7 @@ export const DnsScreen = ({
               DNS tests running in the background · {results.length} of {siteTest.input.names.length} complete
             </p>
           )}
-          {results.length === 0 ? !siteTest?.running && (
+          {results.length === 0 ? !siteTest?.running && !compact && (
             <EmptyState
               title="No DNS tests run"
               description="Enter one or more domain names to compare their routing decision, resolver and path."
@@ -685,11 +747,12 @@ export const DnsScreen = ({
             </div>
           )}
         </Panel>
-
+      </div>
+      <div className="dns-workspace__side">
         <Panel
           title="Active DNS pipeline"
           shortcut="dns.pipeline"
-          description="Effective resolvers after your choices and profile DNS rules."
+          guidance="Effective resolvers after your choices and profile DNS rules."
           actions={
             <>
               <Button disabled={pendingAction !== null} loading={pendingAction === "refresh"}
@@ -705,34 +768,24 @@ export const DnsScreen = ({
             <>
               <dl className="connection-metrics__grid">
                 <KeyValue label="Mode"><Badge tone="info">{status.mode}</Badge></KeyValue>
-                <KeyValue label="Remote choice"><code dir="ltr">{status.remote_preference ?? "Unavailable"}</code></KeyValue>
-                <KeyValue label="Local choice"><code dir="ltr">{status.local_preference ?? "Unavailable"}</code></KeyValue>
+                {!compact && resolverPreferences}
                 <KeyValue label="Final server">
                   <span className="ui-code" dir="ltr">
                     <TruncatedText text={status.final_server ?? "none"} maxChars={40} dir="ltr" />
                   </span>
                 </KeyValue>
-                <KeyValue label="Remote server">
-                  <span className="ui-code" dir="ltr">
-                    <TruncatedText text={status.remote_server ?? (supportsChoices ? "none" : "Unavailable")} maxChars={40} dir="ltr" />
-                  </span>
-                </KeyValue>
-                <KeyValue label="Local server">
-                  <span className="ui-code" dir="ltr">
-                    <TruncatedText text={status.local_server ?? (supportsChoices ? "none" : "Unavailable")} maxChars={40} dir="ltr" />
-                  </span>
-                </KeyValue>
+                {!compact && resolverTags}
                 <KeyValue label="Cache entries"><span dir="ltr">{status.cache_entries}</span></KeyValue>
-                <KeyValue label="Generation"><span dir="ltr">{status.generation}</span></KeyValue>
+                {!compact && pipelineGeneration}
               </dl>
               {status.servers.length === 0 ? (
                 <EmptyState
                   title="No active resolvers"
-                  description="Connect a profile to build the DNS pipeline. Saved DNS choices apply on the next connection."
+                  description={compact ? undefined : "Connect a profile to build the DNS pipeline. Saved DNS choices apply on the next connection."}
                 />
               ) : (
                 <div className="log-table-wrap">
-                  <table className="log-table">
+                  <table className="ui-table log-table dns-pipeline-table">
                     <caption className="ui-visually-hidden">Configured DNS servers</caption>
                     <thead>
                       <tr><th scope="col">Tag</th><th scope="col">Address</th><th scope="col">Path</th><th scope="col">Role</th></tr>
@@ -764,17 +817,28 @@ export const DnsScreen = ({
                   </table>
                 </div>
               )}
+              {compact && <details className="dns-runtime-details">
+                <summary>Pipeline details</summary>
+                <dl className="connection-metrics__grid">
+                  {resolverPreferences}
+                  {resolverTags}
+                  {pipelineGeneration}
+                </dl>
+              </details>}
             </>
           ) : (
             <p className="ui-field__hint">DNS status unavailable.</p>
           )}
         </Panel>
       </div>
+      </div>
 
       <Panel
         title="Resolver catalog"
         shortcut="dns.catalog"
-        description="Bundled resolver catalog is supplied by the server control plane; filter by role, country or operator."
+        guidance={compact
+          ? "The control plane supplies this catalog. Configured profile resolvers appear in Active DNS pipeline."
+          : "Bundled resolver catalog is supplied by the server control plane; filter by role, country or operator."}
       >
         <div className="dns-catalog-filters">
           <SelectField label="Role" shortcut="dns.catalog-role" value={role} onChange={(event) => setRole(event.target.value)}>
@@ -789,11 +853,13 @@ export const DnsScreen = ({
         {visibleCatalog.length === 0 ? (
           <EmptyState
             title={catalog.length === 0 ? "No local resolver catalog loaded" : "No resolvers match the filter"}
-            description={catalog.length === 0 ? "Configured profile resolvers appear above; catalog sync is provided by the server control plane." : "Try a different role, country or search term."}
+            description={compact ? undefined : catalog.length === 0
+              ? "Configured profile resolvers appear above; catalog sync is provided by the server control plane."
+              : "Try a different role, country or search term."}
           />
         ) : (
           <div className="log-table-wrap">
-            <table className="log-table dns-catalog-table">
+            <table className="ui-table log-table dns-catalog-table">
               <caption className="ui-visually-hidden">Resolver catalog</caption>
               <thead>
                 <tr>
@@ -802,7 +868,7 @@ export const DnsScreen = ({
                   <th scope="col">Country</th>
                   <th scope="col">ASN</th>
                   <th scope="col">Protocols</th>
-                  <th scope="col">Score</th>
+                  <th scope="col" data-align="end">Score</th>
                 </tr>
               </thead>
               <tbody>
@@ -813,7 +879,7 @@ export const DnsScreen = ({
                     <td dir="ltr">{entry.country_iso ?? "anycast"}</td>
                     <td dir="ltr">{entry.asn ?? "—"}</td>
                     <td>{entry.protocols.map((protocol) => <Badge key={protocol}>{protocol}</Badge>)}</td>
-                    <td dir="ltr">{entry.score ?? "—"}</td>
+                    <td dir="ltr" data-align="end">{entry.score ?? "—"}</td>
                   </tr>
                 ))}
               </tbody>

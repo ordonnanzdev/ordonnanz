@@ -6,19 +6,21 @@
 //! mirror flow lifecycle milestones for `/v1/spans`. No packet payload, credential, HTTP path
 //! or command line ever enters the ledger.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ordonnanz_client_core::flows::{AppFocus, FocusSignal};
+use ordonnanz_client_core::flows::{
+    AppFocus, AppRouteHint, AppRoutePolicy, FocusSignal, TrafficPriority,
+};
 use ordonnanz_client_core::netstack::Admission;
 use ordonnanz_client_core::{FlowKey, FlowObserver, FlowRouteInfo, Transport};
 use ordonnanz_control::daemon::OptimizerProfile;
 use ordonnanz_control::daemon::{
-    AppUsageView, ConnectionView, ConnectionsResponse, ConnectionsSummary, FlowByteTotals,
-    FlowDecisionCounts, FlowSessionBytes,
+    AppUsageView, ConnectionView, ConnectionsResponse, ConnectionsSummary, CustomApp,
+    CustomAppRoute, FlowByteTotals, FlowDecisionCounts, FlowSessionBytes,
 };
 use ordonnanz_gaming::catalog::{Group, by_id};
 use ordonnanz_observe::{
@@ -62,9 +64,11 @@ struct FlowMapping {
     last_upload: Option<Instant>,
     last_game_reply: Option<Instant>,
     title: Option<&'static str>,
+    custom_app: Option<String>,
     web: Option<(&'static str, &'static str)>,
     game: bool,
     signal: Option<tokio::sync::watch::Sender<Option<bool>>>,
+    route_signal: Option<tokio::sync::watch::Sender<Option<AppRoutePolicy>>>,
     sent: Option<Instant>,
     reply_ms: Option<u64>,
     public_id: u64,
@@ -81,7 +85,9 @@ struct Optimizer {
     geo_loading: Option<String>,
     geo_error: Option<String>,
     profile: OptimizerProfile,
+    auto_categories: std::collections::BTreeSet<String>,
     selected: std::collections::BTreeSet<String>,
+    always: std::collections::BTreeSet<String>,
 }
 
 impl Optimizer {
@@ -94,15 +100,18 @@ impl Optimizer {
             .map_or(AppFocus::Standard, |title| {
                 use OptimizerProfile::*;
                 let group = title.group;
-                let active = match self.profile {
-                    Auto => !matches!(group, Group::Downloads | Group::Gaming),
-                    Balanced => group == Group::Communication,
-                    Gaming => false,
-                    Work => matches!(group, Group::Communication | Group::Ai),
-                    Developer => matches!(group, Group::Development | Group::Ai),
-                    Streaming => group == Group::Streaming,
-                    Custom => self.selected.contains(title.id),
-                };
+                let always = self.always.contains(title.id);
+                let active = always
+                    || match self.profile {
+                        Auto => !matches!(group, Group::Downloads | Group::Gaming),
+                        Balanced => group == Group::Communication,
+                        Gaming => false,
+                        Work => matches!(group, Group::Communication | Group::Ai),
+                        Developer => matches!(group, Group::Development | Group::Ai),
+                        Streaming => group == Group::Streaming,
+                        Custom => self.selected.contains(title.id),
+                        CustomAuto => self.auto_categories.contains(group.key()),
+                    };
                 if !active
                     || matches!(flow.web, Some((_, "geoip")))
                     || (title.id == "discord" && flow.web.is_some())
@@ -118,9 +127,24 @@ impl Optimizer {
     }
 }
 
+/// One bounded observed destination for a title or custom app in this session.
+#[derive(Debug, Clone, Default)]
+struct ObservedDestination {
+    host: Option<String>,
+    ip: String,
+    transport: String,
+    outbound: Option<String>,
+    bytes_up: u64,
+    bytes_down: u64,
+    last_touch: u64,
+}
+
 /// Live and recent flow state protected by one ledger lock.
 struct LedgerState {
     optimizer: Optimizer,
+    traffic_priority: TrafficPriority,
+    custom_apps: BTreeMap<String, CustomApp>,
+    observed: BTreeMap<String, BTreeMap<String, ObservedDestination>>,
     excluded_games: std::collections::BTreeSet<String>,
     gaming: bool,
     pause_until: Option<Instant>,
@@ -221,6 +245,151 @@ struct AppAggregate {
     bytes_up: u64,
     bytes_down: u64,
     last_touch: u64,
+}
+
+fn custom_process(value: &str) -> String {
+    let base = value
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(value)
+        .trim()
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+fn custom_app_for<'a>(
+    apps: &'a BTreeMap<String, CustomApp>,
+    key: &AppAggregateKey,
+) -> Option<&'a CustomApp> {
+    let process = key
+        .executable_path
+        .as_deref()
+        .map(custom_process)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            key.name
+                .as_deref()
+                .map(custom_process)
+                .filter(|value| !value.is_empty())
+        })?;
+    apps.values()
+        .find(|app| custom_process(&app.process) == process)
+}
+
+fn route_policy(app: Option<&CustomApp>) -> AppRoutePolicy {
+    let Some(app) = app else {
+        return AppRoutePolicy::default();
+    };
+    let whole = match app.route {
+        CustomAppRoute::Direct => AppRouteHint::Direct,
+        CustomAppRoute::Vpn => AppRouteHint::Vpn,
+        CustomAppRoute::Default | CustomAppRoute::Observe => AppRouteHint::Inherit,
+    };
+    let rules = app
+        .rules
+        .iter()
+        .filter_map(|rule| {
+            let hint = match rule.route {
+                CustomAppRoute::Direct => AppRouteHint::Direct,
+                CustomAppRoute::Vpn => AppRouteHint::Vpn,
+                CustomAppRoute::Default | CustomAppRoute::Observe => return None,
+            };
+            Some((rule.destination.clone(), hint))
+        })
+        .collect();
+    AppRoutePolicy {
+        route: whole,
+        rules,
+    }
+}
+
+fn mapping_app_id(mapping: &FlowMapping) -> Option<String> {
+    mapping
+        .custom_app
+        .clone()
+        .or_else(|| mapping.title.map(str::to_string))
+}
+
+fn record_observed(
+    observed: &mut BTreeMap<String, BTreeMap<String, ObservedDestination>>,
+    app_touch: &mut u64,
+    app_id: &str,
+    metadata: &SpanMetadata,
+    bytes_up: u64,
+    bytes_down: u64,
+) {
+    let Some(destination) = metadata.destination.as_deref() else {
+        return;
+    };
+    let Ok(address) = destination.parse::<SocketAddr>() else {
+        return;
+    };
+    let host = metadata
+        .domain
+        .as_deref()
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|host| !host.is_empty());
+    let transport = metadata.transport.clone().unwrap_or_else(|| "tcp".into());
+    let ip = address.ip().to_string();
+    let key = format!("{}|{}|{}", host.as_deref().unwrap_or(&ip), ip, transport);
+    *app_touch = app_touch.saturating_add(1);
+    let touch = *app_touch;
+    if !observed.contains_key(app_id) {
+        if observed.len() >= 128 {
+            return;
+        }
+        observed.insert(app_id.to_string(), BTreeMap::new());
+    }
+    let Some(entries) = observed.get_mut(app_id) else {
+        return;
+    };
+    if !entries.contains_key(&key) && entries.len() >= 24 {
+        if let Some(oldest) = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_touch)
+            .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest);
+        }
+    }
+    let entry = entries.entry(key).or_insert_with(|| ObservedDestination {
+        host: host.clone(),
+        ip: ip.clone(),
+        transport: transport.clone(),
+        ..ObservedDestination::default()
+    });
+    if host.is_some() {
+        entry.host = host;
+    }
+    if bytes_up > 0 || bytes_down > 0 {
+        entry.bytes_up = entry.bytes_up.saturating_add(bytes_up);
+        entry.bytes_down = entry.bytes_down.saturating_add(bytes_down);
+    }
+    if metadata.outbound.is_some() {
+        entry.outbound = metadata.outbound.clone();
+    }
+    entry.last_touch = touch;
+}
+
+fn touch_app_entry<'a>(
+    apps: &'a mut BTreeMap<AppAggregateKey, AppAggregate>,
+    app_touch: &mut u64,
+    key: &AppAggregateKey,
+) -> &'a mut AppAggregate {
+    if !apps.contains_key(key) && apps.len() >= MAX_APP_AGGREGATES {
+        let oldest = apps
+            .iter()
+            .min_by_key(|(_, aggregate)| aggregate.last_touch)
+            .map(|(existing, _)| existing.clone());
+        if let Some(oldest) = oldest {
+            apps.remove(&oldest);
+        }
+    }
+    *app_touch = app_touch.saturating_add(1);
+    let touched = *app_touch;
+    let aggregate = apps.entry(key.clone()).or_default();
+    aggregate.last_touch = touched;
+    aggregate
 }
 
 /// Shared flow ledger behind daemon flow observers and control endpoints.
@@ -342,6 +511,9 @@ impl FlowLedger {
             origin_wall_secs,
             state: Mutex::new(LedgerState {
                 optimizer: Optimizer::default(),
+                traffic_priority: TrafficPriority::default(),
+                custom_apps: BTreeMap::new(),
+                observed: BTreeMap::new(),
                 excluded_games: Default::default(),
                 gaming: true,
                 pause_until: None,
@@ -428,28 +600,54 @@ impl FlowLedger {
         }
         let enabled = state.gaming;
         let title = new_key.gaming_title();
-        let eligible = title.is_some_and(|t| t.game && !state.excluded_games.contains(t.id));
+        let custom = custom_app_for(&state.custom_apps, &new_key).cloned();
+        let eligible = title.is_some_and(|t| t.game && !state.excluded_games.contains(t.id))
+            && custom.is_none();
+        let observed_meta = state
+            .spans
+            .retained(public_flow_id)
+            .map(|span| span.metadata.clone());
+        let mut observed_app = custom.as_ref().map(|app| app.id.clone());
+        let policy = route_policy(custom.as_ref());
         let LedgerState {
             native, optimizer, ..
         } = &mut *state;
         for mapping in native.values_mut() {
             if mapping.public_id == public_flow_id {
-                mapping.title = title.map(|t| t.id);
-                mapping.communication = title.is_some_and(|t| t.group == Group::Communication);
+                mapping.custom_app = custom.as_ref().map(|app| app.id.clone());
+                mapping.title = if custom.is_some() {
+                    None
+                } else {
+                    title.map(|t| t.id)
+                };
+                observed_app = mapping_app_id(mapping).or(observed_app);
+                mapping.communication =
+                    custom.is_none() && title.is_some_and(|t| t.group == Group::Communication);
                 mapping.web = web;
                 mapping.game = eligible;
                 if let Some(flag) = &mapping.protection {
                     flag.store(
-                        title.is_some_and(|t| t.protects_socket()),
+                        custom.is_none() && title.is_some_and(|t| t.protects_socket()),
                         Ordering::Relaxed,
                     );
                 }
                 if let Some(tx) = &mapping.signal {
                     tx.send_replace(Some(enabled && mapping.game));
                 }
+                if let Some(tx) = &mapping.route_signal {
+                    tx.send_replace(Some(policy.clone()));
+                }
                 mapping.app_key = new_key.clone();
                 optimizer.apply(mapping, enabled);
             }
+        }
+        if let (Some(app_id), Some(metadata)) = (observed_app, observed_meta) {
+            let LedgerState {
+                observed,
+                app_touch,
+                ..
+            } = &mut *state;
+            record_observed(observed, app_touch, &app_id, &metadata, 0, 0);
         }
         if old_key == new_key {
             return;
@@ -648,12 +846,14 @@ impl FlowLedger {
         let title = app_key.gaming_title();
         let game = title.is_some_and(|t| t.game && !state.excluded_games.contains(t.id));
         let priority = title.map(|_| state.gaming && game);
+        let route_pending = self.attribution.get().is_some();
         state.native.insert(
             (origin, native_id),
             FlowMapping {
                 focus: None,
                 protection: None,
                 title: title.map(|t| t.id),
+                custom_app: None,
                 communication: title.is_some_and(|t| t.group == Group::Communication),
                 web,
                 game,
@@ -662,6 +862,14 @@ impl FlowLedger {
                 last_upload: None,
                 last_game_reply: None,
                 signal: Some(tokio::sync::watch::channel(priority).0),
+                route_signal: Some(
+                    tokio::sync::watch::channel(if route_pending {
+                        None
+                    } else {
+                        Some(AppRoutePolicy::default())
+                    })
+                    .0,
+                ),
                 sent: None,
                 reply_ms: None,
                 public_id,
@@ -740,6 +948,22 @@ impl FlowLedger {
                 metadata.domain = route.domain.clone();
             }
         });
+        let observed_app = state
+            .native
+            .get(&(origin, native_id))
+            .and_then(mapping_app_id);
+        let observed_meta = state
+            .spans
+            .retained(public_id)
+            .map(|span| span.metadata.clone());
+        if let (Some(app_id), Some(metadata)) = (observed_app, observed_meta) {
+            let LedgerState {
+                observed,
+                app_touch,
+                ..
+            } = &mut *state;
+            record_observed(observed, app_touch, &app_id, &metadata, 0, 0);
+        }
     }
 
     /// Open a local/system-proxy flow with its client-side attribution tuple.
@@ -779,6 +1003,7 @@ impl FlowLedger {
                     focus: None,
                     protection: None,
                     title: None,
+                    custom_app: None,
                     communication: false,
                     web: None,
                     game: false,
@@ -787,6 +1012,7 @@ impl FlowLedger {
                     last_upload: None,
                     last_game_reply: None,
                     signal: None,
+                    route_signal: None,
                     sent: None,
                     reply_ms: None,
                     public_id,
@@ -838,6 +1064,10 @@ impl FlowLedger {
                 native,
                 spans,
                 gaming,
+                apps,
+                app_touch,
+                observed,
+                session_bytes,
                 ..
             } = &mut *state;
             let Some(entry) = native.get_mut(&(origin, native_id)) else {
@@ -853,6 +1083,10 @@ impl FlowLedger {
             {
                 return;
             }
+            let observed_app = mapping_app_id(entry);
+            let observed_meta = spans
+                .retained(entry.public_id)
+                .map(|span| span.metadata.clone());
             let enabled = *gaming;
             if entry.communication || entry.web == Some(("discord", "voice")) {
                 if let Some(flag) = &entry.interactive {
@@ -889,10 +1123,15 @@ impl FlowLedger {
             entry.metered_up = entry.metered_up.saturating_add(bytes_up);
             entry.metered_down = entry.metered_down.saturating_add(bytes_down);
             let app_key = entry.app_key.clone();
-            add_session_bytes(&mut state.session_bytes, decision, bytes_up, bytes_down);
-            let app = state.touch_app(&app_key);
+            add_session_bytes(session_bytes, decision, bytes_up, bytes_down);
+            let app = touch_app_entry(apps, app_touch, &app_key);
             app.bytes_up = app.bytes_up.saturating_add(bytes_up);
             app.bytes_down = app.bytes_down.saturating_add(bytes_down);
+            if let (Some(app_id), Some(metadata)) = (observed_app, observed_meta) {
+                record_observed(
+                    observed, app_touch, &app_id, &metadata, bytes_up, bytes_down,
+                );
+            }
             (decision, bytes_up, bytes_down)
         };
         if let Some(traffic) = &self.traffic {
@@ -916,6 +1155,11 @@ impl FlowLedger {
                 return;
             };
             let public_id = mapping.public_id;
+            let observed_app = mapping_app_id(&mapping);
+            let observed_meta = state
+                .spans
+                .retained(public_id)
+                .map(|span| span.metadata.clone());
             let previous = mapping.decision;
             let decision = if previous == FlowDecision::Pending {
                 FlowDecision::Unknown
@@ -958,6 +1202,23 @@ impl FlowLedger {
             let app = state.touch_app(&mapping.app_key);
             app.bytes_up = app.bytes_up.saturating_add(remaining_up);
             app.bytes_down = app.bytes_down.saturating_add(remaining_down);
+            if let (Some(app_id), Some(metadata)) = (observed_app, observed_meta) {
+                if decision != FlowDecision::Block {
+                    let LedgerState {
+                        observed,
+                        app_touch,
+                        ..
+                    } = &mut *state;
+                    record_observed(
+                        observed,
+                        app_touch,
+                        &app_id,
+                        &metadata,
+                        remaining_up,
+                        remaining_down,
+                    );
+                }
+            }
             (decision, remaining_up, remaining_down)
         };
         if let Some(traffic) = &self.traffic {
@@ -1021,21 +1282,7 @@ fn attribution_transport(transport: Transport) -> SocketTransport {
 impl LedgerState {
     /// Touch or insert one bounded app aggregate, evicting least-recently-used when full.
     fn touch_app(&mut self, key: &AppAggregateKey) -> &mut AppAggregate {
-        if !self.apps.contains_key(key) && self.apps.len() >= MAX_APP_AGGREGATES {
-            let oldest = self
-                .apps
-                .iter()
-                .min_by_key(|(_, aggregate)| aggregate.last_touch)
-                .map(|(existing, _)| existing.clone());
-            if let Some(oldest) = oldest {
-                self.apps.remove(&oldest);
-            }
-        }
-        self.app_touch = self.app_touch.saturating_add(1);
-        let touched = self.app_touch;
-        let aggregate = self.apps.entry(key.clone()).or_default();
-        aggregate.last_touch = touched;
-        aggregate
+        touch_app_entry(&mut self.apps, &mut self.app_touch, key)
     }
 }
 
@@ -1201,6 +1448,21 @@ impl FlowObserver for DaemonFlowObserver {
                 .clone(),
         )
     }
+    fn app_route(&self, id: u64) -> Option<tokio::sync::watch::Receiver<Option<AppRoutePolicy>>> {
+        let state = self.store.lock();
+        if state.custom_apps.is_empty() {
+            return None;
+        }
+        state
+            .native
+            .get(&(self.origin, id))?
+            .route_signal
+            .as_ref()
+            .map(|tx| tx.subscribe())
+    }
+    fn traffic_priority(&self) -> TrafficPriority {
+        self.store.lock().traffic_priority
+    }
     fn game_route(&self, id: u64) -> Option<tokio::sync::watch::Receiver<Option<bool>>> {
         let state = self.store.lock();
         if !state.gaming {
@@ -1306,11 +1568,37 @@ impl LedgerState {
     }
 }
 impl FlowLedger {
+    /// Update priority for detected traffic types without replacing flows.
+    pub(crate) fn set_traffic_priority(
+        &self,
+        priority: ordonnanz_control::daemon::TrafficPrioritySettings,
+    ) {
+        self.lock().traffic_priority = TrafficPriority {
+            downloads: priority.downloads,
+            downloads_over_apps: priority.downloads_over_apps,
+            video: priority.video,
+            media: priority.media,
+        };
+    }
+
     pub(crate) fn set_optimizer_profile(&self, profile: OptimizerProfile) {
         let mut state = self.lock();
         state.optimizer.profile = profile;
         for mapping in state.native.values() {
             state.optimizer.apply(mapping, state.gaming);
+        }
+    }
+
+    /// Update the categories favored by the Custom Auto preset.
+    pub(crate) fn set_optimizer_auto_categories(&self, categories: &BTreeSet<String>) {
+        let mut state = self.lock();
+        state.optimizer.auto_categories = categories.clone();
+        let enabled = state.gaming;
+        let LedgerState {
+            optimizer, native, ..
+        } = &mut *state;
+        for mapping in native.values() {
+            optimizer.apply(mapping, enabled);
         }
     }
 
@@ -1328,6 +1616,11 @@ impl FlowLedger {
         state.optimizer.selected = prefs
             .values()
             .filter(|p| p.priority)
+            .map(|p| p.id.clone())
+            .collect();
+        state.optimizer.always = prefs
+            .values()
+            .filter(|p| p.always_priority)
             .map(|p| p.id.clone())
             .collect();
         let LedgerState {
@@ -1348,6 +1641,43 @@ impl FlowLedger {
             }
         }
         state.excluded_games = excluded;
+    }
+
+    /// Replace custom app rules and refresh route hints on open flows.
+    pub(crate) fn set_custom_apps(&self, apps: &BTreeMap<String, CustomApp>) {
+        let mut state = self.lock();
+        state.custom_apps = apps.clone();
+        let enabled = state.gaming;
+        let excluded = state.excluded_games.clone();
+        let LedgerState {
+            native, optimizer, ..
+        } = &mut *state;
+        for mapping in native.values_mut() {
+            let custom = custom_app_for(apps, &mapping.app_key).cloned();
+            let title = mapping.app_key.gaming_title();
+            mapping.custom_app = custom.as_ref().map(|app| app.id.clone());
+            mapping.title = if custom.is_some() {
+                None
+            } else {
+                title.map(|t| t.id)
+            };
+            mapping.communication =
+                custom.is_none() && title.is_some_and(|t| t.group == Group::Communication);
+            mapping.game =
+                custom.is_none() && title.is_some_and(|t| t.game && !excluded.contains(t.id));
+            if let Some(tx) = &mapping.signal {
+                tx.send_replace(Some(enabled && mapping.game));
+            }
+            if let Some(tx) = &mapping.route_signal {
+                tx.send_replace(Some(route_policy(custom.as_ref())));
+            }
+            optimizer.apply(mapping, enabled);
+        }
+    }
+
+    /// Start a fresh destination discovery list for the next tunnel session.
+    pub(crate) fn clear_observed(&self) {
+        self.lock().observed.clear();
     }
 
     pub(crate) fn clear_game_pause(&self) {
@@ -1401,7 +1731,7 @@ impl FlowLedger {
         let by_id: HashMap<_, _> = state
             .native
             .values()
-            .filter(|m| m.title.is_some() || m.web.is_some())
+            .filter(|m| m.title.is_some() || m.custom_app.is_some() || m.web.is_some())
             .map(|m| (m.public_id, m))
             .collect();
         let flows: Vec<_> = state
@@ -1412,7 +1742,7 @@ impl FlowLedger {
                 let m = by_id.get(&s.flow_id)?;
                 let view = project_connection(self.origin_wall_secs, s);
                 Some(json!({
-                    "id": view.id, "title": m.title.or_else(|| m.web.map(|(id, _)| id)),
+                    "id": view.id, "title": m.custom_app.as_deref().or(m.title).or_else(|| m.web.map(|(id, _)| id)),
                     "focus": match m.focus.as_ref().map(|s|s.get()) {
                         Some(AppFocus::Responsive) => "responsive",
                         Some(AppFocus::Media) => "media",
@@ -1431,12 +1761,40 @@ impl FlowLedger {
                 }))
             })
             .collect();
+        let observed: serde_json::Map<String, serde_json::Value> = state
+            .observed
+            .iter()
+            .map(|(app, destinations)| {
+                let mut rows: Vec<_> = destinations.values().collect();
+                rows.sort_by(|left, right| {
+                    right
+                        .bytes_up
+                        .saturating_add(right.bytes_down)
+                        .cmp(&left.bytes_up.saturating_add(left.bytes_down))
+                });
+                let rows: Vec<_> = rows
+                    .into_iter()
+                    .map(|entry| {
+                        json!({
+                            "host": entry.host,
+                            "ip": entry.ip,
+                            "transport": entry.transport,
+                            "outbound": entry.outbound,
+                            "bytes_up": entry.bytes_up,
+                            "bytes_down": entry.bytes_down,
+                        })
+                    })
+                    .collect();
+                (app.clone(), json!(rows))
+            })
+            .collect();
         Ok(json!({
             "profile": state.optimizer.profile, "active": active, "enabled": state.gaming,
             "update_seconds": state.pause_until.map_or(0, |t| t.saturating_duration_since(now).as_secs()),
             "geo_loaded":state.optimizer.geo.loaded,
             "geo_loading":state.optimizer.geo_loading,
             "geo_error":state.optimizer.geo_error,
+            "observed": observed,
             "flows": flows
         }))
     }
@@ -2314,10 +2672,81 @@ mod tests {
                 region: String::new(),
                 ping_ms: None,
                 priority: true,
+                always_priority: false,
             },
         )]));
         assert_eq!(agent.get(), AppFocus::Responsive);
         assert_eq!(dev.get(), AppFocus::Standard);
+        ledger.set_game_preferences(&BTreeMap::from([
+            (
+                "codex".into(),
+                ordonnanz_control::daemon::GamePreference {
+                    id: "codex".into(),
+                    region: String::new(),
+                    ping_ms: None,
+                    priority: true,
+                    always_priority: false,
+                },
+            ),
+            (
+                "dropbox".into(),
+                ordonnanz_control::daemon::GamePreference {
+                    id: "dropbox".into(),
+                    region: String::new(),
+                    ping_ms: None,
+                    priority: false,
+                    always_priority: true,
+                },
+            ),
+            (
+                "youtube".into(),
+                ordonnanz_control::daemon::GamePreference {
+                    id: "youtube".into(),
+                    region: String::new(),
+                    ping_ms: None,
+                    priority: false,
+                    always_priority: true,
+                },
+            ),
+        ]));
+        for profile in [
+            OptimizerProfile::Auto,
+            OptimizerProfile::Balanced,
+            OptimizerProfile::Gaming,
+            OptimizerProfile::Developer,
+            OptimizerProfile::Work,
+            OptimizerProfile::Streaming,
+            OptimizerProfile::Custom,
+        ] {
+            ledger.set_optimizer_profile(profile);
+            assert_eq!(sync.get(), AppFocus::Responsive, "{profile:?}");
+            assert_eq!(video.get(), AppFocus::Media, "{profile:?}");
+        }
+        ledger.set_optimizer_profile(OptimizerProfile::Balanced);
+        assert_eq!(agent.get(), AppFocus::Standard);
+        assert_eq!(dev.get(), AppFocus::Standard);
+        ledger.set_optimizer_profile(OptimizerProfile::Custom);
+        assert_eq!(agent.get(), AppFocus::Responsive);
+        assert_eq!(dev.get(), AppFocus::Standard);
+        ledger.set_optimizer_profile(OptimizerProfile::Developer);
+        assert_eq!(agent.get(), AppFocus::Responsive);
+        assert_eq!(dev.get(), AppFocus::Responsive);
+        ledger.set_game_preferences(&BTreeMap::new());
+        ledger.set_optimizer_profile(OptimizerProfile::CustomAuto);
+        ledger.set_optimizer_auto_categories(&BTreeSet::from([
+            "communication".to_string(),
+            "streaming".to_string(),
+        ]));
+        assert_eq!(telegram.get(), AppFocus::Responsive);
+        assert_eq!(video.get(), AppFocus::Media);
+        assert_eq!(agent.get(), AppFocus::Standard);
+        assert_eq!(dev.get(), AppFocus::Standard);
+        assert_eq!(social.get(), AppFocus::Standard);
+        ledger.set_optimizer_auto_categories(&BTreeSet::from(["development".to_string()]));
+        assert_eq!(telegram.get(), AppFocus::Standard);
+        assert_eq!(video.get(), AppFocus::Standard);
+        assert_eq!(agent.get(), AppFocus::Standard);
+        assert_eq!(dev.get(), AppFocus::Responsive);
         assert_eq!(ledger.active_count(), 8);
     }
 
@@ -2404,6 +2833,7 @@ mod tests {
                 region: "EU".into(),
                 ping_ms: Some(51),
                 priority: false,
+                always_priority: false,
             },
         )]));
         assert_eq!(*rx.borrow(), Some(false));
@@ -2433,6 +2863,9 @@ mod tests {
                     download: None,
                     enabled: false,
                     preference: None,
+                    custom_app: None,
+                    traffic_priority: None,
+                    auto_categories: None,
                     pause_updates: None,
                 }),
             )
@@ -2449,6 +2882,88 @@ mod tests {
         assert_eq!(
             store.gaming_status(true, None).unwrap()["flows"],
             serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn custom_app_routes_and_observed_destinations_follow_attribution() {
+        use ordonnanz_client_core::FlowOutcome;
+        use ordonnanz_control::daemon::CustomDestinationRule;
+        let store = Arc::new(FlowLedger::new(None, None));
+        let observer = store.observer();
+        let apps = BTreeMap::from([(
+            "custom:AnyDesk".to_string(),
+            CustomApp {
+                id: "custom:AnyDesk".into(),
+                name: "AnyDesk".into(),
+                process: "anydesk".into(),
+                route: CustomAppRoute::Vpn,
+                rules: vec![CustomDestinationRule {
+                    destination: "relay.example".into(),
+                    route: CustomAppRoute::Direct,
+                }],
+            },
+        )]);
+        store.set_custom_apps(&apps);
+        let key = FlowKey::new(
+            Transport::Tcp,
+            "10.0.0.2:40000".parse().unwrap(),
+            "203.0.113.10:443".parse().unwrap(),
+        );
+        let metadata = SpanMetadata {
+            transport: Some("tcp".into()),
+            source: Some("10.0.0.2:40000".into()),
+            destination: Some("203.0.113.10:443".into()),
+            domain: Some("api.anydesk.com".into()),
+            attribution: Some(FlowAttribution::Pending),
+            ..SpanMetadata::default()
+        };
+        let public = store.open_flow_with_metadata("tun", 7, metadata).unwrap();
+        let rx = observer.app_route(7).unwrap();
+        assert_eq!(rx.borrow().as_ref().unwrap().route, AppRouteHint::Inherit);
+        store.apply_attribution_outcome(
+            public,
+            AttributionOutcome::Resolved(ProcessIdentity {
+                name: "AnyDesk.exe".into(),
+                executable_path: Some(r"C:\Program Files\AnyDesk\AnyDesk.exe".into()),
+                bundle_id: None,
+                pid: 3,
+            }),
+        );
+        let policy = rx.borrow().clone().unwrap();
+        assert_eq!(policy.route, AppRouteHint::Vpn);
+        assert_eq!(
+            policy.hint_for(Some("api.anydesk.com"), "203.0.113.10".parse().unwrap()),
+            AppRouteHint::Vpn
+        );
+        assert_eq!(
+            policy.hint_for(Some("relay.example"), "203.0.113.10".parse().unwrap()),
+            AppRouteHint::Direct
+        );
+        let route = FlowRouteInfo {
+            balancer: None,
+            outcome: FlowOutcome::Proxy,
+            outbound: "proxy".into(),
+            rule: None,
+            stage: "final".into(),
+            domain: Some("api.anydesk.com".into()),
+        };
+        observer.decided(7, &key, &route);
+        observer.metered(7, &key, 12, 34);
+        let status = store.gaming_status(true, None).unwrap();
+        assert_eq!(status["flows"][0]["title"], "custom:AnyDesk");
+        let observed = status["observed"]["custom:AnyDesk"].as_array().unwrap();
+        assert_eq!(observed[0]["host"], "api.anydesk.com");
+        assert_eq!(observed[0]["bytes_up"], 12);
+        assert_eq!(observed[0]["bytes_down"], 34);
+        assert_eq!(observed[0]["outbound"], "proxy");
+        store.set_custom_apps(&BTreeMap::new());
+        assert!(observer.app_route(7).is_none());
+        assert_eq!(rx.borrow().as_ref().unwrap().route, AppRouteHint::Inherit);
+        store.clear_observed();
+        assert_eq!(
+            store.gaming_status(true, None).unwrap()["observed"],
+            serde_json::json!({})
         );
     }
 

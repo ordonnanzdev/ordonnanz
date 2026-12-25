@@ -1,6 +1,6 @@
 //! The Linux helper loop: one Unix socket, length-prefixed envelopes, no packet payloads.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt};
@@ -8,12 +8,15 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ordonnanz_client_core::dns_server::DNS_UPSTREAM_MARK;
 use ordonnanz_client_core::tun::TunDevice;
 use ordonnanz_ipc::{
-    IpcError, RejectReason, Reply, Request, Response, Route, decode, encode_reply,
+    HelperStatusInfo, IpcError, PortOwner, PortTransport, RejectReason, Reply, Request, Response,
+    Route, decode, encode_reply, is_own_product_process_name, is_protected_process_name,
+    validate_recovery_port, verify_owner_for_stop, verify_service_for_stop,
 };
 use ordonnanz_platform::linux::helper_client;
 use ordonnanz_platform::linux::network::{LinuxNetwork, ROUTE_TABLE, TABLE, TRANSPORT_MARK};
@@ -62,6 +65,9 @@ pub const TRUSTED_UIDS_FILE: &str = "/var/lib/ordonnanz-helper/authorized-uids";
 /// removed only after the property is restored.
 pub const NETWORKMANAGER_RESTORE_FILE: &str =
     "/var/lib/ordonnanz-helper/networkmanager-connectivity-restore";
+
+/// Helper-owned journal of services stopped by Auto Recovery so they can be restored later.
+pub const RECOVERY_SERVICES_FILE: &str = "/var/lib/ordonnanz-helper/recovery-services";
 
 /// NetworkManager D-Bus destination, object, interface and property for connectivity
 /// checking.
@@ -623,6 +629,8 @@ fn run_with_authorizer(socket_path: &str, authorizer: Authorizer) -> Result<()> 
     // SAFETY: geteuid has no preconditions.
     let effective_uid = unsafe { libc::geteuid() };
     recover_network_manager_connectivity(Path::new(NETWORKMANAGER_RESTORE_FILE), effective_uid);
+    cleanup_stale_session_state();
+    let _ = restore_recovery_services(Path::new(RECOVERY_SERVICES_FILE));
     for stream in listener.incoming() {
         let mut stream = stream.context("accepting a connection")?;
         let Some(peer) = peer_credentials(&stream) else {
@@ -660,6 +668,30 @@ fn run_with_authorizer(socket_path: &str, authorizer: Authorizer) -> Result<()> 
     Ok(())
 }
 
+fn cleanup_stale_session_state() {
+    let network = LinuxNetwork::new();
+    if let Err(error) = network.remove_table_if_present() {
+        eprintln!("ordonnanz-helper: cannot remove stale firewall table: {error}");
+    }
+    if let Err(error) = network.flush_route_table(ROUTE_TABLE) {
+        eprintln!("ordonnanz-helper: cannot flush stale route table: {error}");
+    }
+    if let Err(error) = network.remove_policy_rules(TRANSPORT_MARK, ROUTE_TABLE) {
+        eprintln!("ordonnanz-helper: cannot remove stale policy rules: {error}");
+    }
+    if let Err(error) = network.remove_direct_policy_rules() {
+        eprintln!("ordonnanz-helper: cannot remove stale direct policy rules: {error}");
+    }
+}
+
+fn cleanup_missing_resource(error: &std::io::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("no such process")
+        || text.contains("no such file or directory")
+        || text.contains("cannot find device")
+        || text.contains("cannot assign requested address")
+}
+
 fn send_denial(stream: &mut UnixStream, detail: &str) -> Result<()> {
     let reply = Reply::new(
         0,
@@ -684,6 +716,7 @@ struct State {
     firewall_rules: Vec<String>,
     allowed_marks: Vec<u32>,
     direct_permits: BTreeSet<IpAddr>,
+    private_direct: bool,
     address: Option<String>,
     policy_rules: bool,
     dns_capture: bool,
@@ -706,6 +739,7 @@ impl Default for State {
             firewall_rules: Vec::new(),
             allowed_marks: Vec::new(),
             direct_permits: BTreeSet::new(),
+            private_direct: false,
             address: None,
             policy_rules: false,
             dns_capture: false,
@@ -779,10 +813,21 @@ impl State {
             },
             Request::SetAddress { cidr } => (self.set_address(&cidr), None),
             Request::ApplyRoutes { routes } => (self.apply_routes(routes), None),
-            Request::ApplyBypass { .. } => (
-                invalid("OS prefix bypass is only supported by the Windows helper".to_string()),
-                None,
-            ),
+            Request::ApplyBypass {
+                prefixes,
+                private_direct,
+            } => {
+                if prefixes.is_empty() {
+                    (self.set_private_direct(private_direct), None)
+                } else {
+                    (
+                        invalid(
+                            "OS prefix bypass is only supported by the Windows helper".to_string(),
+                        ),
+                        None,
+                    )
+                }
+            }
             Request::SetStrictRoute { .. } => (
                 invalid("strict route is only supported by the Windows helper".to_string()),
                 None,
@@ -869,15 +914,74 @@ impl State {
                 None,
             ),
             Request::Reconcile { routes } => {
-                self.remove_routes();
+                if let Err(error) = self.remove_routes_checked() {
+                    return (invalid(format!("route cleanup: {error}")), None);
+                }
                 (self.apply_routes(routes), None)
             }
+            Request::HelperStatus => (Response::HelperStatus(HelperStatusInfo::current()), None),
+            Request::ListPortOwners { port } => match list_port_owners(port) {
+                Ok(owners) => (
+                    Response::PortOwners {
+                        port: ordonnanz_ipc::RECOVERY_PORT,
+                        owners,
+                    },
+                    None,
+                ),
+                Err(detail) => (invalid(detail), None),
+            },
+            Request::StopPortOwner {
+                port,
+                transport,
+                address,
+                pid,
+                identity,
+            } => (
+                stop_port_owner(port, transport, &address, pid, &identity),
+                None,
+            ),
+            Request::StopPortService { port, service_name } => (
+                stop_port_service(port, &service_name, Path::new(RECOVERY_SERVICES_FILE)),
+                None,
+            ),
+            Request::RestoreRecoveryServices => (
+                restore_recovery_services(Path::new(RECOVERY_SERVICES_FILE)),
+                None,
+            ),
+            Request::ReconcileOwnedState => match self.reconcile_owned_state() {
+                Ok(()) => (
+                    Response::Reconciled {
+                        cleared: vec![
+                            "routes".to_string(),
+                            "nftables".to_string(),
+                            "dns".to_string(),
+                            "tun".to_string(),
+                            "helper-session".to_string(),
+                        ],
+                    },
+                    None,
+                ),
+                Err(error) => (invalid(format!("reconcile owned state: {error}")), None),
+            },
+            Request::FlushDnsCache => (flush_dns_cache(), None),
+            Request::ResetHelperSession => match self.teardown_session_checked() {
+                Ok(()) => (
+                    Response::Reconciled {
+                        cleared: vec!["helper-session".to_string()],
+                    },
+                    None,
+                ),
+                Err(error) => (invalid(format!("reset helper session: {error}")), None),
+            },
             Request::Ping => (Response::Ok, None),
-            Request::Shutdown => {
-                self.teardown_session();
-                self.shutdown = true;
-                (Response::Ok, None)
-            }
+            Request::Shutdown => match self.teardown_session_checked() {
+                Ok(()) => {
+                    let _ = restore_recovery_services(Path::new(RECOVERY_SERVICES_FILE));
+                    self.shutdown = true;
+                    (Response::Ok, None)
+                }
+                Err(error) => (invalid(format!("session cleanup: {error}")), None),
+            },
         }
     }
 
@@ -932,31 +1036,86 @@ impl State {
     /// crashed daemon or vanished socket cannot leave routes, firewall rules, TUN address or
     /// capture state installed.
     fn teardown_session(&mut self) {
+        let _ = self.teardown_session_checked();
+    }
+
+    fn teardown_session_checked(&mut self) -> std::result::Result<(), String> {
+        let mut errors = Vec::new();
         if self.kill_switch_bootstrap {
             match LinuxNetwork::new().hold_kill_switch(self.peer_uid, &[]) {
                 Ok(()) => self.kill_switch_bootstrap = false,
-                Err(error) => {
-                    eprintln!("ordonnanz-helper: cannot clear VPN DNS bootstrap: {error}")
-                }
+                Err(error) => errors.push(format!("DNS bootstrap: {error}")),
             }
         }
 
         let network = LinuxNetwork::new();
-        for ip in std::mem::take(&mut self.direct_permits) {
-            let _ = network.remove_direct_policy_rule(ip);
+        let permits = std::mem::take(&mut self.direct_permits);
+        for ip in permits {
+            if let Err(error) = network.remove_direct_policy_rule(ip) {
+                errors.push(format!("direct policy rule {ip}: {error}"));
+                self.direct_permits.insert(ip);
+            }
         }
-        self.remove_routes();
-        self.remove_table();
-        if let (Some(tun), Some(cidr)) = (self.tun.as_ref(), self.address.take()) {
-            let _ = LinuxNetwork::new().remove_address(tun.name(), &cidr);
+        if let Err(error) = self.remove_routes_checked() {
+            errors.push(error);
+        }
+        if let Err(error) = self.remove_table_checked() {
+            errors.push(error);
+        }
+        if let (Some(tun), Some(cidr)) = (self.tun.as_ref(), self.address.clone()) {
+            match LinuxNetwork::new().remove_address(tun.name(), &cidr) {
+                Ok(()) => self.address = None,
+                Err(error) if cleanup_missing_resource(&error) => self.address = None,
+                Err(error) => errors.push(format!("address {cidr}: {error}")),
+            }
         }
         self.tun = None;
         self.dns_capture = false;
         self.dns_redirect = None;
         self.firewall_rules.clear();
         self.allowed_marks.clear();
-        self.direct_permits.clear();
+        self.private_direct = false;
         self.restore_network_manager_connectivity();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn reconcile_owned_state(&mut self) -> std::result::Result<(), String> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.teardown_session_checked() {
+            errors.push(error);
+        }
+        let network = LinuxNetwork::new();
+        if let Err(error) = network.remove_table_if_present() {
+            errors.push(format!("nftables table: {error}"));
+        } else {
+            self.table_installed = false;
+        }
+        if let Err(error) = network.flush_route_table(ROUTE_TABLE) {
+            errors.push(format!("route table: {error}"));
+        } else {
+            self.routes.clear();
+        }
+        if let Err(error) = network.remove_policy_rules(TRANSPORT_MARK, ROUTE_TABLE) {
+            errors.push(format!("policy rules: {error}"));
+        } else {
+            self.policy_rules = false;
+        }
+        if let Err(error) = network.remove_direct_policy_rules() {
+            errors.push(format!("direct policy rules: {error}"));
+        } else {
+            self.direct_permits.clear();
+        }
+        let _ = flush_dns_cache();
+        self.restore_network_manager_connectivity();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 
     fn suspend_network_manager_connectivity(&mut self) -> Response {
@@ -1015,7 +1174,9 @@ impl State {
     }
 
     fn apply_routes(&mut self, routes: Vec<Route>) -> Response {
-        self.remove_routes();
+        if let Err(error) = self.remove_routes_checked() {
+            return invalid(format!("previous routes: {error}"));
+        }
         let network = LinuxNetwork::new();
         if let Err(error) = network.add_policy_rules(TRANSPORT_MARK, ROUTE_TABLE) {
             return invalid(format!("policy rules: {error}"));
@@ -1034,7 +1195,7 @@ impl State {
                 for destination in &applied {
                     let _ = network.remove_table_route(destination, ROUTE_TABLE);
                 }
-                network.remove_policy_rules(TRANSPORT_MARK, ROUTE_TABLE);
+                let _ = network.remove_policy_rules(TRANSPORT_MARK, ROUTE_TABLE);
                 self.policy_rules = false;
                 return invalid(format!("route {}: {error}", route.destination));
             }
@@ -1045,15 +1206,28 @@ impl State {
         Response::Ok
     }
 
-    fn remove_routes(&mut self) {
+    fn remove_routes_checked(&mut self) -> std::result::Result<(), String> {
         let network = LinuxNetwork::new();
-        for route in &self.routes {
-            let _ = network.remove_table_route(&route.destination, ROUTE_TABLE);
+        let mut errors = Vec::new();
+        let routes = std::mem::take(&mut self.routes);
+        for route in routes {
+            if let Err(error) = network.remove_table_route(&route.destination, ROUTE_TABLE) {
+                if !cleanup_missing_resource(&error) {
+                    errors.push(format!("route {}: {error}", route.destination));
+                    self.routes.push(route);
+                }
+            }
         }
-        self.routes.clear();
         if self.policy_rules {
-            network.remove_policy_rules(TRANSPORT_MARK, ROUTE_TABLE);
-            self.policy_rules = false;
+            match network.remove_policy_rules(TRANSPORT_MARK, ROUTE_TABLE) {
+                Ok(()) => self.policy_rules = false,
+                Err(error) => errors.push(format!("policy rules: {error}")),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
     }
 
@@ -1082,6 +1256,7 @@ impl State {
                 interface.as_deref(),
                 self.dns_capture,
                 self.dns_redirect,
+                self.private_direct,
             ) {
                 Ok(ruleset) => ruleset,
                 Err(error) => {
@@ -1111,6 +1286,39 @@ impl State {
         rules
     }
 
+    fn set_private_direct(&mut self, enabled: bool) -> Response {
+        if self.private_direct == enabled {
+            return Response::Ok;
+        }
+        self.private_direct = enabled;
+        if !self.table_installed {
+            return Response::Ok;
+        }
+        let interface = self.tun.as_ref().map(|tun| tun.name().to_string());
+        let effective = self.firewall_rules_with_direct_permits();
+        let ruleset = match guard_ruleset(
+            &effective,
+            &self.allowed_marks,
+            interface.as_deref(),
+            self.dns_capture,
+            self.dns_redirect,
+            enabled,
+        ) {
+            Ok(ruleset) => ruleset,
+            Err(error) => {
+                self.private_direct = !enabled;
+                return invalid(error);
+            }
+        };
+        match LinuxNetwork::new().replace_ruleset(&ruleset) {
+            Ok(()) => Response::Ok,
+            Err(error) => {
+                self.private_direct = !enabled;
+                invalid(format!("nft: {error}"))
+            }
+        }
+    }
+
     fn apply_firewall(&mut self, rules: &[String], allowed_marks: &[u32]) -> Response {
         let interface = self.tun.as_ref().map(|tun| tun.name().to_string());
         let mut effective = rules.to_vec();
@@ -1127,6 +1335,7 @@ impl State {
             interface.as_deref(),
             self.dns_capture,
             self.dns_redirect,
+            self.private_direct,
         ) {
             Ok(ruleset) => ruleset,
             Err(error) => return invalid(error),
@@ -1162,6 +1371,7 @@ impl State {
             interface.as_deref(),
             enabled,
             wanted_redirect,
+            self.private_direct,
         ) {
             Ok(ruleset) => ruleset,
             Err(error) => return invalid(error),
@@ -1177,12 +1387,351 @@ impl State {
         }
     }
 
-    fn remove_table(&mut self) {
+    fn remove_table_checked(&mut self) -> std::result::Result<(), String> {
         if !self.table_installed {
-            return;
+            return Ok(());
         }
-        let _ = LinuxNetwork::new().remove_table();
-        self.table_installed = false;
+        match LinuxNetwork::new().remove_table_if_present() {
+            Ok(()) => {
+                self.table_installed = false;
+                Ok(())
+            }
+            Err(error) => Err(format!("nftables table: {error}")),
+        }
+    }
+}
+
+fn parse_systemd_service(cgroup: &str) -> Option<String> {
+    for line in cgroup.lines() {
+        let path = line.rsplit_once(':').map_or(line, |(_, path)| path);
+        for component in path.split('/').rev() {
+            if component.ends_with(".service") && component.len() > ".service".len() {
+                return Some(component.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_proc_local_address(raw: &str) -> Option<SocketAddr> {
+    let (address, port) = raw.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let ip = if address.len() == 8 {
+        let value = u32::from_str_radix(address, 16).ok()?;
+        IpAddr::V4(std::net::Ipv4Addr::from(value.to_le_bytes()))
+    } else if address.len() == 32 {
+        let mut bytes = [0_u8; 16];
+        for (index, chunk) in address.as_bytes().chunks_exact(8).enumerate() {
+            let text = std::str::from_utf8(chunk).ok()?;
+            let value = u32::from_str_radix(text, 16).ok()?;
+            bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        IpAddr::V6(std::net::Ipv6Addr::from(bytes))
+    } else {
+        return None;
+    };
+    Some(SocketAddr::new(ip, port))
+}
+
+fn parse_proc_port_owners(
+    table: &str,
+    transport: PortTransport,
+    port: u16,
+    lookup: &dyn Fn(u64) -> Option<(u32, String, Option<String>)>,
+) -> Vec<PortOwner> {
+    let mut owners = Vec::new();
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 10 {
+            continue;
+        }
+        let Some(local) = parse_proc_local_address(fields[1]) else {
+            continue;
+        };
+        if local.port() != port {
+            continue;
+        }
+        let Ok(inode) = fields[9].parse::<u64>() else {
+            continue;
+        };
+        if inode == 0 {
+            continue;
+        }
+        let Some((pid, process_name, service_name)) = lookup(inode) else {
+            continue;
+        };
+        let protected = is_protected_process_name(&process_name);
+        let own_product = is_own_product_process_name(&process_name);
+        owners.push(PortOwner {
+            transport,
+            address: local.to_string(),
+            pid,
+            process_name: process_name.clone(),
+            app_label: None,
+            service_name,
+            protected,
+            own_product,
+            identity: format!("{pid}:{inode}:{}", process_name.to_ascii_lowercase()),
+        });
+    }
+    owners
+}
+
+fn proc_inode_owners() -> HashMap<u64, (u32, String, Option<String>)> {
+    let mut owners = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return owners;
+    };
+    for entry in entries.flatten() {
+        let pid = entry
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|pid| *pid > 1);
+        let Some(pid) = pid else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(fds) = std::fs::read_dir(path.join("fd")) else {
+            continue;
+        };
+        let process_name = std::fs::read_to_string(path.join("comm"))
+            .map(|value| value.trim().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let service = std::fs::read_to_string(path.join("cgroup"))
+            .ok()
+            .and_then(|text| parse_systemd_service(&text));
+        for fd in fds.flatten() {
+            let Ok(target) = std::fs::read_link(fd.path()) else {
+                continue;
+            };
+            let Some(inode) = target
+                .to_str()
+                .and_then(|value| value.strip_prefix("socket:["))
+                .and_then(|value| value.strip_suffix(']'))
+                .and_then(|value| value.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            owners
+                .entry(inode)
+                .or_insert_with(|| (pid, process_name.clone(), service.clone()));
+        }
+    }
+    owners
+}
+
+fn list_port_owners(port: u16) -> std::result::Result<Vec<PortOwner>, String> {
+    validate_recovery_port(port).map_err(str::to_string)?;
+    let owners = proc_inode_owners();
+    let lookup = |inode: u64| owners.get(&inode).cloned();
+    let mut result = Vec::new();
+    for (path, transport) in [
+        ("/proc/net/udp", PortTransport::Udp),
+        ("/proc/net/udp6", PortTransport::Udp),
+        ("/proc/net/tcp", PortTransport::Tcp),
+        ("/proc/net/tcp6", PortTransport::Tcp),
+    ] {
+        if let Ok(table) = std::fs::read_to_string(path) {
+            result.extend(parse_proc_port_owners(&table, transport, port, &lookup));
+        }
+    }
+    result.sort_by(|left, right| {
+        (left.transport, &left.address, left.pid).cmp(&(right.transport, &right.address, right.pid))
+    });
+    result.dedup_by(|left, right| {
+        left.transport == right.transport && left.address == right.address && left.pid == right.pid
+    });
+    Ok(result)
+}
+
+fn stop_port_owner(
+    port: u16,
+    transport: PortTransport,
+    address: &str,
+    pid: u32,
+    identity: &str,
+) -> Response {
+    let owners = match list_port_owners(port) {
+        Ok(owners) => owners,
+        Err(detail) => return invalid(detail),
+    };
+    let verified = match verify_owner_for_stop(&owners, port, transport, address, pid, identity) {
+        Ok(owner) => owner,
+        Err(rejection) => return invalid(rejection.detail().to_string()),
+    };
+    if verified.pid <= 1 || verified.pid == std::process::id() {
+        return invalid("refusing to stop an invalid process".to_string());
+    }
+    let target = verified.pid as libc::pid_t;
+    // SAFETY: target is a verified pid above 1 and not this helper process; kill has no
+    // memory preconditions.
+    if unsafe { libc::kill(target, libc::SIGTERM) } != 0 {
+        return invalid(format!(
+            "cannot stop process: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    for _ in 0..30 {
+        // SAFETY: signal 0 only checks existence for the same verified pid.
+        if unsafe { libc::kill(target, 0) } != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Response::PortOwnerStopped {
+        pid: verified.pid,
+        process_name: verified.process_name.clone(),
+    }
+}
+
+fn valid_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '@' | '.' | '_' | ':' | '-')
+        })
+}
+
+fn parse_recovery_services(text: &str) -> Vec<String> {
+    let mut services = Vec::new();
+    for line in text.lines() {
+        let name = line.trim();
+        if valid_service_name(name) && !services.iter().any(|existing| existing == name) {
+            services.push(name.to_string());
+        }
+    }
+    services
+}
+
+fn format_recovery_services(services: &[String]) -> String {
+    let mut text = String::new();
+    for service in services {
+        if valid_service_name(service) && !text.lines().any(|existing| existing == service) {
+            text.push_str(service);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+fn read_recovery_services(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|text| parse_recovery_services(&text))
+        .unwrap_or_default()
+}
+
+fn write_recovery_services(path: &Path, services: &[String]) -> std::result::Result<(), String> {
+    if services.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot clear recovery services: {error}")),
+        };
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot prepare recovery service state: {error}"))?;
+    }
+    std::fs::write(path, format_recovery_services(services))
+        .map_err(|error| format!("cannot save recovery service state: {error}"))?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+fn run_service_command(service: &str, start: bool) -> std::result::Result<(), String> {
+    let action = if start { "start" } else { "stop" };
+    if Path::new("/run/systemd/system").is_dir() {
+        let program = ["/usr/bin/systemctl", "/bin/systemctl"]
+            .iter()
+            .find(|path| Path::new(path).is_file())
+            .ok_or_else(|| "systemctl is not installed".to_string())?;
+        let output = Command::new(program)
+            .args([action, service])
+            .output()
+            .map_err(|error| format!("systemctl {action}: {error}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        return Err(format!("systemctl {action} failed"));
+    }
+    if Path::new("/sbin/openrc-run").is_file() || Path::new("/usr/sbin/openrc-run").is_file() {
+        let program = ["/sbin/rc-service", "/usr/sbin/rc-service"]
+            .iter()
+            .find(|path| Path::new(path).is_file())
+            .ok_or_else(|| "rc-service is not installed".to_string())?;
+        let output = Command::new(program)
+            .args([service, action])
+            .output()
+            .map_err(|error| format!("rc-service {action}: {error}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        return Err(format!("rc-service {action} failed"));
+    }
+    Err("no supported init system is available".to_string())
+}
+
+fn stop_port_service(port: u16, service_name: &str, journal_path: &Path) -> Response {
+    if !valid_service_name(service_name) {
+        return invalid("invalid service name".to_string());
+    }
+    let owners = match list_port_owners(port) {
+        Ok(owners) => owners,
+        Err(detail) => return invalid(detail),
+    };
+    if let Err(rejection) = verify_service_for_stop(&owners, port, service_name) {
+        return invalid(rejection.detail().to_string());
+    }
+    let mut services = read_recovery_services(journal_path);
+    if !services.iter().any(|existing| existing == service_name) {
+        services.push(service_name.to_string());
+        if let Err(error) = write_recovery_services(journal_path, &services) {
+            return invalid(error);
+        }
+    }
+    if let Err(error) = run_service_command(service_name, false) {
+        services.retain(|existing| existing != service_name);
+        let _ = write_recovery_services(journal_path, &services);
+        return invalid(error);
+    }
+    Response::ServiceStopped {
+        service_name: service_name.to_string(),
+    }
+}
+
+fn restore_recovery_services(journal_path: &Path) -> Response {
+    let services = read_recovery_services(journal_path);
+    let mut restored = Vec::new();
+    let mut failed = Vec::new();
+    for service in &services {
+        if run_service_command(service, true).is_ok() {
+            restored.push(service.clone());
+        } else {
+            failed.push(service.clone());
+        }
+    }
+    if let Err(error) = write_recovery_services(journal_path, &failed) {
+        return invalid(error);
+    }
+    Response::ServicesRestored { restored, failed }
+}
+
+fn flush_dns_cache() -> Response {
+    let candidates = [
+        "/usr/bin/resolvectl",
+        "/bin/resolvectl",
+        "/usr/sbin/resolvectl",
+        "/sbin/resolvectl",
+    ];
+    let Some(program) = candidates.iter().find(|path| Path::new(path).is_file()) else {
+        return Response::Ok;
+    };
+    match Command::new(program).args(["flush-caches"]).output() {
+        Ok(output) if output.status.success() => Response::Ok,
+        Ok(_) => invalid("resolvectl could not flush the DNS cache".to_string()),
+        Err(error) => invalid(format!("cannot flush the DNS cache: {error}")),
     }
 }
 
@@ -1200,6 +1749,7 @@ fn guard_ruleset(
     interface: Option<&str>,
     dns_capture: bool,
     redirect_port: Option<u16>,
+    private_direct: bool,
 ) -> Result<String, String> {
     for rule in rules {
         if rule.contains('}') || rule.contains(';') || rule.contains('{') || rule.contains('\n') {
@@ -1233,6 +1783,16 @@ fn guard_ruleset(
         ruleset.push_str(
             "    udp dport 53 drop\n    tcp dport 53 drop\n    udp dport 853 drop\n    tcp dport 853 drop\n",
         );
+    }
+    if private_direct {
+        for cidr in ordonnanz_platform::PRIVATE_NETWORK_CIDRS {
+            let keyword = if cidr.contains(':') {
+                "ip6 daddr"
+            } else {
+                "ip daddr"
+            };
+            ruleset.push_str(&format!("    {keyword} {cidr} accept\n"));
+        }
     }
     ruleset.push_str("  }\n");
     if dns_capture {
@@ -1292,19 +1852,19 @@ mod tests {
 
     #[test]
     fn a_rule_with_a_terminator_is_refused() {
-        let error = guard_ruleset(&["accept }".to_string()], &[], None, false, None)
+        let error = guard_ruleset(&["accept }".to_string()], &[], None, false, None, false)
             .expect_err("must refuse");
         assert!(error.contains("terminator"));
 
-        let error = guard_ruleset(&["accept; drop".to_string()], &[], None, false, None)
+        let error = guard_ruleset(&["accept; drop".to_string()], &[], None, false, None, false)
             .expect_err("must refuse");
         assert!(error.contains("terminator"));
     }
 
     #[test]
     fn an_interface_name_with_quotes_is_refused() {
-        let error =
-            guard_ruleset(&[], &[], Some("tun\" accept; }"), false, None).expect_err("must refuse");
+        let error = guard_ruleset(&[], &[], Some("tun\" accept; }"), false, None, false)
+            .expect_err("must refuse");
         assert!(error.contains("characters nft cannot quote"));
     }
 
@@ -1490,6 +2050,7 @@ mod tests {
             Some("tun0"),
             true,
             None,
+            false,
         )
         .expect("builds");
         for rule in [
@@ -1508,8 +2069,84 @@ mod tests {
             permit < capture,
             "explicit permits stay authoritative: {ruleset}"
         );
-        let without = guard_ruleset(&[], &[31], Some("tun0"), false, None).expect("builds");
+        let without = guard_ruleset(&[], &[31], Some("tun0"), false, None, false).expect("builds");
         assert!(!without.contains("dport 53"));
+    }
+
+    #[test]
+    fn private_direct_permits_only_builtin_private_ranges_after_dns_capture() {
+        let ruleset =
+            guard_ruleset(&[], &[TRANSPORT_MARK], Some("tun0"), false, None, true).expect("builds");
+        for cidr in ordonnanz_platform::PRIVATE_NETWORK_CIDRS {
+            let keyword = if cidr.contains(':') {
+                "ip6 daddr"
+            } else {
+                "ip daddr"
+            };
+            let rule = format!("{keyword} {cidr} accept");
+            assert!(ruleset.contains(&rule), "missing {rule}: {ruleset}");
+        }
+        let without = guard_ruleset(&[], &[TRANSPORT_MARK], Some("tun0"), false, None, false)
+            .expect("builds");
+        assert!(!without.contains("192.168.0.0/16"));
+        assert!(!without.contains("fc00::/7"));
+        let captured = guard_ruleset(&[], &[TRANSPORT_MARK], Some("tun0"), true, Some(5353), true)
+            .expect("builds");
+        let drop = captured.find("udp dport 53 drop").expect("DNS drop");
+        let private = captured
+            .find("192.168.0.0/16 accept")
+            .expect("private permit");
+        assert!(
+            drop < private,
+            "DNS capture must stay authoritative over private permits: {captured}"
+        );
+    }
+
+    #[test]
+    fn apply_bypass_updates_private_direct_without_accepting_windows_prefixes() {
+        let mut state = State::default();
+        assert_eq!(
+            state
+                .apply(
+                    Request::ApplyBypass {
+                        prefixes: Vec::new(),
+                        private_direct: true,
+                    },
+                    None,
+                )
+                .0,
+            Response::Ok
+        );
+        assert!(state.private_direct);
+        assert_eq!(
+            state
+                .apply(
+                    Request::ApplyBypass {
+                        prefixes: Vec::new(),
+                        private_direct: false,
+                    },
+                    None,
+                )
+                .0,
+            Response::Ok
+        );
+        assert!(!state.private_direct);
+        let rejected = state
+            .apply(
+                Request::ApplyBypass {
+                    prefixes: vec!["203.0.113.0/24".to_string()],
+                    private_direct: true,
+                },
+                None,
+            )
+            .0;
+        assert!(matches!(
+            rejected,
+            Response::Rejected {
+                reason: RejectReason::Invalid { ref detail }
+            } if detail.contains("only supported by the Windows helper")
+        ));
+        assert!(!state.private_direct);
     }
 
     #[test]
@@ -1520,6 +2157,7 @@ mod tests {
             Some("tun0"),
             false,
             None,
+            false,
         )
         .expect("builds");
         assert!(ruleset.contains("table inet ordonnanz"));
@@ -1532,7 +2170,8 @@ mod tests {
 
     #[test]
     fn dns_capture_redirect_installs_a_dnat_chain_for_53_and_853() {
-        let ruleset = guard_ruleset(&[], &[4242], Some("tun0"), true, Some(5353)).expect("builds");
+        let ruleset =
+            guard_ruleset(&[], &[4242], Some("tun0"), true, Some(5353), false).expect("builds");
         assert!(ruleset.contains("chain dns_redirect"));
         assert!(ruleset.contains("type nat hook output priority -100; policy accept;"));
         assert!(ruleset.contains("oifname \"lo\" return"));
@@ -1542,10 +2181,11 @@ mod tests {
         assert!(ruleset.contains("tcp dport 53 dnat ip to 127.0.0.1:5353"));
         assert!(ruleset.contains("tcp dport 853 dnat ip to 127.0.0.1:5353"));
         assert_eq!(
-            guard_ruleset(&[], &[4242], Some("tun0"), true, Some(0)).expect_err("refuses zero"),
+            guard_ruleset(&[], &[4242], Some("tun0"), true, Some(0), false)
+                .expect_err("refuses zero"),
             "redirect port 0 is invalid"
         );
-        let without = guard_ruleset(&[], &[4242], Some("tun0"), false, Some(5353))
+        let without = guard_ruleset(&[], &[4242], Some("tun0"), false, Some(5353), false)
             .expect("disabled capture has no redirect");
         assert!(!without.contains("dns_redirect"));
     }
@@ -1923,5 +2563,73 @@ mod authorization_tests {
             ),
             "polkit action must trust the ordonnanz-helper user to check peer authorizations"
         );
+    }
+
+    #[test]
+    fn parses_proc_port_owners_with_addresses_and_identity() {
+        let fixture = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:0035 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 12345 2 00000000 100 0 0 10 0\n   1: 00000000000000000000000001000000:0035 00000000000000000000000000000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 999 2 00000000 100 0 0 10 0\n   2: 0100007F:0036 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 777 2 00000000 100 0 0 10 0\n";
+        let owners =
+            parse_proc_port_owners(&fixture, PortTransport::Udp, 53, &|inode| match inode {
+                12345 => Some((501, "example-dns".to_string(), None)),
+                999 => Some((
+                    502,
+                    "ordonnanzd".to_string(),
+                    Some("ordonnanzd.service".to_string()),
+                )),
+                _ => None,
+            });
+        assert_eq!(owners.len(), 2);
+        let first = owners
+            .iter()
+            .find(|owner| owner.pid == 501)
+            .expect("ipv4 owner");
+        assert_eq!(first.address, "127.0.0.1:53");
+        assert_eq!(first.transport, PortTransport::Udp);
+        assert!(!first.protected && !first.own_product);
+        assert_eq!(first.identity, "501:12345:example-dns");
+        let second = owners
+            .iter()
+            .find(|owner| owner.pid == 502)
+            .expect("ipv6 owner");
+        assert_eq!(second.address, "[::1]:53");
+        assert!(second.own_product);
+        assert_eq!(second.service_name.as_deref(), Some("ordonnanzd.service"));
+    }
+
+    #[test]
+    fn parses_systemd_units_and_service_journal() {
+        assert_eq!(
+            parse_systemd_service("0::/system.slice/example-dns.service\n"),
+            Some("example-dns.service".to_string())
+        );
+        assert_eq!(parse_systemd_service("0::/user.slice/session.scope"), None);
+        assert!(valid_service_name("example-dns.service"));
+        assert!(valid_service_name("dnsmasq@lan"));
+        assert!(!valid_service_name("--evil"));
+        assert!(!valid_service_name("bad name"));
+        let services = vec!["example-dns.service".to_string(), "dnsmasq".to_string()];
+        let formatted = format_recovery_services(&services);
+        assert_eq!(parse_recovery_services(&formatted), services);
+        assert!(parse_recovery_services("example-dns.service\nbad name\n").len() == 1);
+    }
+
+    #[test]
+    fn recovery_requests_validate_port_and_status_shape() {
+        let mut state = State::default();
+        let (status, _) = state.apply(Request::HelperStatus, None);
+        match status {
+            Response::HelperStatus(info) => {
+                assert_eq!(info.protocol, ordonnanz_ipc::PROTOCOL_VERSION);
+                assert!(info.capabilities.iter().any(|cap| cap == "dns-cache-flush"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        let (rejected, _) = state.apply(Request::ListPortOwners { port: 80 }, None);
+        assert!(matches!(
+            rejected,
+            Response::Rejected {
+                reason: RejectReason::Invalid { .. }
+            }
+        ));
     }
 }

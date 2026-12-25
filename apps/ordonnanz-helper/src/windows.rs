@@ -9,26 +9,31 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ordonnanz_client_core::platform::{Family, Ipv6Policy, Platform as _, TunnelPlan};
-use ordonnanz_ipc::{Envelope, RejectReason, Request, Response};
+use ordonnanz_ipc::{
+    Envelope, HelperStatusInfo, PortOwner, PortTransport, RejectReason, Request, Response,
+    is_own_product_process_name, is_protected_process_name, validate_recovery_port,
+    verify_owner_for_stop, verify_service_for_stop,
+};
 use ordonnanz_observe::redaction::redact;
 use ordonnanz_platform::windows::{
     SystemRunner, WindowsPlatform, WindowsWintunBackend, WintunConfig,
     detect_interface_conflicts_with_runner, detect_physical_default_route, parse_permit_server,
-    reconcile_windows_recovery, system_dns_servers,
+    reconcile_windows_orphaned_state, reconcile_windows_recovery, system_dns_servers,
 };
 use ordonnanz_platform::windows_helper::{
     HelperServiceConfig, HelperServiceManager, HelperServiceStatus, connect_helper_pipe,
     current_process_user_sid, format_helper_log_line, helper_packet_pipe_paths, helper_pipe_path,
-    helper_pipe_request, helper_service_command_arguments, serve_helper_packet_pipe,
-    serve_helper_pipe,
+    helper_pipe_request, helper_service_command_arguments, query_helper_service_status,
+    serve_helper_packet_pipe, serve_helper_pipe,
 };
 use ordonnanz_platform::windows_packet::HelperPacketSession;
 use ordonnanz_platform::windows_recovery::{WindowsRecoveryJournal, WindowsRecoveryState};
@@ -149,6 +154,7 @@ struct ControlState {
     kill_switch: bool,
     socket_permits: BTreeMap<(u16, SocketAddr, bool), WfpSocketPermit>,
     deferred_bypass: Vec<String>,
+    deferred_private_direct: bool,
     wintun_dll: PathBuf,
     journal: WindowsRecoveryJournal,
 }
@@ -166,6 +172,7 @@ impl ControlState {
             kill_switch: false,
             socket_permits: BTreeMap::new(),
             deferred_bypass: Vec::new(),
+            deferred_private_direct: false,
             wintun_dll,
             journal,
         }
@@ -284,6 +291,13 @@ impl ControlState {
     }
 
     fn reconcile_journal(&mut self) -> std::result::Result<(), String> {
+        self.reconcile_journal_with_orphans(false)
+    }
+
+    fn reconcile_journal_with_orphans(
+        &mut self,
+        include_orphans: bool,
+    ) -> std::result::Result<(), String> {
         match self.journal.load() {
             Ok(Some(state)) => {
                 reconcile_windows_recovery(&SystemRunner, &state)
@@ -300,9 +314,23 @@ impl ControlState {
                     "recovery_reconciled",
                     "product-owned stale Windows state reconciled",
                 );
+                restore_recovery_services_on_lifecycle();
                 Ok(())
             }
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                if include_orphans {
+                    reconcile_windows_orphaned_state(&SystemRunner).map_err(|error| {
+                        format!("stale orphaned helper state reconciliation: {error}")
+                    })?;
+                    append_service_log(
+                        "info",
+                        "recovery_reconciled",
+                        "product-owned orphaned Windows state reconciled",
+                    );
+                }
+                restore_recovery_services_on_lifecycle();
+                Ok(())
+            }
             Err(error) => Err(format!("helper recovery journal: {error}")),
         }
     }
@@ -328,6 +356,7 @@ impl ControlState {
         }
         self.stop_packet_session();
         self.deferred_bypass.clear();
+        self.deferred_private_direct = false;
         let Some(mut tunnel) = self.tunnel.take() else {
             return Ok(());
         };
@@ -345,11 +374,8 @@ impl ControlState {
                 errors.push(format!("address: {error}"));
             }
         }
-        while !tunnel.platform.state().permits.is_empty() {
-            if let Err(error) = tunnel.platform.remove_permit() {
-                errors.push(format!("permit: {error}"));
-                break;
-            }
+        if let Err(error) = tunnel.platform.remove_all_permits() {
+            errors.push(format!("permit: {error}"));
         }
         if errors.is_empty() && !keep_guard {
             if let Err(error) = tunnel.platform.restore_host_firewall() {
@@ -383,14 +409,21 @@ impl ControlState {
             Request::SetAddress { cidr } => self.set_address(cidr),
             Request::ApplyRoutes { routes } => self.apply_routes(routes),
             Request::ApplyBypass { .. } if self.kill_switch => Response::Ok,
-            Request::ApplyBypass { prefixes } if self.profile_switch_guard => {
+            Request::ApplyBypass {
+                prefixes,
+                private_direct,
+            } if self.profile_switch_guard => {
                 if prefixes.len() > 128 {
                     return invalid("too many bypass prefixes".to_owned());
                 }
                 self.deferred_bypass = prefixes;
+                self.deferred_private_direct = private_direct;
                 Response::Ok
             }
-            Request::ApplyBypass { prefixes } => self.apply_bypass(prefixes),
+            Request::ApplyBypass {
+                prefixes,
+                private_direct,
+            } => self.apply_bypass(prefixes, private_direct),
             Request::HoldKillSwitch { bootstrap_dns } if bootstrap_dns.is_empty() => {
                 match self.set_kill_switch(true) {
                     Ok(()) => Response::Ok,
@@ -437,7 +470,7 @@ impl ControlState {
                 } else if let Some(tunnel) = &mut self.tunnel {
                     tunnel
                         .platform
-                        .apply_bypass_prefixes(&self.deferred_bypass)
+                        .apply_bypass_prefixes(&self.deferred_bypass, self.deferred_private_direct)
                         .map_err(|error| error.to_string())
                 } else {
                     Ok(())
@@ -447,6 +480,7 @@ impl ControlState {
                         self.profile_switch_guard = enabled;
                         if !enabled {
                             self.deferred_bypass.clear();
+                            self.deferred_private_direct = false;
                             if self.tunnel.is_some() {
                                 self.sync_journal();
                             }
@@ -476,6 +510,54 @@ impl ControlState {
                 enabled,
             } => self.set_socket_permit(image, source_port, destination, udp, enabled),
             Request::RevokeDirect { destination } => self.revoke_direct(destination),
+            Request::HelperStatus => Response::HelperStatus(HelperStatusInfo::current()),
+            Request::ListPortOwners { port } => match list_port_owners(port) {
+                Ok(owners) => Response::PortOwners {
+                    port: ordonnanz_ipc::RECOVERY_PORT,
+                    owners,
+                },
+                Err(detail) => invalid(detail),
+            },
+            Request::StopPortOwner {
+                port,
+                transport,
+                address,
+                pid,
+                identity,
+            } => stop_port_owner(port, transport, &address, pid, &identity),
+            Request::StopPortService { port, service_name } => {
+                stop_port_service(port, &service_name)
+            }
+            Request::RestoreRecoveryServices => restore_recovery_services(),
+            Request::ReconcileOwnedState => {
+                match self
+                    .cleanup()
+                    .and_then(|()| self.reconcile_journal_with_orphans(true))
+                {
+                    Ok(()) => Response::Reconciled {
+                        cleared: vec![
+                            "routes".to_string(),
+                            "dns".to_string(),
+                            "firewall".to_string(),
+                            "adapter".to_string(),
+                            "helper-journal".to_string(),
+                        ],
+                    },
+                    Err(detail) => invalid(format!("reconcile owned state: {detail}")),
+                }
+            }
+            Request::FlushDnsCache => flush_dns_cache(),
+            Request::ResetHelperSession => {
+                match self
+                    .cleanup()
+                    .and_then(|()| self.reconcile_journal_with_orphans(true))
+                {
+                    Ok(()) => Response::Reconciled {
+                        cleared: vec!["helper-session".to_string()],
+                    },
+                    Err(detail) => invalid(format!("reset helper session: {detail}")),
+                }
+            }
             Request::Ping => Response::Ok,
             Request::Shutdown => match self.cleanup().and_then(|()| {
                 if self.profile_switch_guard {
@@ -544,13 +626,21 @@ impl ControlState {
                 ));
             }
         };
-        if let Ok(warnings) =
-            detect_interface_conflicts_with_runner(&SystemRunner, &config.adapter_name, &physical)
-        {
-            for warning in warnings {
-                append_service_log("warn", "interface_conflict", &warning);
-            }
-        }
+        let conflict_adapter = config.adapter_name.clone();
+        let conflict_physical = physical.clone();
+        let _ = std::thread::Builder::new()
+            .name("ordonnanz-helper-conflict-check".to_string())
+            .spawn(move || {
+                if let Ok(warnings) = detect_interface_conflicts_with_runner(
+                    &SystemRunner,
+                    &conflict_adapter,
+                    &conflict_physical,
+                ) {
+                    for warning in warnings {
+                        append_service_log("warn", "interface_conflict", &warning);
+                    }
+                }
+            });
         let session = HelperPacketSession::new(backend, usize::from(mtu));
         let mut platform = WindowsPlatform::new();
         platform.set_interface(&config.adapter_name);
@@ -648,9 +738,11 @@ impl ControlState {
         }
     }
 
-    fn apply_bypass(&mut self, prefixes: Vec<String>) -> Response {
+    fn apply_bypass(&mut self, prefixes: Vec<String>, private_direct: bool) -> Response {
         let result = match self.require_tunnel() {
-            Ok(tunnel) => tunnel.platform.apply_bypass_prefixes(&prefixes),
+            Ok(tunnel) => tunnel
+                .platform
+                .apply_bypass_prefixes(&prefixes, private_direct),
             Err(response) => return response,
         };
         match result {
@@ -775,6 +867,322 @@ impl ControlState {
             }
             Err(error) => invalid(format!("direct permit revoke {destination}: {error}")),
         }
+    }
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn windows_system32_tool(name: &str) -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join(name)
+}
+
+fn powershell_path() -> PathBuf {
+    windows_system32_tool("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+fn run_hidden(program: &Path, args: &[&str]) -> std::result::Result<std::process::Output, String> {
+    Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|error| {
+            let name = program
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("tool");
+            format!("cannot run {name}: {error}")
+        })
+}
+
+const PORT_OWNER_SCRIPT: &str = r#"
+$ErrorActionPreference='SilentlyContinue'
+function Emit($transport, $address, $pidValue) {
+  if ($pidValue -le 4) { return }
+  $proc = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+  $name = if ($proc) { $proc.ProcessName } else { 'unknown' }
+  $svcInfo = (Get-CimInstance Win32_Service -Filter "ProcessId=$pidValue" -ErrorAction SilentlyContinue | Select-Object -First 1)
+  $svc = if ($svcInfo) { $svcInfo.Name } else { '' }
+  $label = ''
+  if ($svcInfo -and $svcInfo.DisplayName) { $label = [string]$svcInfo.DisplayName }
+  elseif ($proc -and $proc.Path) { try { $label = [string](Get-Item -LiteralPath $proc.Path -ErrorAction SilentlyContinue).VersionInfo.FileDescription } catch { $label = '' } }
+  $label = ($label -replace "[`t`r`n]", ' ').Trim()
+  if ($label.Length -gt 120) { $label = $label.Substring(0, 120) }
+  Write-Output ("{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $transport, $address, $pidValue, $name, $svc, $label)
+}
+foreach ($e in @(Get-NetUDPEndpoint -LocalPort 53 -ErrorAction SilentlyContinue)) {
+  $addr = if ($e.LocalAddress -match ':') { '[' + $e.LocalAddress + ']:' + $e.LocalPort } else { $e.LocalAddress + ':' + $e.LocalPort }
+  Emit 'udp' $addr $e.OwningProcess
+}
+foreach ($e in @(Get-NetTCPConnection -LocalPort 53 -State Listen -ErrorAction SilentlyContinue)) {
+  $addr = if ($e.LocalAddress -match ':') { '[' + $e.LocalAddress + ']:' + $e.LocalPort } else { $e.LocalAddress + ':' + $e.LocalPort }
+  Emit 'tcp' $addr $e.OwningProcess
+}
+"#;
+
+fn parse_port_owner_lines(text: &str, port: u16) -> Vec<PortOwner> {
+    let mut owners = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let transport = match fields[0].trim().to_ascii_lowercase().as_str() {
+            "udp" => PortTransport::Udp,
+            "tcp" => PortTransport::Tcp,
+            _ => continue,
+        };
+        let address = fields[1].trim();
+        if address
+            .rsplit_once(':')
+            .and_then(|(_, value)| value.parse::<u16>().ok())
+            != Some(port)
+        {
+            continue;
+        }
+        let Ok(pid) = fields[2].trim().parse::<u32>() else {
+            continue;
+        };
+        let process_name = fields[3].trim();
+        let process_name = if process_name.is_empty() {
+            "unknown".to_string()
+        } else {
+            process_name.to_string()
+        };
+        let service_name = {
+            let value = fields[4].trim();
+            (!value.is_empty()).then(|| value.to_string())
+        };
+        let app_label = fields
+            .get(5)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let protected = is_protected_process_name(&process_name)
+            || (process_name.eq_ignore_ascii_case("svchost") && service_name.is_none());
+        let own_product = is_own_product_process_name(&process_name);
+        owners.push(PortOwner {
+            transport,
+            address: address.to_string(),
+            pid,
+            process_name: process_name.clone(),
+            app_label,
+            service_name,
+            protected,
+            own_product,
+            identity: format!(
+                "{pid}:{transport:?}:{address}:{}",
+                process_name.to_ascii_lowercase()
+            ),
+        });
+    }
+    owners.sort_by(|left, right| {
+        (left.transport, &left.address, left.pid).cmp(&(right.transport, &right.address, right.pid))
+    });
+    owners
+}
+
+fn list_port_owners(port: u16) -> std::result::Result<Vec<PortOwner>, String> {
+    validate_recovery_port(port).map_err(str::to_string)?;
+    let output = run_hidden(
+        &powershell_path(),
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            PORT_OWNER_SCRIPT,
+        ],
+    )?;
+    if !output.status.success() && output.stdout.is_empty() {
+        return Err("port owner listing failed".to_string());
+    }
+    Ok(parse_port_owner_lines(
+        &String::from_utf8_lossy(&output.stdout),
+        port,
+    ))
+}
+
+fn stop_port_owner(
+    port: u16,
+    transport: PortTransport,
+    address: &str,
+    pid: u32,
+    identity: &str,
+) -> Response {
+    let owners = match list_port_owners(port) {
+        Ok(owners) => owners,
+        Err(detail) => return invalid(detail),
+    };
+    let verified = match verify_owner_for_stop(&owners, port, transport, address, pid, identity) {
+        Ok(owner) => owner,
+        Err(rejection) => return invalid(rejection.detail().to_string()),
+    };
+    if verified.pid <= 4 || verified.pid == std::process::id() {
+        return invalid("refusing to stop an invalid process".to_string());
+    }
+    let pid_text = verified.pid.to_string();
+    match run_hidden(
+        &windows_system32_tool("taskkill.exe"),
+        &["/PID", &pid_text, "/T", "/F"],
+    ) {
+        Ok(output) if output.status.success() => Response::PortOwnerStopped {
+            pid: verified.pid,
+            process_name: verified.process_name.clone(),
+        },
+        Ok(_) => invalid("the verified process could not be stopped".to_string()),
+        Err(error) => invalid(error),
+    }
+}
+
+fn recovery_services_path() -> PathBuf {
+    program_data_dir().join("recovery-services.txt")
+}
+
+fn valid_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '@' | '.' | '_' | ':' | '-')
+        })
+}
+
+fn parse_recovery_services(text: &str) -> Vec<String> {
+    let mut services = Vec::new();
+    for line in text.lines() {
+        let name = line.trim();
+        if valid_service_name(name) && !services.iter().any(|existing| existing == name) {
+            services.push(name.to_string());
+        }
+    }
+    services
+}
+
+fn format_recovery_services(services: &[String]) -> String {
+    let mut text = String::new();
+    for service in services {
+        if valid_service_name(service) && !text.lines().any(|existing| existing == service) {
+            text.push_str(service);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+fn read_recovery_services() -> Vec<String> {
+    std::fs::read_to_string(recovery_services_path())
+        .map(|text| parse_recovery_services(&text))
+        .unwrap_or_default()
+}
+
+fn write_recovery_services(services: &[String]) -> std::result::Result<(), String> {
+    let path = recovery_services_path();
+    if services.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot clear recovery services: {error}")),
+        };
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot prepare recovery service state: {error}"))?;
+    }
+    std::fs::write(&path, format_recovery_services(services))
+        .map_err(|error| format!("cannot save recovery service state: {error}"))
+}
+
+fn stop_port_service(port: u16, service_name: &str) -> Response {
+    if !valid_service_name(service_name) {
+        return invalid("invalid service name".to_string());
+    }
+    let owners = match list_port_owners(port) {
+        Ok(owners) => owners,
+        Err(detail) => return invalid(detail),
+    };
+    if let Err(rejection) = verify_service_for_stop(&owners, port, service_name) {
+        return invalid(rejection.detail().to_string());
+    }
+    let mut services = read_recovery_services();
+    if !services.iter().any(|existing| existing == service_name) {
+        services.push(service_name.to_string());
+        if let Err(error) = write_recovery_services(&services) {
+            return invalid(error);
+        }
+    }
+    match run_hidden(&windows_system32_tool("sc.exe"), &["stop", service_name]) {
+        Ok(output) if output.status.success() => Response::ServiceStopped {
+            service_name: service_name.to_string(),
+        },
+        Ok(_) => {
+            services.retain(|existing| existing != service_name);
+            let _ = write_recovery_services(&services);
+            invalid("the service could not be stopped".to_string())
+        }
+        Err(error) => {
+            services.retain(|existing| existing != service_name);
+            let _ = write_recovery_services(&services);
+            invalid(error)
+        }
+    }
+}
+
+fn restore_recovery_services_on_lifecycle() {
+    if read_recovery_services().is_empty() {
+        return;
+    }
+    match restore_recovery_services() {
+        Response::ServicesRestored { failed, .. } if !failed.is_empty() => {
+            append_service_log(
+                "warn",
+                "recovery_service_restore_failed",
+                "one or more services stopped by Auto Recovery could not be restored",
+            );
+        }
+        Response::Rejected { .. } => {
+            append_service_log(
+                "warn",
+                "recovery_service_restore_failed",
+                "Auto Recovery could not restore stopped services",
+            );
+        }
+        _ => {}
+    }
+}
+
+fn restore_recovery_services() -> Response {
+    let services = read_recovery_services();
+    let mut restored = Vec::new();
+    let mut failed = Vec::new();
+    for service in &services {
+        match run_hidden(&windows_system32_tool("sc.exe"), &["start", service]) {
+            Ok(output) if output.status.success() => restored.push(service.clone()),
+            _ => failed.push(service.clone()),
+        }
+    }
+    if let Err(error) = write_recovery_services(&failed) {
+        return invalid(error);
+    }
+    Response::ServicesRestored { restored, failed }
+}
+
+fn flush_dns_cache() -> Response {
+    match run_hidden(&windows_system32_tool("ipconfig.exe"), &["/flushdns"]) {
+        Ok(output) if output.status.success() => Response::Ok,
+        Ok(_) => invalid("the DNS cache flush failed".to_string()),
+        Err(error) => invalid(error),
     }
 }
 
@@ -975,10 +1383,11 @@ fn run_cli(args: Vec<String>) -> Result<ExitCode> {
                 .unwrap_or_else(|| helper_pipe_path(None));
             let mut stream = connect_helper_pipe(&pipe_path)
                 .with_context(|| format!("cannot connect to helper pipe {pipe_path}"))?;
-            let reply = helper_pipe_request(&mut stream, &Envelope::new(1, Request::Shutdown))
-                .context("helper repair request failed")?;
+            let reply =
+                helper_pipe_request(&mut stream, &Envelope::new(1, Request::ReconcileOwnedState))
+                    .context("helper repair request failed")?;
             match reply.response {
-                Response::Ok => {
+                Response::Ok | Response::Reconciled { .. } => {
                     println!("ordonnanz-helper: Windows helper session state cleared");
                     Ok(ExitCode::SUCCESS)
                 }
@@ -1114,10 +1523,7 @@ fn run_service_command(action: &str) -> Result<ExitCode> {
 }
 
 fn run_status() -> Result<ExitCode> {
-    let manager = HelperServiceManager::new(SystemRunner);
-    let status = manager
-        .status()
-        .context("cannot query Windows helper service")?;
+    let status = query_helper_service_status().context("cannot query Windows helper service")?;
     println!(
         "ordonnanz-helper: Windows helper service {}",
         match status {
@@ -1296,4 +1702,62 @@ use service::run_service;
 #[cfg(not(windows))]
 fn run_service(_launch: ServiceLaunch) -> Result<()> {
     bail!("Windows helper service is only supported on Windows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_windows_port_owner_lines_and_classifies_service_hosts() {
+        let fixture = "udp\t127.0.0.1:53\t501\tExampleDNS\t\tExample DNS Tool\nudp\t[::1]:53\t700\tsvchost\tExampleDns\tExample DNS Service\nudp\t127.0.0.1:53\t700\tsvchost\t\ntcp\t127.0.0.1:53\t99\tordonnanzd\t\ntcp\t127.0.0.1:54\t42\tignored\t\n";
+        let owners = parse_port_owner_lines(fixture, 53);
+        assert_eq!(owners.len(), 4);
+        let ordinary = owners
+            .iter()
+            .find(|owner| owner.pid == 501)
+            .expect("ordinary owner");
+        assert_eq!(ordinary.transport, PortTransport::Udp);
+        assert_eq!(ordinary.address, "127.0.0.1:53");
+        assert_eq!(ordinary.app_label.as_deref(), Some("Example DNS Tool"));
+        assert!(!ordinary.protected && !ordinary.own_product);
+        assert!(ordinary.service_name.is_none());
+        let service_hosted = owners
+            .iter()
+            .find(|owner| owner.pid == 700 && owner.service_name.is_some())
+            .expect("service owner");
+        assert_eq!(service_hosted.address, "[::1]:53");
+        assert_eq!(service_hosted.service_name.as_deref(), Some("ExampleDns"));
+        assert_eq!(
+            service_hosted.app_label.as_deref(),
+            Some("Example DNS Service")
+        );
+        assert!(!service_hosted.protected);
+        let shared_host = owners
+            .iter()
+            .find(|owner| owner.pid == 700 && owner.service_name.is_none())
+            .expect("shared host");
+        assert!(shared_host.protected);
+        let own = owners
+            .iter()
+            .find(|owner| owner.pid == 99)
+            .expect("own product");
+        assert!(own.own_product);
+        assert!(owners.iter().all(|owner| owner.address.ends_with(":53")));
+    }
+
+    #[test]
+    fn service_journal_round_trips_and_validates_names() {
+        let services = vec!["ExampleDns".to_string(), "OrdonnanzTest".to_string()];
+        let formatted = format_recovery_services(&services);
+        assert_eq!(parse_recovery_services(&formatted), services);
+        assert!(valid_service_name("ExampleDns"));
+        assert!(valid_service_name("svc@role"));
+        assert!(!valid_service_name("--evil"));
+        assert!(!valid_service_name("bad name"));
+        assert_eq!(
+            parse_recovery_services("ExampleDns\nbad name\nExampleDns\n"),
+            vec!["ExampleDns".to_string()]
+        );
+    }
 }

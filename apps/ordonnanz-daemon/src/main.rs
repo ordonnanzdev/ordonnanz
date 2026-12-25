@@ -21,6 +21,8 @@ mod client_import;
 mod control;
 #[cfg(not(target_os = "android"))]
 mod detected_apps;
+#[cfg(any(test, target_os = "windows"))]
+mod direct_egress_cache;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod dns_region;
 #[cfg(target_os = "linux")]
@@ -56,6 +58,9 @@ mod post_quantum;
 mod profile;
 #[cfg(not(target_os = "android"))]
 mod profile_test_path;
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)] // Pure contracts and preflight core; wired into the daemon engine by AR-06.
+mod recovery;
 #[cfg(not(target_os = "android"))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod reload;

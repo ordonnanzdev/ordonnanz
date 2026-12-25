@@ -1,6 +1,6 @@
 //! Import outbound groups as typed data and reject partial imports that would change routing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, de::DeserializeOwned};
@@ -82,10 +82,7 @@ pub(super) fn import_policy(
     let groups = routing.and_then(|routing| routing.get("balancers"));
     let background = source.get("observatory");
     let burst = source.get("burstObservatory");
-    let targets_group = rules
-        .and_then(Value::as_array)
-        .is_some_and(|rules| rules.iter().any(|rule| rule.get("balancerTag").is_some()));
-    if groups.is_none() && !targets_group && background.is_none() && burst.is_none() {
+    if routing.is_none() && background.is_none() && burst.is_none() {
         return Ok(policy);
     }
 
@@ -133,6 +130,24 @@ pub(super) fn import_policy(
             "cannot preserve the default outbound",
         ));
     }
+    let mut targets: BTreeMap<&str, String> = BTreeMap::new();
+    for outbound in outbounds {
+        let Some(tag) = outbound.get("tag").and_then(Value::as_str) else {
+            continue;
+        };
+        match outbound.get("protocol").and_then(Value::as_str) {
+            Some("freedom") => {
+                targets.insert(tag, "direct".to_string());
+            }
+            Some("blackhole") => {
+                targets.insert(tag, "reject".to_string());
+            }
+            _ if available.contains(tag) => {
+                targets.insert(tag, tag.to_string());
+            }
+            _ => {}
+        }
+    }
 
     let mut group_tags = BTreeSet::new();
     if let Some(groups) = groups {
@@ -162,16 +177,15 @@ pub(super) fn import_policy(
                     "an outbound selector has no members or includes an outbound that could not be imported",
                 ));
             }
-            let fallback = group.fallback_tag.filter(|tag| !tag.is_empty());
-            if fallback
-                .as_deref()
-                .is_some_and(|tag| !available.contains(tag))
-            {
-                return Err(invalid(
-                    &pointer,
-                    "the fallback outbound could not be imported",
-                ));
-            }
+            let fallback = group
+                .fallback_tag
+                .filter(|tag| !tag.is_empty())
+                .map(|tag| {
+                    targets.get(tag.as_str()).cloned().ok_or_else(|| {
+                        invalid(&pointer, "the fallback outbound could not be imported")
+                    })
+                })
+                .transpose()?;
             let strategy = match group.strategy.kind.unwrap_or_default() {
                 StrategyType::Random => BalancerStrategy::Random,
                 StrategyType::RoundRobin => BalancerStrategy::RoundRobin,
@@ -208,7 +222,7 @@ pub(super) fn import_policy(
             let rule = parse(value.clone(), &pointer)?;
             policy
                 .rules
-                .push(import_rule(rule, &available, &group_tags, &pointer)?);
+                .push(import_rule(rule, &targets, &group_tags, &pointer)?);
         }
     }
 
@@ -236,26 +250,31 @@ pub(super) fn import_policy(
 
 fn import_rule(
     source: Rule,
-    outbounds: &BTreeSet<&str>,
+    targets: &BTreeMap<&str, String>,
     groups: &BTreeSet<String>,
     pointer: &str,
 ) -> Result<RouteRule, CompatError> {
     if source.kind.as_deref().is_some_and(|kind| kind != "field") {
         return Err(invalid(pointer, "only field rules are supported"));
     }
-    match (
+    let outbound = match (
         source.outbound_tag.as_deref(),
         source.balancer_tag.as_deref(),
     ) {
-        (Some(outbound), None) if outbounds.contains(outbound) => {}
-        (None, Some(group)) if groups.contains(group) => {}
+        (Some(tag), None) => Some(targets.get(tag).cloned().ok_or_else(|| {
+            invalid(
+                pointer,
+                "expected one available outbound or balancer target",
+            )
+        })?),
+        (None, Some(group)) if groups.contains(group) => None,
         _ => {
             return Err(invalid(
                 pointer,
                 "expected one available outbound or balancer target",
             ));
         }
-    }
+    };
     if !source.ip.is_empty() && !source.domain.is_empty() {
         return Err(invalid(
             pointer,
@@ -275,7 +294,7 @@ fn import_rule(
         ));
     }
     let mut rule = RouteRule {
-        outbound: source.outbound_tag,
+        outbound,
         balancer: source.balancer_tag,
         inbound_tag: source.inbound_tag,
         network,
@@ -392,6 +411,113 @@ mod tests {
             crate::ObservatoryConfig::Burst { probe, .. }
                 if probe.sampling == Some(4) && probe.http_method.as_deref() == Some("HEAD")
         ));
+    }
+
+    #[test]
+    fn imports_routing_rules_without_balancing_and_maps_supported_matchers() {
+        let value = json!({
+            "outbounds": [
+                {
+                    "protocol": "vless", "tag": "proxy",
+                    "settings": { "vnext": [{
+                        "address": "edge.example.test", "port": 443,
+                        "users": [{"id": "00000000-0000-4000-8000-000000000001"}]
+                    }]}
+                },
+                {"protocol": "freedom", "tag": "direct"},
+                {"protocol": "blackhole", "tag": "block"}
+            ],
+            "routing": {
+                "rules": [
+                    {
+                        "type": "field",
+                        "domain": [
+                            "full:exact.example.test", "domain:suffix.example.test",
+                            "keyword:keyword", "regexp:^regex-[0-9]+$", "geosite:ir",
+                            "bare-substring"
+                        ],
+                        "outboundTag": "proxy"
+                    },
+                    {
+                        "type": "field",
+                        "ip": ["geoip:ir", "203.0.113.9", "10.0.0.0/8"],
+                        "outboundTag": "direct"
+                    },
+                    {
+                        "type": "field",
+                        "network": "udp", "protocol": ["quic"],
+                        "inboundTag": ["local"], "domain": ["domain:direct.example.test"],
+                        "outboundTag": "direct"
+                    },
+                    {
+                        "type": "field", "domain": ["domain:blocked.example.test"],
+                        "outboundTag": "block"
+                    }
+                ]
+            }
+        });
+        let config = import(&value).expect("imports routing rules without balancing");
+        assert!(config.route.balancers.is_empty());
+        assert_eq!(config.route.rules.len(), 4);
+        let first = &config.route.rules[0];
+        assert_eq!(first.outbound.as_deref(), Some("proxy"));
+        assert_eq!(first.domain, ["exact.example.test"]);
+        assert_eq!(first.domain_suffix, ["suffix.example.test"]);
+        assert_eq!(first.domain_keyword, ["keyword", "bare-substring"]);
+        assert_eq!(first.domain_regex, ["^regex-[0-9]+$"]);
+        assert_eq!(first.geosite, ["ir"]);
+
+        let second = &config.route.rules[1];
+        assert_eq!(second.outbound.as_deref(), Some("direct"));
+        assert_eq!(second.geoip, ["ir"]);
+        assert_eq!(second.ip_cidr, ["203.0.113.9/32", "10.0.0.0/8"]);
+
+        let third = &config.route.rules[2];
+        assert_eq!(third.outbound.as_deref(), Some("direct"));
+        assert_eq!(third.network, Some(Network::Udp));
+        assert_eq!(third.protocol.as_deref(), Some("quic"));
+        assert_eq!(third.inbound_tag, ["local"]);
+        assert_eq!(third.domain_suffix, ["direct.example.test"]);
+        assert_eq!(config.route.rules[3].outbound.as_deref(), Some("reject"));
+    }
+
+    #[test]
+    fn routing_rules_reject_unsupported_conditions_and_strategies() {
+        let base = || {
+            let mut value = document();
+            value.as_object_mut().unwrap().remove("burstObservatory");
+            value["routing"]["balancers"] = json!([]);
+            value["routing"]["rules"] = json!([]);
+            value
+        };
+        for (condition, expected) in [
+            (
+                json!({"port": "443", "outboundTag": "edge-one"}),
+                "rules[0]",
+            ),
+            (
+                json!({"source": ["192.168.0.0/16"], "outboundTag": "edge-one"}),
+                "rules[0]",
+            ),
+            (
+                json!({"domain": ["full:a.test"], "ip": ["203.0.113.1"], "outboundTag": "edge-one"}),
+                "rules[0]",
+            ),
+            (
+                json!({"domain": ["ext:file:ir"], "outboundTag": "edge-one"}),
+                "rules[0]",
+            ),
+        ] {
+            let mut value = base();
+            value["routing"]["rules"] = json!([condition]);
+            let error = import(&value).expect_err("unsupported condition refuses import");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let mut value = base();
+        value["routing"]["domainStrategy"] = json!("IPIfNonMatch");
+        value["routing"]["rules"] = json!([]);
+        let error = import(&value).expect_err("unsupported domain strategy");
+        assert!(error.to_string().contains("$.routing"), "{error}");
     }
 
     #[test]

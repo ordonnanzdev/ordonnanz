@@ -26,6 +26,7 @@ import {
 } from "../flowSearch";
 import { RoutingFlowOverview } from "../routingFlowCanvas";
 import { useI18n } from "../i18n";
+import { useDesktopLayout } from "../desktopLayout";
 import {
   Badge,
   Button,
@@ -118,7 +119,7 @@ const RouteTable = ({ routes, emptyTitle }: { routes: NetworkRouteView[]; emptyT
     <EmptyState title={emptyTitle} description="Refresh to collect the current routing table again." />
   ) : (
     <div className="log-table-wrap routing-scroll-region" role="region" aria-label="Operating system routing table" tabIndex={0}>
-      <table className="routing-table">
+      <table className="ui-table routing-table">
         <caption className="ui-visually-hidden">Operating system routes</caption>
         <thead>
           <tr>
@@ -126,7 +127,7 @@ const RouteTable = ({ routes, emptyTitle }: { routes: NetworkRouteView[]; emptyT
             <th scope="col">Destination</th>
             <th scope="col">Gateway</th>
             <th scope="col">Interface</th>
-            <th scope="col">Metric</th>
+            <th scope="col" data-align="end">Metric</th>
             <th scope="col">Flags</th>
           </tr>
         </thead>
@@ -137,7 +138,7 @@ const RouteTable = ({ routes, emptyTitle }: { routes: NetworkRouteView[]; emptyT
               <td dir="ltr"><TruncatedText text={routeDestination(route)} maxChars={44} dir="ltr" /></td>
               <td dir="ltr"><TruncatedText text={route.gateway ?? "—"} maxChars={36} dir="ltr" /></td>
               <td dir="ltr"><TruncatedText text={route.interface ?? "—"} maxChars={24} dir="ltr" /></td>
-              <td dir="ltr">{route.metric ?? "—"}</td>
+              <td dir="ltr" data-align="end">{route.metric ?? "—"}</td>
               <td dir="ltr"><TruncatedText text={route.flags.join("") || "—"} maxChars={16} dir="ltr" /></td>
             </tr>
           ))}
@@ -406,6 +407,8 @@ export const DetectedSoftwarePanel = ({ map, onCleanup }: {
   map: NetworkMapResponse;
   onCleanup?: (targets: OrphanFindingView[]) => Promise<OrphanCleanupAction[]>;
 }) => {
+  const { layout } = useDesktopLayout();
+  const compact = layout === "compact";
   const [cleanupTargets, setCleanupTargets] = useState<OrphanFindingView[] | null>(null);
   const [cleanupBusy, setCleanupBusy] = useState(false);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
@@ -447,7 +450,9 @@ export const DetectedSoftwarePanel = ({ map, onCleanup }: {
     <Panel
       title="Other VPN and proxy software"
       shortcut="routing-system.detected"
-      description="Software identified from running processes, local listening ports and installed apps or services."
+      guidance={compact
+        ? "Detection uses processes, ports, apps and services and may miss renamed software. If a VPN is using a route, disconnect it in that app or in system settings. Cleanup checks the selected leftovers again before making changes."
+        : "Software identified from running processes, local listening ports and installed apps or services."}
       actions={
         <>
           <Badge tone={apps.length > 0 ? "accent" : "neutral"}>{apps.length} detected</Badge>
@@ -467,7 +472,7 @@ export const DetectedSoftwarePanel = ({ map, onCleanup }: {
       {apps.length === 0 ? (
         <EmptyState
           title="No other VPN or proxy software found"
-          description="No running process, listening port, installed app or service matched the known names. Software that renames its process may not be detected."
+          description={compact ? undefined : "No running process, listening port, installed app or service matched the known names. Software that renames its process may not be detected."}
         />
       ) : (
         <ul className="routing-interface-list routing-scroll-region" aria-label="Detected software" tabIndex={0}>
@@ -575,10 +580,10 @@ export const DetectedSoftwarePanel = ({ map, onCleanup }: {
           </ul>
         </div>
       )}
-      <p className="ui-field__hint">
+      {!compact && <p className="ui-field__hint">
         If a VPN is still using a route, disconnect it in that app or in system settings, then refresh.
         Cleanup checks the selected leftovers again before asking an orphan process to stop or clearing a dead local proxy.
-      </p>
+      </p>}
       <Dialog open={cleanupTargets !== null} title="Review network cleanup" onClose={closeCleanup}
         footer={<DialogActions dismiss={
           <Button disabled={cleanupBusy} onClick={closeCleanup}>{hasCleanupTargets ? "Cancel" : "Close"}</Button>
@@ -738,7 +743,7 @@ export const RoutingSystemScreen = ({
     return (
       <div className="routing-system-screen">
         {error && <ErrorBanner message={error} action={<Button size="sm" shortcut="routing-system.retry" onClick={refresh}>Retry</Button>} />}
-        <Panel title="Routing System" description="Live read-only map of the operating system network state.">
+        <Panel title="Routing System" guidance="Live read-only map of the operating system network state.">
           <EmptyState
             title="Network map unavailable"
             description="The daemon could not read the operating system networking state. Retry after checking permissions and standard OS tools."
@@ -772,7 +777,7 @@ export const RoutingSystemScreen = ({
       <Panel
         title="Network flow overview"
         shortcut="routing-system.overview"
-        description="How traffic moves from apps through capture layers and routing rules to bypass/direct or tunneled egress."
+        guidance="How traffic moves from apps through capture layers and routing rules to bypass/direct or tunneled egress."
         actions={
           <StatusBadge status={graph.active ? "Connected" : graph.state} />
         }
@@ -820,12 +825,13 @@ export const RoutingSystemScreen = ({
         <DnsFlowRow graph={graph} />
       </Panel>
 
+      <div className="routing-system-overview-grid">
       <BalancerHealthPanel initialStatus={initialBalancerStatus} />
 
       <Panel
         title="Operating system network map"
         shortcut="routing-system.os-map"
-        description="Live read-only inventory of interfaces, addresses, routes, DNS and system proxy state."
+        guidance="Live read-only inventory of interfaces, addresses, routes, DNS and system proxy state."
         actions={
           <>
             <StatusBadge status={platformName(map.platform)} />
@@ -855,12 +861,13 @@ export const RoutingSystemScreen = ({
             <p className="ui-field__hint">Collector notes (partial data is reported honestly):</p>
             <ul className="routing-scroll-region" aria-label="Collector notes" tabIndex={0}>
               {map.notes.map((note, index) => (
-                <li key={index}><TruncatedText text={note} maxChars={120} /></li>
+                <li key={index}>{note}</li>
               ))}
             </ul>
           </div>
         )}
       </Panel>
+      </div>
 
       <DetectedSoftwarePanel map={map} onCleanup={async (targets) => {
         const { actions } = await networkApi.cleanupOrphans(targets);
@@ -869,7 +876,7 @@ export const RoutingSystemScreen = ({
       }} />
 
       <div className="routing-system-grid">
-        <Panel title="Default routes" shortcut="routing-system.default-routes" description="Default gateways reported by the OS, including per-interface routes.">
+        <Panel title="Default routes" shortcut="routing-system.default-routes" guidance="Default gateways reported by the OS, including per-interface routes.">
           {map.default_routes.length === 0 ? (
             <p className="ui-field__hint">No default route was reported.</p>
           ) : (
@@ -915,7 +922,7 @@ export const RoutingSystemScreen = ({
           </Dialog>
         </Panel>
 
-        <Panel title="Interfaces and addresses" shortcut="routing-system.interfaces" description="Link state, MTU, hardware address and assigned IPv4/IPv6 addresses.">
+        <Panel title="Interfaces and addresses" shortcut="routing-system.interfaces" guidance="Link state, MTU, hardware address and assigned IPv4/IPv6 addresses.">
           {map.interfaces.length === 0 ? (
             <EmptyState title="No interfaces reported" description="Standard OS network tools did not return interfaces." />
           ) : (
@@ -959,7 +966,7 @@ export const RoutingSystemScreen = ({
         </Panel>
       </div>
 
-      <Panel title="Routing tables" shortcut="routing-system.routes" description="Complete IPv4 and IPv6 route entries reported by the operating system.">
+      <Panel title="Routing tables" shortcut="routing-system.routes" guidance="Complete IPv4 and IPv6 route entries reported by the operating system.">
         <RouteTable routes={map.routes} emptyTitle="No routes reported" />
       </Panel>
 

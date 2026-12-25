@@ -8,6 +8,7 @@ import {
   type InboundView,
 } from "../api";
 import { formatUnixTime } from "../format";
+import { SecretInput } from "../components/SecretInput";
 
 const PROTOCOLS = ["trojan", "ss"] as const;
 const SS_METHODS = [
@@ -151,11 +152,10 @@ export const InboundsScreen = ({ config }: { config: ApiConfig }) => {
           )}
           <div className="field">
             <label htmlFor="inbound-secret">Shared credential</label>
-            <input
+            <SecretInput
               id="inbound-secret"
+              label="Shared credential"
               name="secret"
-              type="password"
-              autoComplete="off"
               placeholder="Stored, never returned"
             />
           </div>

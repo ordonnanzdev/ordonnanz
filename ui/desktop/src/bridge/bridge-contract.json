@@ -33,5 +33,11 @@
     "rule": 0,
     "stage": "domain",
     "generation": 1
+  },
+  "recovery": {
+    "host": {
+      "status": "idle"
+    },
+    "daemon": null
   }
 }

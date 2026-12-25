@@ -224,12 +224,15 @@ pub struct StatusResponse {
     /// Sanitized key establishment and authentication for the active managed path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_quantum: Option<PostQuantumStatus>,
-    /// Semantic version reported by the running daemon binary.
+    /// Semantic version reported by the running core build, including a promoted live worker.
     #[serde(default)]
     pub version: String,
-    /// Size in bytes of the running daemon executable image captured at startup.
+    /// Size in bytes of the active core executable, including a promoted live worker.
     #[serde(default)]
     pub binary_bytes: u64,
+    /// Compact summary of the latest Auto Recovery round, when one ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::recovery::RecoveryStateView>,
 }
 
 /// Key exchange observed for an outbound TLS handshake.
@@ -263,6 +266,12 @@ pub struct UpRequest {
     /// finishes activation in the background; omitted or `true` waits for `active`/error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<bool>,
+    /// Opt in to Auto Recovery for this desktop-originated connect attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_recovery: Option<bool>,
+    /// Opaque recovery chain identifier shared by host and daemon retries for one Connect action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_chain: Option<String>,
 }
 
 /// `POST /v1/down` body.
@@ -271,6 +280,9 @@ pub struct DownRequest {
     /// Whether to skip graceful teardown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force: Option<bool>,
+    /// Whether to reconcile product-owned helper state after stopping (Emergency recovery).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile: Option<bool>,
 }
 
 /// Persisted applied routing/configuration document and generation.
@@ -506,6 +518,17 @@ pub struct SubscriptionView {
     pub profile_ids: Vec<String>,
     /// Redacted error from the last update, when any.
     pub last_error: Option<String>,
+}
+
+/// Local-only, on-demand reveal of one subscription provider URL.
+///
+/// This response is never embedded in list responses, backups, logs or OpenAPI examples.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionUrlRevealResponse {
+    /// Subscription name.
+    pub name: String,
+    /// Provider URL revealed only to the local owner for the active view.
+    pub url: String,
 }
 
 /// List of subscriptions.
@@ -1055,6 +1078,8 @@ pub struct ConnectionSettings {
     pub strict_route: bool,
     /// Retry after an unexpected interruption of a desktop helper-based tunnel.
     pub reconnect_on_network_change: bool,
+    /// Automatically diagnose and repair known local connection problems and retry the connection.
+    pub auto_recovery: bool,
     /// macOS, Windows and Linux helper-based TUN. Block direct internet even when the VPN is disconnected.
     pub kill_switch: bool,
 }
@@ -1081,6 +1106,7 @@ impl Default for ConnectionSettings {
             windows_bypass_prefixes: Vec::new(),
             strict_route: true,
             reconnect_on_network_change: true,
+            auto_recovery: true,
             kill_switch: false,
         }
     }
@@ -3046,6 +3072,12 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         response: "SubscriptionCancelResponse",
     },
     EndpointSpec {
+        method: "POST",
+        path: "/v1/subscriptions/{name}/reveal",
+        request: "none",
+        response: "SubscriptionUrlRevealResponse",
+    },
+    EndpointSpec {
         method: "GET",
         path: "/v1/settings",
         request: "none",
@@ -3351,6 +3383,30 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         request: "none (query: interval_ms, limit)",
         response: "FlowSpan[] NDJSON stream",
     },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/recovery",
+        request: "none",
+        response: "RecoveryStatusResponse",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/recovery/preflight",
+        request: "RecoveryPreflightRequest",
+        response: "PreflightReport",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/recovery/diagnose",
+        request: "RecoveryPreflightRequest",
+        response: "PreflightReport",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/recovery/confirm",
+        request: "RecoveryConfirmRequest",
+        response: "RecoveryReport",
+    },
 ];
 
 /// Stateful operations behind the socket; transport and auth stay in this module.
@@ -3377,6 +3433,62 @@ pub trait DaemonBackend: Send + Sync {
     ///
     /// Returns an API error when teardown fails.
     fn down(&self, request: DownRequest) -> Result<StatusResponse, DaemonError>;
+    /// Latest Auto Recovery report and pending confirmation state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an API error when recovery state cannot be read.
+    fn recovery_status(&self) -> Result<crate::recovery::RecoveryStatusResponse, DaemonError> {
+        Ok(crate::recovery::RecoveryStatusResponse::default())
+    }
+    /// Read-only preflight prediction for a connection mode context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an API error when the snapshot cannot be collected.
+    fn recovery_preflight(
+        &self,
+        _request: crate::recovery::RecoveryPreflightRequest,
+    ) -> Result<crate::recovery::PreflightReport, DaemonError> {
+        Err(DaemonError::new(
+            "ENOTSUP",
+            "Auto Recovery preflight is unavailable in this backend",
+            None,
+            4,
+        ))
+    }
+    /// Read-only diagnosis of the current connection context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an API error when diagnosis cannot run.
+    fn recovery_diagnose(
+        &self,
+        _request: crate::recovery::RecoveryPreflightRequest,
+    ) -> Result<crate::recovery::PreflightReport, DaemonError> {
+        Err(DaemonError::new(
+            "ENOTSUP",
+            "Auto Recovery diagnosis is unavailable in this backend",
+            None,
+            4,
+        ))
+    }
+    /// Confirm and apply one pending recovery finding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an API error when the token or attempted repair is invalid.
+    fn recovery_confirm(
+        &self,
+        _request: crate::recovery::RecoveryConfirmRequest,
+    ) -> Result<crate::recovery::RecoveryReport, DaemonError> {
+        Err(DaemonError::new(
+            "ENOTSUP",
+            "Auto Recovery confirmation is unavailable in this backend",
+            None,
+            4,
+        ))
+    }
     /// Whether a macOS Network Extension provider owns tunnel activation.
     ///
     /// Defaults to false for control-plane-only and test backends.
@@ -3580,6 +3692,22 @@ pub trait DaemonBackend: Send + Sync {
         &self,
         name: &str,
     ) -> Result<SubscriptionCancelResponse, DaemonError>;
+    /// Reveal one subscription provider URL to the local owner on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns an API error when the subscription is missing or unavailable.
+    fn reveal_subscription_url(
+        &self,
+        _name: &str,
+    ) -> Result<SubscriptionUrlRevealResponse, DaemonError> {
+        Err(DaemonError::new(
+            "ENOTSUP",
+            "subscription URL reveal is unavailable in this backend",
+            None,
+            4,
+        ))
+    }
     /// Read settings and capability flags.
     ///
     /// # Errors
@@ -4291,6 +4419,22 @@ fn dispatch(backend: &Arc<dyn DaemonBackend>, request: &HttpRequest) -> Result<R
     let params = query_map(query);
     match (request.method.as_str(), path) {
         ("GET", "/v1/status") => Reply::json(200, &backend.status()?),
+        ("GET", "/v1/recovery") => Reply::json(200, &backend.recovery_status()?),
+        ("POST", "/v1/recovery/preflight") => {
+            let body: crate::recovery::RecoveryPreflightRequest =
+                parse_json_body(&request.body, true)?;
+            Reply::json(200, &backend.recovery_preflight(body)?)
+        }
+        ("POST", "/v1/recovery/diagnose") => {
+            let body: crate::recovery::RecoveryPreflightRequest =
+                parse_json_body(&request.body, true)?;
+            Reply::json(200, &backend.recovery_diagnose(body)?)
+        }
+        ("POST", "/v1/recovery/confirm") => {
+            let body: crate::recovery::RecoveryConfirmRequest =
+                parse_json_body(&request.body, false)?;
+            Reply::json(200, &backend.recovery_confirm(body)?)
+        }
         ("POST", "/v1/live-update") => {
             let body: LiveUpdateRequest = parse_json_body(&request.body, false)?;
             if !body.valid() || !backend.live_update(&body) {
@@ -4385,6 +4529,10 @@ fn dispatch(backend: &Arc<dyn DaemonBackend>, request: &HttpRequest) -> Result<R
             let name = collection_subpath(path, "/v1/subscriptions/", "")?;
             let body: UpdateSubscriptionRequest = parse_json_body(&request.body, false)?;
             Reply::json(200, &backend.update_subscription(&name, body)?)
+        }
+        ("POST", path) if path.starts_with("/v1/subscriptions/") && path.ends_with("/reveal") => {
+            let name = collection_subpath(path, "/v1/subscriptions/", "/reveal")?;
+            Reply::json(200, &backend.reveal_subscription_url(&name)?)
         }
         ("DELETE", path) if path.starts_with("/v1/subscriptions/") => {
             let name = collection_subpath(path, "/v1/subscriptions/", "")?;
@@ -5005,6 +5153,53 @@ impl DaemonClient {
         self.request_json("POST", "/v1/ne/attach", Some(b"{}"))
     }
 
+    /// `GET /v1/recovery`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonClientError`] on transport or API failure.
+    pub fn recovery_status(
+        &self,
+    ) -> Result<crate::recovery::RecoveryStatusResponse, DaemonClientError> {
+        self.request_json("GET", "/v1/recovery", None)
+    }
+
+    /// `POST /v1/recovery/preflight`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonClientError`] on transport or API failure.
+    pub fn recovery_preflight(
+        &self,
+        request: &crate::recovery::RecoveryPreflightRequest,
+    ) -> Result<crate::recovery::PreflightReport, DaemonClientError> {
+        self.post_json("/v1/recovery/preflight", request)
+    }
+
+    /// `POST /v1/recovery/diagnose`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonClientError`] on transport or API failure.
+    pub fn recovery_diagnose(
+        &self,
+        request: &crate::recovery::RecoveryPreflightRequest,
+    ) -> Result<crate::recovery::PreflightReport, DaemonClientError> {
+        self.post_json("/v1/recovery/diagnose", request)
+    }
+
+    /// `POST /v1/recovery/confirm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonClientError`] on transport or API failure.
+    pub fn recovery_confirm(
+        &self,
+        request: &crate::recovery::RecoveryConfirmRequest,
+    ) -> Result<crate::recovery::RecoveryReport, DaemonClientError> {
+        self.post_json("/v1/recovery/confirm", request)
+    }
+
     /// `POST /v1/apply`.
     ///
     /// # Errors
@@ -5200,6 +5395,23 @@ impl DaemonClient {
     ) -> Result<SubscriptionListResponse, DaemonClientError> {
         let encoded = encode_path_segment(name);
         self.request_json("DELETE", &format!("/v1/subscriptions/{encoded}"), None)
+    }
+
+    /// `POST /v1/subscriptions/{name}/reveal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonClientError`] on transport or API failure.
+    pub fn reveal_subscription_url(
+        &self,
+        name: &str,
+    ) -> Result<SubscriptionUrlRevealResponse, DaemonClientError> {
+        let encoded = encode_path_segment(name);
+        self.request_json(
+            "POST",
+            &format!("/v1/subscriptions/{encoded}/reveal"),
+            Some(b"{}"),
+        )
     }
 
     /// `POST /v1/subscriptions/{name}/update`.
@@ -5991,6 +6203,103 @@ pub struct GamePreference {
     pub ping_ms: Option<u32>,
     /// Allow verified game priority or select an app for the custom preset.
     pub priority: bool,
+    /// Keep app short replies or media startup prioritized in every preset, including Custom.
+    #[serde(default)]
+    pub always_priority: bool,
+}
+
+/// Route choice for a user-defined app or one of its destinations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomAppRoute {
+    /// Keep the configured routing decision.
+    #[default]
+    Default,
+    /// Send matching flows directly outside the VPN.
+    Direct,
+    /// Force matching flows through the configured VPN outbound.
+    Vpn,
+    /// Keep normal routing and record observed destinations for rule creation.
+    Observe,
+}
+
+/// Destination-scoped rule for an observed custom app host or address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomDestinationRule {
+    /// Exact host, domain suffix or IP address observed for this app.
+    pub destination: String,
+    /// Route applied to matching flows.
+    pub route: CustomAppRoute,
+}
+
+/// A user-defined app matched by executable basename with an optional route choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomApp {
+    /// Stable identifier prefixed with custom:.
+    pub id: String,
+    /// Display name shown in Optimizer.
+    pub name: String,
+    /// Executable basename without a directory, compared case-insensitively.
+    pub process: String,
+    /// Whole-app route choice.
+    #[serde(default)]
+    pub route: CustomAppRoute,
+    /// Destination overrides created from observed session traffic.
+    #[serde(default)]
+    pub rules: Vec<CustomDestinationRule>,
+}
+
+/// Explicit operation on a user-defined app or one observed destination.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomAppAction {
+    /// Operation: `save`, `remove`, `add_rule` or `remove_rule`.
+    pub action: String,
+    /// Existing custom app id for updates and rule operations.
+    pub id: Option<String>,
+    /// Display name when creating or renaming a custom app.
+    pub name: Option<String>,
+    /// Executable basename when creating or updating a custom app.
+    pub process: Option<String>,
+    /// Route choice for the app or the added destination rule.
+    pub route: Option<CustomAppRoute>,
+    /// Destination host or IP for a rule operation.
+    pub destination: Option<String>,
+}
+
+/// User-controlled priority for detected traffic types grouped under Other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrafficPrioritySettings {
+    /// Schedule detected bulk downloads ahead of ordinary traffic.
+    #[serde(default = "optimizer_type_priority_default")]
+    pub downloads: bool,
+    /// Give detected downloads the first turns even above prioritized apps.
+    #[serde(default)]
+    pub downloads_over_apps: bool,
+    /// Schedule detected video and audio streams as playback.
+    #[serde(default = "optimizer_type_priority_default")]
+    pub video: bool,
+    /// Schedule detected image and other media responses ahead of ordinary traffic.
+    #[serde(default = "optimizer_type_priority_default")]
+    pub media: bool,
+}
+
+fn optimizer_type_priority_default() -> bool {
+    true
+}
+
+impl Default for TrafficPrioritySettings {
+    fn default() -> Self {
+        Self {
+            downloads: optimizer_type_priority_default(),
+            downloads_over_apps: false,
+            video: optimizer_type_priority_default(),
+            media: optimizer_type_priority_default(),
+        }
+    }
 }
 
 /// An explicit operation on a daemon-observed download endpoint.
@@ -6022,6 +6331,8 @@ pub enum OptimizerProfile {
     Streaming,
     /// Use the saved per-application selections.
     Custom,
+    /// Favor categories chosen by the user like a personal Auto preset.
+    CustomAuto,
 }
 
 /// Local game controls. Omitting the pause leaves its deadline unchanged.
@@ -6036,6 +6347,12 @@ pub struct GamingOptions {
     pub download: Option<DownloadChoice>,
     /// Save this title independently of session-wide switches.
     pub preference: Option<GamePreference>,
+    /// Save, remove or refine a user-defined app rule.
+    pub custom_app: Option<CustomAppAction>,
+    /// Update priority for detected traffic types in Other.
+    pub traffic_priority: Option<TrafficPrioritySettings>,
+    /// Save the activity categories favored by the Custom Auto preset.
+    pub auto_categories: Option<Vec<String>>,
     /// Allow priority for verified game sockets.
     pub enabled: bool,
     /// Start or clear the temporary Windows download filter.
@@ -6045,6 +6362,19 @@ pub struct GamingOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_game_preferences_default_always_priority_to_false() {
+        let legacy: GamePreference =
+            serde_json::from_str(r#"{"id":"telegram","region":"","ping_ms":null,"priority":true}"#)
+                .unwrap();
+        assert!(legacy.priority);
+        assert!(!legacy.always_priority);
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap()["always_priority"],
+            false
+        );
+    }
 
     #[test]
     fn dock_visibility_preserves_legacy_settings_and_round_trips() {
@@ -6590,6 +6920,7 @@ mod tests {
             .up(&UpRequest {
                 profile: Some("work".to_string()),
                 wait: Some(true),
+                ..UpRequest::default()
             })
             .expect("up");
         assert_eq!(up.state, "active");
@@ -6599,6 +6930,7 @@ mod tests {
             .up(&UpRequest {
                 profile: Some("missing".to_string()),
                 wait: None,
+                ..UpRequest::default()
             })
             .expect_err("missing profile");
         assert_eq!(missing.exit_code(), 1);
@@ -6864,6 +7196,19 @@ mod tests {
             ShortcutPlatform::WindowsLinux
         };
         assert_eq!(host, default_shortcut_bindings_for(expected));
+    }
+
+    #[test]
+    fn connection_auto_recovery_defaults_on_and_round_trips() {
+        let settings = ConnectionSettings::default();
+        assert!(settings.auto_recovery);
+        let legacy: ConnectionSettings = serde_json::from_str("{}").expect("legacy settings");
+        assert!(legacy.auto_recovery);
+        let mut disabled = settings.clone();
+        disabled.auto_recovery = false;
+        let json = serde_json::to_string(&disabled).expect("serialize settings");
+        let parsed: ConnectionSettings = serde_json::from_str(&json).expect("parse settings");
+        assert!(!parsed.auto_recovery);
     }
 
     #[test]

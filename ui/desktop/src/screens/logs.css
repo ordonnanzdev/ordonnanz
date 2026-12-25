@@ -1,8 +1,11 @@
 .logs-screen { display: flex; flex-direction: column; gap: var(--space-4); }
+.logs-action-bar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-2) var(--space-4); }
+.logs-action-group { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.logs-action-bar .logs-action-group--export { margin-inline-start: auto; justify-content: flex-end; }
 .logs-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--space-3); align-items: start; }
 .logs-switches { display: flex; justify-content: space-between; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
 .logs-export-filter { display: flex; align-items: center; gap: var(--space-2); }
-.log-table-wrap { inline-size: 100%; max-inline-size: 100%; min-inline-size: 0; overflow-x: auto; max-block-size: 60vh; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.log-table-wrap { position: relative; inline-size: 100%; max-inline-size: 100%; min-inline-size: 0; overflow-x: auto; max-block-size: 60vh; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .log-table { inline-size: 100%; min-inline-size: 560px; border-collapse: collapse; font-size: 13px; }
 .log-table th, .log-table td { text-align: start; padding: var(--space-2); border-block-end: 1px solid var(--border); vertical-align: top; }
 .log-table thead th { position: sticky; inset-block-start: 0; background: var(--surface-raised); z-index: 1; }

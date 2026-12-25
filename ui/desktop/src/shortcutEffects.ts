@@ -80,8 +80,26 @@ export const executeShortcutEffect = (
 ): boolean => {
   if (!action.target) return false;
   const element = findShortcutTarget(action.target, doc);
-  if (!element) return false;
   const effect = action.effect ?? "click";
+  if (!element) {
+    // At narrow widths the shared section tabs expose a visible select instead
+    // of hidden tab buttons. Route the same shortcut through that visible picker.
+    if (effect !== "click" || typeof HTMLSelectElement === "undefined") return false;
+    const dialog = findOpenShortcutDialog(doc);
+    for (const picker of visibleShortcutElements(doc, "select[data-ui-tab-picker]")) {
+      if (!(picker instanceof HTMLSelectElement) || picker.disabled ||
+          (dialog && !dialog.contains?.(picker))) continue;
+      const option = Array.from(picker.options).find(candidate =>
+        candidate.dataset.tabShortcut === action.target && !candidate.disabled &&
+        !candidate.closest("optgroup:disabled"));
+      if (!option) continue;
+      picker.focus({ preventScroll: true });
+      picker.value = option.value;
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    }
+    return false;
+  }
   if (effect === "focus") {
     element.focus?.({ preventScroll: true });
     element.scrollIntoView?.({ block: "nearest" });

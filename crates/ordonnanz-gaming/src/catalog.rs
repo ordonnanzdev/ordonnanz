@@ -21,6 +21,21 @@ pub enum Group {
     Downloads,
 }
 
+impl Group {
+    /// Stable lowercase category key used by APIs and saved selections.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Gaming => "gaming",
+            Self::Communication => "communication",
+            Self::Social => "social",
+            Self::Ai => "ai",
+            Self::Development => "development",
+            Self::Streaming => "streaming",
+            Self::Downloads => "downloads",
+        }
+    }
+}
+
 /// A desktop title, launcher or local network category.
 pub struct Title {
     /// Stable identifier for saved selections.
@@ -67,6 +82,37 @@ impl Title {
         matches!(self.group, Group::Gaming | Group::Communication)
             || matches!(self.id, "spotify" | "soundcloud")
     }
+
+    /// Streaming and playback apps that use the media-start scheduling hint.
+    pub fn media(&self) -> bool {
+        matches!(
+            self.id,
+            "spotify"
+                | "soundcloud"
+                | "youtube"
+                | "twitch"
+                | "netflix"
+                | "primevideo"
+                | "disneyplus"
+                | "vimeo"
+                | "kick"
+                | "aparat"
+        )
+    }
+
+    /// Bulk file-transfer and sync apps. They keep ordinary priority unless selected.
+    pub fn download(&self) -> bool {
+        matches!(
+            self.id,
+            "qbittorrent"
+                | "transmission"
+                | "jdownloader"
+                | "onedrive"
+                | "dropbox"
+                | "gdrive"
+                | "aria2"
+        )
+    }
 }
 
 /// Look up an exact web service separately from user-approved direct routing.
@@ -109,7 +155,7 @@ const HOST: &str = "The server owner or party host chooses the location.";
 #[rustfmt::skip]
 pub static TITLES: &[Title] = &[
     title!("poe2","Path of Exile 2",true,"pathofexile2.com","Check the login gateway and the current instance in game.","pathofexile2","pathofexile2steam","pathofexile2_x64","pathofexile2_x64steam","path of exile 2"),
-    title!("finals","THE FINALS",true,"thefinals.com","Check the preferred region in Gameplay. The party leader can affect matchmaking.","discovery","discovery-win64-shipping","thefinals","the finals"),
+    title!("finals","THE FINALS",true,"thefinals.com","Check the preferred region in Gameplay. The party leader can affect matchmaking.","discovery","discovery-d","discovery-e","discovery-win64-shipping","thefinals","the finals"),
     title!("Ubisoft" => "siege","Rainbow Six Siege",true,"rainbow6.ubisoft.com","Check the data center and ping in the in-game settings menu.","rainbowsix","rainbowsix_dx11","rainbowsix_dx12","rainbowsix_vulkan","rainbowsixgame","rainbowsixgame_win64_shipping"),
     title!("steam","Steam",false,"store.steampowered.com",CLIENT,"steam","steam_osx","steamwebhelper"),
     title!("tekken7","TEKKEN 7",true,"tekken.com",FIGHT,"tekken 7","tekkengame-win64-shipping"),
@@ -307,6 +353,7 @@ pub static TITLES: &[Title] = &[
     app!(Downloads, "dropbox", "Dropbox", ["www.dropbox.com","dropbox.com"], ["dropbox","dropbox helper"]),
     app!(Downloads, "gdrive", "Google Drive", ["drive.google.com"], ["google drive","googledrivefs"]),
     app!(Downloads, "aria2", "aria2", ["aria2.github.io"], ["aria2c"]),
+    app!(Communication, "anydesk", "AnyDesk", ["anydesk.com","www.anydesk.com"], ["anydesk","anydeskservice"]),
     title!("lan","LAN",false,"","Local network. No public latency target or VPN override.",),
 ];
 
@@ -346,7 +393,14 @@ pub fn identify(command: &str) -> Option<&'static Title> {
             "waves"
         }
         "launcher" if path.contains("/rockstar games/") => "rockstar",
-        "discovery" if !path.contains("/the finals/") && !path.contains("/thefinals/") => {
+        "discovery" | "discovery-d" | "discovery-e"
+            if path.contains('/')
+                && !path.contains("/the finals/")
+                && !path.contains("/thefinals/")
+                && !path.contains("/the-finals/")
+                && !path.contains("/the_finals/")
+                && !path.contains("/discovery/binaries/") =>
+        {
             return None;
         }
         "bh3" | "qrsl" | "pgr" | "repo" | "cod" | "aces" | "wwm" | "upc" | "civ2"
@@ -536,16 +590,36 @@ mod tests {
         for (command, id) in [
             (r"C:\Games\Path of Exile 2\PathOfExileSteam.exe", "poe2"),
             ("/games/THE FINALS/Discovery.exe", "finals"),
+            ("D:/Games/THE_FINALS/Discovery.exe", "finals"),
+            ("D:/Games/Discovery/Binaries/Win64/Discovery.exe", "finals"),
+            (
+                r"C:\Program Files (x86)\Steam\steamapps\common\The Finals\Discovery\Binaries\Win64\Discovery-d.exe",
+                "finals",
+            ),
+            (
+                r"C:\Program Files (x86)\Steam\steamapps\common\The Finals\Discovery\Binaries\Win64\Discovery-e.exe",
+                "finals",
+            ),
             ("Discovery-Win64-Shipping.exe", "finals"),
+            ("Discovery.exe", "finals"),
+            ("Discovery", "finals"),
+            ("Discovery-d.exe", "finals"),
+            ("Discovery-e.exe", "finals"),
+            ("Discovery-d", "finals"),
+            ("Discovery-e", "finals"),
             ("RainbowSix_DX11.exe", "siege"),
             ("/opt/Steam.app/Contents/MacOS/steam_osx", "steam"),
             ("steam", "steam"),
+            ("AnyDesk.exe", "anydesk"),
+            ("AnyDeskService.exe", "anydesk"),
         ] {
             assert_eq!(identify(command).map(|t| t.id), Some(id));
         }
         for unrelated in [
             "java",
-            "Discovery",
+            "D:/Tools/Discovery.exe",
+            "D:/Tools/Discovery-d.exe",
+            "D:/Tools/Discovery-e.exe",
             "launcher.exe",
             "PathOfExile.exe",
             "notsteam",
@@ -555,7 +629,7 @@ mod tests {
         }
         let mut ids = std::collections::HashSet::new();
         let mut names = std::collections::HashSet::new();
-        assert_eq!(TITLES.len(), 200);
+        assert_eq!(TITLES.len(), 201);
         let mut hosts = std::collections::HashSet::new();
         for title in TITLES {
             for host in title.web {
@@ -594,13 +668,11 @@ mod tests {
             }
             for name in title.aliases {
                 assert!(names.insert(name));
-                if *name != "discovery" {
-                    assert_eq!(
-                        identify(&format!("{name}.exe")).map(|t| t.id),
-                        Some(title.id),
-                        "{name}"
-                    );
-                }
+                assert_eq!(
+                    identify(&format!("{name}.exe")).map(|t| t.id),
+                    Some(title.id),
+                    "{name}"
+                );
             }
             assert!(title.id == "lan" || !title.service.is_empty());
         }

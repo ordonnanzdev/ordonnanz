@@ -363,6 +363,7 @@ impl SessionPlatform for MacosSession {
             permits,
             redirect_port,
             if options.kill_switch { &[] } else { direct_dns },
+            options.private_direct && !options.direct_only,
         ) {
             Ok(tun) => tun,
             Err(error) => {
@@ -535,6 +536,7 @@ fn bring_up(
     permits: &BTreeSet<SocketAddr>,
     redirect_port: Option<u16>,
     direct_dns: &[SocketAddr],
+    private_direct: bool,
 ) -> Result<UtunDevice> {
     let (reply, descriptor) = request_on_stream(
         stream,
@@ -609,6 +611,17 @@ fn bring_up(
         &request_on_stream(
             stream,
             snapshot,
+            Request::ApplyBypass {
+                prefixes: Vec::new(),
+                private_direct,
+            },
+        )?
+        .0,
+    )?;
+    expect_ok(
+        &request_on_stream(
+            stream,
+            snapshot,
             Request::SetDnsCapture {
                 enabled: true,
                 redirect_port,
@@ -669,7 +682,25 @@ fn shutdown_helper(stream: &mut UnixStream, snapshot: &mut u64) -> Result<()> {
 pub(crate) fn repair_interrupted_session(args: &UpArgs) -> Result<()> {
     let mut stream = helper_client::connect(&args.helper_socket.to_string_lossy())?;
     let mut snapshot = 1;
-    shutdown_helper(&mut stream, &mut snapshot)
+    stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let (reply, _) = request_on_stream(&mut stream, &mut snapshot, Request::ReconcileOwnedState)?;
+    if reply.snapshot != snapshot {
+        bail!("helper reconciliation acknowledgement belongs to another request");
+    }
+    expect_reconciled(&reply)?;
+    let _ = request_on_stream(&mut stream, &mut snapshot, Request::FlushDnsCache);
+    Ok(())
+}
+
+fn expect_reconciled(reply: &Reply) -> Result<()> {
+    match &reply.response {
+        Response::Ok | Response::Reconciled { .. } => Ok(()),
+        Response::Rejected {
+            reason: ordonnanz_ipc::RejectReason::PermissionDenied { detail },
+        } => Err(HelperDenied(detail.clone()).into()),
+        other => bail!("helper refused recovery reconciliation: {other:?}"),
+    }
 }
 
 #[cfg(test)]

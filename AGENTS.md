@@ -19,20 +19,21 @@ five GitHub repositories and obtain explicit authorization before adding one.
   [custom installer procedure](skills/ordonnanz-release/SKILL.md#custom-desktop-installers).
   Deliver the current Windows NSIS setup or macOS distribution PKG with the
   setup introduction and Live Update support. Never substitute a legacy bundle.
-  For unsigned local macOS handoffs, include the preparation script beside the
-  PKG and document it as the recommended option after checksum verification.
+  For unsigned local macOS handoffs, include the preparation and update scripts beside the
+  PKG and document them as the recommended option after checksum verification.
 - Keep macOS install preparation, unsigned installer creation and GitHub draft updates
   separate:
 
   | Stage | Tool and output | Boundary |
   | --- | --- | --- |
   | Install on Mac | `packaging/macos/prepare-installer.sh` beside the downloaded PKG; handoff README steps | Clears download quarantine only; never builds, signs or publishes |
+  | Update on Mac | `packaging/macos/update-installer.sh` beside the PKG; handoff README steps | Verifies the listed checksum, clears quarantine, prepares/promotes Live Update for an active supported tunnel when the background agent is available, otherwise closes the old app and core; opens Installer and reopens the updated app; never builds, signs or publishes |
   | Create unsigned PKG | `packaging/macos/build-unsigned.sh` (all, arm64 or x64) → `package-unsigned.sh` + `clean_pkg.py` → `target/unsigned-macos/` | Fresh committed source only; no Developer ID or signing identity; verify contents, architectures, metadata, paths and `--smoke`; separate from `make -f packaging/macos/Makefile` ad-hoc signed builds |
   | Update GitHub draft | After security review, upload only the rebuilt macOS PKGs and regenerated `SHA256SUMS` to the authorized draft; update notes with the actual source revision; re-download and compare | Never retarget or push tags, change unrelated assets or publish a draft without explicit approval |
 
   Local handoff folders `~/Downloads/ordonnanz-macos-<arch>` carry the PKG, updated
-  `prepare-installer.sh`, `SHA256SUMS.txt` and README with actual signing status and
-  hashes; preserve earlier files.
+  `prepare-installer.sh`, `update-installer.sh`, `SHA256SUMS.txt` and README with actual
+  signing status and hashes; preserve earlier files.
 - Never leave a launchable previous app in Applications, even in a hidden folder.
   Keep at most one user-removable ZIP outside Applications. For macOS widget
   fixes, verify the running extension path and displayed status using the
@@ -172,6 +173,15 @@ cargo run -p ordonnanz-cli -- check FILE [--format json]
 - For user-facing features and controls, include plain-language explanations and beginner
   tips: say what the control does, what the result means, and any prerequisite or limitation
   in simple terms instead of leaving beginners to infer from technical labels alone.
+- For desktop UI work, follow [ordonnanz-desktop-ui](skills/ordonnanz-desktop-ui/SKILL.md).
+  Compact is the default. Keep Compact and Detailed on the same components, state,
+  shortcuts and handlers. Keep optional explanations in Compact behind a named circled
+  **!** beside the heading or field it explains. Keep results, errors, required next
+  steps and consequential warnings visible. Preserve Detailed explanations.
+- Group buttons with the data or controls they affect. Align workflow actions at the
+  right and dialog dismissals at the left. Give each switch its own row and use the
+  shared switch state-label preference. Check the rendered screens and dialogs in both
+  preview layouts at desktop and narrow widths, with pointer and keyboard.
 - Keep product copy neutral: never name third-party clients or claim compatibility
   ("X-compatible", "X-style" or similar) in UI text, docs, code comments, errors or changelog
   entries. Describe behavior in functional terms; keep external URL schemes or mirror
@@ -234,6 +244,7 @@ cargo run -p ordonnanz-cli -- check FILE [--format json]
 | [`ordonnanz-github-update`](skills/ordonnanz-github-update/SKILL.md) | Update Ordonnanz repositories and workspace pins |
 | [`ordonnanz-release`](skills/ordonnanz-release/SKILL.md) | Prepare, verify, publish or roll back a release or site deployment |
 | [`ordonnanz-agent`](skills/ordonnanz-agent/SKILL.md) | Plan, validate, apply and verify local VPN profiles |
+| [`ordonnanz-desktop-ui`](skills/ordonnanz-desktop-ui/SKILL.md) | Add or refine desktop screens and dialogs and verify Compact and Detailed |
 | [`ordonnanz-demo-media`](skills/ordonnanz-demo-media/SKILL.md) | Capture desktop tutorials, render illustrated steps and refresh video captions and posters |
 | `reliable-execution` | A non-trivial task needs planning, scope control and honest verification |
 | `behavioral-testing` | Adding or changing executable behaviour or tests |

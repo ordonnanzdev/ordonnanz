@@ -712,6 +712,27 @@ export interface components {
             /** @description Canonical protocol name when the route has one. */
             protocol?: string | null;
         };
+        /**
+         * @description Overall outcome of one recovery report.
+         * @enum {string}
+         */
+        RecoveryOutcome: "recovered" | "retrying" | "failed" | "needs_confirmation" | "guide_only" | "skipped";
+        /** @description Compact recovery summary embedded in `StatusResponse`. */
+        RecoveryStateView: {
+            /**
+             * Format: int32
+             * @description Number of attempts recorded in the report.
+             */
+            attempts: number;
+            /** @description Current or terminal outcome of that report. */
+            outcome: components["schemas"]["RecoveryOutcome"];
+            /** @description Number of findings waiting for one explicit confirmation. */
+            pending_confirmations: number;
+            /** @description Identifier of the latest report. */
+            report_id: string;
+            /** @description Plain-language safe summary. */
+            summary: string;
+        };
         /** @description What a matching server routing rule does. */
         RoutingAction: {
             /** @enum {string} */
@@ -978,7 +999,7 @@ export interface components {
             active_connections?: number;
             /**
              * Format: int64
-             * @description Size in bytes of the running daemon executable image captured at startup.
+             * @description Size in bytes of the active core executable, including a promoted live worker.
              */
             binary_bytes?: number;
             /**
@@ -1017,6 +1038,7 @@ export interface components {
             profile_switch_guard?: boolean | null;
             /** @description The daemon intends to resume the interrupted tunnel automatically. */
             reconnect_pending?: boolean | null;
+            recovery?: components["schemas"]["RecoveryStateView"] | null;
             /** @description Local resolver identity, when bound. */
             resolver?: string | null;
             session_bytes_by_decision?: components["schemas"]["FlowSessionBytes"] | null;
@@ -1032,7 +1054,7 @@ export interface components {
             state: string;
             /** @description Last authenticated TLS negotiation for each observed outbound in the active session. */
             tls_negotiations?: components["schemas"]["OutboundTlsStatus"][];
-            /** @description Semantic version reported by the running daemon binary. */
+            /** @description Semantic version reported by the running core build, including a promoted live worker. */
             version?: string;
         };
         /**

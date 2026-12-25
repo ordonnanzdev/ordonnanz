@@ -6,6 +6,395 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Android keeps app startup and shutdown responsive: Compose theme shapes are allocated
+  once, the update check starts after the first content is set, and TUN planning/establish,
+  native core start/stop/probe/import and TUN attach/detach run on `Dispatchers.IO` with
+  synchronized core creation instead of blocking the main thread.
+
+- Windows desktop startup and quit no longer spawn PowerShell, `tasklist.exe` or `taskkill.exe`
+  on the hot path: helper service status, core process lookup and termination, and the
+  per-user PATH check use native Windows APIs. macOS and Linux desktop startup and quit use
+  native process lookup (`proc_pidpath`/`KERN_PROCARGS2` and `/proc`) and POSIX signals
+  instead of spawning `ps` and `kill`; macOS surfaces-agent setup runs off the startup path
+  without spawning `/usr/bin/id`, and duplicate core enumeration exits early. Auto-reconnect
+  preparation also runs off the startup path, so opening and closing the app no longer waits
+  on subprocess startup.
+
+- Windows, macOS and Linux now reach private networks and local devices automatically while
+  **Route private networks directly** is on: the fail-closed firewall guard permits built-in
+  private IPv4/IPv6 ranges without adding OS bypass routes, so on-link LAN traffic such as
+  a router panel is no longer dropped while Route trace still reports Direct. On Windows,
+  explicit **Windows OS bypass prefixes** remain for other destinations, and the kill switch
+  still blocks direct traffic until turned off.
+
+- Android now keeps local devices and private networks directly reachable by default: the
+  `VpnService` plan excludes the built-in non-loopback private IPv4/IPv6 ranges from tunnel
+  capture, matching the desktop **Route private networks directly** behavior. Android 13+
+  uses `VpnService.Builder.excludeRoute`; Android 8–12 installs the equivalent public CIDR
+  complement routes so public traffic stays fail-closed inside the tunnel.
+
+- Optimizer adds a **Custom Auto** traffic preset: choose any combination of activity categories
+  (Gaming, Communication, Social, AI & Agents, Development, Streaming and Downloads).
+  Streaming uses media startup and other chosen categories favor short replies. The selection
+  is saved locally, applies live to new and existing TUN flows without changing routes, and
+  stays independent of Always prioritize, Custom and per-game priority. The desktop Traffic
+  preset selector shows category chips for Custom Auto and the Priority overview reports
+  chosen categories.
+
+- Optimizer downloads and media controls: the TUN scheduler recognizes known download hosts
+  such as `steamcontent.com`, `steampipe.akamaized.net` and Epic download hosts as bulk
+  downloads rather than ordinary requests or playback. Saved direct service domains now apply
+  on TCP 80 and 443 by host name even when the DNS scheduling hint is older or shared, so a
+  single `steamcontent.com` subdomain rule covers Steam downloads. Recognized downloads get a
+  bounded larger per-flow ring, a deeper upload queue, 16 KiB bulk reads and extra shared
+  queue borrowing while game, call and media-start turns stay protected. Streaming and
+  Downloads app groups stay in place; a separate **Other** section prioritizes detected
+  traffic types (Downloads, Video streaming and Media) with saved switches, and **Prioritize
+  downloads above apps** gives detected downloads first turns independently of Always
+  prioritize while games, calls and apps keep bounded turns. Optimizer adds AnyDesk detection
+  and artwork, recognizes THE FINALS `Discovery-d.exe` and `Discovery-e.exe` alongside
+  `Discovery.exe` on Windows including when the executable path is hidden, and adds persisted
+  custom apps with
+  Direct, VPN, Configured routing and Discover destinations modes. Observed per-app hosts and
+  IPs can become per-destination direct or VPN rules for that executable. The desktop UI,
+  guide and generated catalogue artwork are updated.
+
+- Emergency recovery now opens a dedicated progress dialog that shows plain-language status
+  and current activity to Basic users, detailed recovery logs to Advanced users, and keeps
+  any required owner/app/service confirmation inside the same dialog. When recovery finishes
+  successfully or is cancelled the dialog closes automatically and notifies you that the
+  recovery logs were recorded in Logs & events; Emergency recovery start/finish/failure
+  events are also written to the daemon log and event history.
+
+- Desktop bridge calls now start or reattach the app-managed core when the daemon control
+  endpoint is unavailable and surface the real managed-core startup failure instead of the
+  generic `EUNAVAILABLE` hint; desktop Connect requests now opt into Auto Recovery with a
+  unique per-connect recovery chain.
+
+- Auto Recovery now asks for confirmation before closing an application or stopping a
+  service that holds the loopback DNS port 53 on Windows and macOS. The shared confirmation
+  dialog names the application or exact service (including Microsoft service display
+  names), shows its process/PID/port, explains the impact on platform network discovery
+  (SSDP Discovery, Function Discovery, UPnP and ICS on Windows; Bonjour on macOS) and
+  continues the connection after the confirmed repair. Stopped Windows and launchd services
+  are restored after disconnect or Emergency recovery, closed apps are not reopened, and
+  the helper reports friendly app/service labels. Emergency recovery now reconnects the
+  same profile or Optimizer mode and retries Auto Recovery, so its confirmation dialog can
+  complete the repair; Linux equivalents cover stale helper/firewall/resolver/proxy state
+  and stopped-service restoration after disconnect. The Settings hint and
+  desktop/troubleshooting documentation explain the flow.
+
+- Windows Emergency recovery now accepts the helper's `Reconciled` response as success
+  instead of reporting a false cleanup failure. Windows startup and teardown batch route
+  and permit PowerShell scripts, reuse one physical-interface lookup for DNS capture, move
+  the old tunnel teardown off the reconnect health worker, and avoid a blocking PowerShell
+  route query before reconnect attempts; Auto Recovery also repairs failed automatic
+  reconnect attempts before counting them, and reconnecting after a network change shows
+  progress promptly while applying the repaired connection.
+
+- Action menus no longer reopen when their trigger is clicked again while the previous
+  menu is still fading out; the trigger now toggles against the mounted popup so a closing
+  menu completes its exit.
+
+- Routing Core no longer reserves an empty gap above its panels when there is no
+  routing or draft error; the feedback live region stays mounted for announcements but is
+  hidden while empty in both layouts.
+
+- The sidebar now shows a compact connection quick-access panel directly below
+  **Import profile** on every screen except **Connection**, including expanded desktop and
+  mobile/tablet drawers. It reports honest status (disconnected, unknown, unavailable,
+  connecting, disconnecting, reconnecting, error and connected), the active profile when
+  known, real session rates or totals while connected, and a guarded **Connect** or
+  **Disconnect** action (including the system-proxy disconnect confirmation). Profile
+  selection, mode capabilities, native setup, lifecycle state and busy guards are checked
+  before connecting; unavailable, unknown or held-switch states fall back to explicit
+  **Open Connection** navigation instead of attempting an unsafe toggle. The collapsed
+  desktop rail shows one accessible status shortcut that uses the same guarded action
+  instead of duplicating the panel. A new **Settings → Appearance → Sidebar connection
+  panel** toggle is on by default for existing preferences and persists when disabled. The
+  panel reveals upward when leaving Connection and exits inertly when returning or
+  disabled, respecting reduced motion, and updates from the existing status poll without
+  extra requests or shell rerenders.
+
+- Connection route traffic now uses a bounded visual density: each direction shows
+  0–3 packets from its own measured rate band, and overall active connections can only
+  cap that count—never create motion on a zero-rate direction. Slower packet loops
+  (3.4 / 2.5 / 1.7 s for low / medium / high) keep the diagram calm, mobile widths show
+  fewer displayed packets, and shared motion timings are now 150 / 220 / 320 ms with
+  matching 275 / 240 ms exit timers. A packet is a visual activity cue, not a literal
+  packet or connection count.
+
+- Closing dialogs and the mobile navigation drawer now animate reliably instead of snapping.
+  Conditional dialog owners (Profiles actions/import/edit/tests/groups, Connection profile
+  import and tests, Connections flow details, subscription settings, Diagnostics/Logs export,
+  Optimizer comparison portal, QuitTip, onboarding and deep-link confirmation) keep a bounded
+  inert retained tree for the short exit while business state, saves, cancels and callbacks
+  complete immediately. The last committed dialog title, body and footer stay visible during
+  exit so state resets do not flash changed content; focus returns immediately, rapid
+  close/reopen cancels the pending timer, and the backdrop fades only its background color so
+  the dialog/sheet exit remains visible. The drawer backdrop stays mounted with an
+  opacity/visibility transition and the closed drawer is inert; reduced motion still closes
+  immediately.
+
+- Live-preview polish fixes: moving route packets use longhand animation properties so
+  download keeps its reverse direction and each packet keeps its distinct stagger delay;
+  zero-rate lanes are hidden instead of animating, inactive route legends are hidden, and
+  the reconnect pulse appears only for a real reconnect wait (never active or stopping).
+  The Compact desktop sidebar rail uses 40 px targets on fine pointers and a thin scrollbar
+  so every destination fits at 1280 × 720 while coarse layouts remain 44 px; wide Compact
+  discovery tips use a compact two-column layout with all actions retained; and textual
+  action-menu triggers show a subtle chevron while row Actions icons stay unchanged.
+
+- All desktop section tabs now use one modern borderless language: **Network Testing**
+  (**Connection tests** / **Route trace**), Routing and DNS, Logs, Optimizer, and the Routing
+  and Profile editor mode tabs are flat icon-and-label controls with a soft accent underline
+  instead of a boxed tray or selected pill. Horizontal tab sets stay content-sized on
+  desktop, wrap without hiding destinations or scrolling the page, and keep 44 px touch
+  targets on phone and coarse pointers. Core and Settings use borderless grouped vertical
+  rails with quiet tonal active rows and the same narrow section selector. Optimizer
+  category, preset and library filters plus profile group and service-route filters are
+  borderless tonal chips while remaining `role=group` pressed filters, not navigation tabs.
+  Shortcuts, `aria-selected`, RTL keyboard direction, kept-panel drafts and editor panel
+  semantics are preserved.
+
+- The **Connection** route now shows calm, directional traffic based on the core's real
+  session counters: blue **Upload** packets travel from **This device** toward **Internet**
+  and gold **Download** packets travel back, with bounded rate bands and mirrored RTL
+  direction. Idle routes stay dashed, setup pulses gently without claiming traffic,
+  stopping drains, and active zero-traffic stays a steady connected route while rates expire
+  after counters stop. Tunnel and direct modes prefer decision-scoped telemetry when present
+  and label aggregate totals when attribution is unavailable; proxy-only mode never
+  attributes aggregate bytes to proxied apps. App and OS reduced-motion preferences show
+  static colored markers instead of moving packets.
+
+- The desktop sidebar now has an accessible collapse/expand button beside the page title.
+  The collapsed state is a slim 72 px icon rail with tooltips, accessible names, every
+  destination still reachable and no clipped or hidden focusable controls; profile quick
+  access returns when expanded. The preference is remembered across navigation and reload,
+  does not leak into phone or tablet drawers, restores when returning to desktop width, and
+  mirrors its position and icon in RTL. Compact and Detailed layouts keep their own
+  navigation grouping.
+
+- Shared motion is calmer and more consistent: dialogs, phone sheets, action menus, help
+  popovers, notification previews and the notification dialog fade or slide closed with
+  focus restored immediately, page content enters only on a real route change (never on
+  telemetry ticks), tabs animate their indicator and panel, and the sidebar grid resizes
+  with selective content fade. OS `prefers-reduced-motion` and the app's reduced-motion
+  theme preference explicitly disable looping animations while preserving static status,
+  and animations pause while the connection route is offscreen or the window is hidden.
+  No new polling or dependencies were added.
+
+- Shared desktop switches now keep a separate visual pill track (44–52 × 24–28 px,
+  scaling with the font-size preference) inside a larger 48 × 44 px touch target on phone
+  and coarse pointers, with a centered RTL-aware thumb and reduced-motion support. The
+  **Add subscription** dialog removes its nested form card and aligns its fields cleanly
+  at phone widths while preserving the secure off default for local subscription servers.
+
+- Action menus now use the approved outline **Actions** icon (list lines with a small
+  down-chevron) instead of vertical dots, with the same token-based expanded and focus
+  state for icon and text triggers across row and narrow-header menus. Routing token
+  remove controls use the shared **×** outline icon instead of a raw glyph; accessible
+  names, menu behavior and shortcuts are unchanged.
+
+- Core navigation now uses the shared grouped vertical section rail with semantic icons,
+  neutral selected treatment and a labelled section selector on tablet and phone; all eight
+  sections and their 1–8 shortcuts remain available, including shortcut selection through
+  the narrow selector. **Priority overview** stays visible in Optimizer even when the
+  current core does not report preset data, showing an honest unavailable state without
+  writing unsupported presets, and the Overview plus seven activity category filters are
+  always restored with disabled labels when legacy category metadata is unavailable.
+
+- Cards, discovery tips, empty states, Optimizer cards and unread notifications now use
+  uniform neutral borders or subtle surfaces without decorative colored vertical side
+  stripes. Semantic warnings and status distinctions keep their readable labels, icons and
+  uniform semantic borders, while ordinary layout dividers and selection indicators stay.
+  The rule is documented in the desktop design system and guarded by a layout contract test.
+
+- Desktop layout now follows one documented placement contract across screens and dialogs:
+  title and page status lead the header while stable page actions trail; panels, toolbars,
+  form fields, tables and dialogs share logical inline alignment, responsive wrapping and
+  tabular trailing numeric columns. Phone dialog actions stack with the primary action last,
+  tablet and phone headers keep essential status and actions visible without squeezing tabs,
+  and RTL mirrors layout while keeping technical values and paths direction-safe. Critical
+  warnings remain beside their controls and outside overflow or optional tips.
+
+- First launch now starts with the recommended **Basic** interface and **Compact** layout
+  while keeping the system theme and all network, permission, routing and security defaults
+  unchanged. Onboarding offers optional Basic/Advanced and Compact/Detailed overrides on the
+  Welcome step, keeps previously saved choices for returning users, and ends at Connection or
+  a clear profile import when no profile exists. Lightweight contextual discovery tips on
+  Connection, Profiles, Optimizer, Network Testing and Settings explain one optional feature
+  at a time with **Learn more**, **Not now** (session only) and **Don't show again**
+  (persisted). **Settings → Tips** lists optional tips and resets one tip or a page without
+  affecting notification dismissal or any critical warning.
+
+- Shared desktop chrome now uses a responsive AppShell header with grouped low-priority
+  utilities and an accessible overflow menu on tablet and phone. **Optimizer** sits directly
+  above **Settings** in Compact Essentials and Detailed navigation. Settings uses a grouped
+  vertical section rail on desktop and a labelled current-section selector on tablet and
+  phone; other tabbed screens use shared borderless underline tabs with keyboard navigation.
+  Shared action menus add icons, separators, keyboard navigation, same-trigger toggle,
+  collision-aware placement and phone sheets. The notifications inbox supports independent
+  read/unread, dismiss and confirmed clear actions with an honest empty state. Dialogs use
+  scrolling content with stable header/actions, bottom sheets on phones, focus trapping and
+  return, and entry motion that honors reduced-motion preferences. Typography, controls,
+  cards and touch targets scale from the existing font-size preference with bounded sizing.
+
+- Domains marked direct in Optimizer are saved on the device across reconnects,
+  restarts and routing resets, and apply immediately to new matching connections. Routing
+  **Reset to default** and **Full reset** read the saved Optimizer direct domains separately
+  and add them as direct rules. Removing or changing those rules in Routing Core restores
+  them and shows a tip to remove or disable the domain in Optimizer → Service routes to
+  return it to normal routing; removing it there also removes its generated routing rule.
+
+- Bypass profiles and routing rules now support `domain_regex` conditions in the shared
+  client router and daemon. Bypass Iran's local-network regex rule converts and applies
+  instead of failing with `unsupported condition domain_regex`.
+- Routing compatibility audit: source-JSON rule-sets support `domain_regex` and reject
+  unsupported conditions fail-closed; Xray `geosite.dat` regexp domains compile; Xray
+  routing rules import even without balancers with `freedom`/`blackhole` mapped to
+  `direct`/`reject`; `ip_is_private: false` no longer broadens a bypass rule; the config
+  checker reports invalid `domain_regex` and `ip_cidr` values as `ORD3104`; and sing-box
+  route rules that cannot be imported are reported as losses instead of being dropped.
+  Added a condition matrix test covering every supported routing matcher, gate and failure
+  path.
+
+- Compact Connection now renders the same shared **Live traffic** chart, legend and four real
+  metrics as Detailed instead of hiding the plot, with an honest empty state and compact grid
+  when disconnected or waiting for samples. Session details stays visible beside the chart in
+  both layouts by default and can be collapsed with **Details**; Compact adds an action row for
+  testing, profile tests, export and import. Errors, ongoing actions and recovery remain visible
+  when warranted, and the circled **!** help affordance now opens contextual help in both layouts
+  instead of leaving duplicate inline help markers in Detailed. Detailed uses roomier spacing,
+  a taller chart and wider help popovers.
+- Desktop workspaces now follow the approved design studies: Routing Core pairs the flow
+  preview with a configuration stack and summary row, DNS and Routing System use two-column
+  workspaces, Network Testing groups inputs and results with trace details, Core groups
+  installation paths and components, Permissions adds a live native VPN status summary,
+  Diagnostics pairs support tools with About, Settings separates interface and transparency
+  cards, and Optimizer uses clean shared surfaces. Only existing data and controls are shown.
+
+- Desktop layout QA now wraps long page summaries, panel descriptions, field hints, errors
+  and empty-state explanations instead of truncating them. Testing jobs use the full width
+  when no result panel is open, the DNS pipeline table fits its card at desktop widths, and
+  the Connection phase line keeps a stable height across connected and disconnected states.
+
+- Desktop navigation, the Connection dashboard, sidebar profile quick access, details
+  inspector and shared dialogs and controls now use one local outline SVG icon set instead
+  of mixed Unicode glyphs. Keyboard shortcut labels keep their standard platform modifier
+  symbols, and the origami app logo and bundled gaming icons are unchanged.
+
+- The desktop **Connection** page uses a state-driven dashboard with one primary
+  **Connect**, **Disconnect** or **Cancel connection** action, selected or active profile
+  identity, and a route diagram that reflects tunnel, proxy-only and Optimizer only modes.
+  Live traffic rates come from core session byte counters, with duration and measured
+  latency where available, and a collapsible, pinnable **Session details** inspector shows
+  security, Proxy and Direct usage, lifetime totals, generation and open connections.
+  The sidebar adds searchable group-based profile quick access that selects a profile
+  without reconnecting. Compact collapses **Tools** and **System** sidebar groups; Detailed
+  keeps all groups expanded. Light and dark themes use the shared Ordonnanz tokens.
+
+- Repeated live core updates no longer fall back to disconnecting while connections
+  from an earlier generation remain open. After a switch is committed, older workers stay
+  alive only for their active flows and the next live handoff can proceed.
+
+- Core updates on an active supported TUN session now try the daemon's live-update
+  handoff first: new connections move to the updated core without disconnecting while
+  existing flows finish on the previous worker, and the updated version and size are
+  reported for the session. When live update is unavailable (for example a new core
+  version on disk, a proxy session or an idle connection), the app still disconnects
+  safely, replaces the core, and reconnects.
+
+- Successful live core updates now keep their success result styling and notification
+  ("Core updated live without disconnecting") instead of reporting a reconnect error.
+  After core updates and on a periodic sweep, the desktop host detects and stops
+  orphaned Ordonnanz core processes: update workers whose parent core exited and
+  duplicate daemon or Windows session-host processes for the same control socket. The
+  running managed or external core is protected.
+
+- Failed core updates now show a short recovery checklist for the current operating
+  system only: Windows covers quitting and reopening, install-folder security and
+  `%LOCALAPPDATA%\ordonnanz` permissions; macOS covers moving the app to Applications,
+  restarting the background agent and `~/.local/bin` permissions; Linux covers
+  distribution-package updates, the `ordonnanzd` user service and `~/.local/bin`.
+  Every checklist points to Connection → Emergency recovery and Diagnostics export when
+  the error repeats.
+
+- Core updates now hold a single-instance control endpoint lock and stop duplicate or
+  orphaned `ordonnanzd` processes for the same control socket before starting the
+  replacement core, so an old and new core cannot remain open together. Reconnect after
+  an update is reported only after the new core reaches the active state.
+
+- Local macOS handoffs now include `update-installer.sh`. It verifies the PKG when
+  `SHA256SUMS.txt` lists it, clears quarantine, prepares and promotes a Live Update
+  handoff when an active supported tunnel and background agent are available, and
+  reopens the new app while the connection stays up. Otherwise it closes the old
+  desktop and managed core, opens the PKG in Installer, and reopens the updated app
+  when Installer closes. `--prepare-only` stops after the checksum and quarantine
+  checks.
+
+- Auto Recovery now diagnoses failed desktop connections against a platform-aware
+  scenario catalog, applies safe helper-backed repairs, verifies them and retries once
+  within strict chain and rolling limits. A default-on **Auto Recovery** switch lives in
+  Settings → Window and tray; Connection shows recovery outcomes and Diagnostics shows
+  the latest report, pending confirmations and read-only **Run diagnosis** findings.
+  Unsigned builds remain normal for TUN/proxy/Optimizer modes; native macOS VPN setup
+  guides to the existing user-local signing flow without automatic signing. New
+  `/v1/recovery`, preflight, diagnose and confirm endpoints and the combined host/daemon
+  recovery bridge state support the feature.
+
+- The desktop app opens in **Compact** layout by default. The sidebar puts
+  everyday pages together and opens DNS directly from its own entry. Choose
+  **Detailed** under **Settings → Appearance → Desktop layout** to restore the
+  original layout. Compact uses flat sections and denser tabs, forms, and
+  tables across the desktop. A circled **!** opens optional help in a popover
+  beside the relevant control. The full docs open from **Documentation** in the header. Expanded connection tests show
+  short preset names, test controls, and results.
+
+- Profiles separates the **Details** and **Columns** buttons from the table.
+
+- Compact **Routing Core** shows recommendation actions in short rows and
+  puts explanations in titled help popovers. Select a step in the more compact
+  flow preview to inspect its details.
+
+- Compact **DNS** summarizes local and remote paths, puts explanations beside
+  their headings and fields, and shows the protocol beside the remote resolver.
+  Technical counters and resolver IDs are under **Pipeline details**. **Test DNS**
+  uses a full-width sites field with visible IPv4 and IPv6 record choices.
+
+- Desktop switches have separate rows with controls aligned on the right, so
+  long labels stay clear of neighboring switches. **Switch state labels** in
+  Settings → Appearance lets you show **On** and **Off** to the left or right
+  of switches. These labels are hidden by default, including in Add subscription.
+
+- On macOS, **Show in Dock** places its guidance alongside the selector.
+  In Compact or a narrow Detailed window, the circled **!** opens the guidance.
+
+- Compact **Window and tray**, **Backup & restore**, and **Onboarding** move
+  explanations into help beside the relevant control or heading. Backup shows
+  a short warning when an export will include unencrypted secrets.
+
+- Compact **Connection protection** and **macOS widgets & controls** put
+  explanations in labeled help. Settings shows **Reset** and **Save** at the
+  bottom while there are unsaved changes.
+
+- Compact moves background explanations in Core, Permissions, Monitoring,
+  Optimizer, Routing System and Diagnostics into labeled help. Profile and routing
+  dialogs put general help beside the dialog title, and Logs & events groups
+  update controls separately from actions on log entries.
+
+- Connection, Profiles, Connections and Backup & restore group their actions
+  with the picker, list, update status or JSON editor they affect.
+
+- Compact **Connections** puts traffic and routing outcomes above the flow
+  list. Select a destination to open the full flow details.
+
+- Optimizer adds **Always prioritize** in Title settings directly above **Include in
+  Custom preset**. Supported non-game apps keep short replies or media startup
+  priority in every traffic preset, including Custom; Custom remains a separate
+  preset. A new **Priority overview** tab and library **Prioritized only** filter
+  show which tools and apps take priority for each traffic preset and category.
+
 - macOS TUN no longer drops traffic to non-transport ports on the VPN server address
   while connected. The server permit route already pins that whole address to the
   physical interface, so the PF permit now covers the server address instead of only
@@ -32,6 +421,28 @@ All notable changes to this project are documented here. The format follows
 - Windows helper PowerShell commands now time out after 20 seconds. The desktop host
   automatically restarts a managed core whose connection stays in the routes step longer
   than its startup grace (scaled by Windows OS bypass prefixes) and reconnects the profile.
+
+- Windows Optimizer only coalesces direct-egress interface lookups and briefly reuses failed
+  lookups, so concurrent connections share one PowerShell query instead of spawning a
+  PowerShell process per flow and causing a CPU spike.
+
+- Windows Emergency recovery now reconciles Ordonnanz-owned WFP guard filters, firewall
+  rules and outbound defaults, `ordnzt*` routes and adapters, NRPT rules, loopback adapter
+  DNS settings and the DNS cache even when the helper recovery journal is missing. The
+  helper `repair` command uses the same reconciliation and tolerates residual allow-only WFP
+  filters while releasing the blocking guard, including strict-route port 53/853 filters.
+
+- Windows disconnect now confirms the helper's cleanup response instead of silently marking
+  the session idle when WFP guard or strict-route filters could not be removed. A failed
+  cleanup remains pending/error so Emergency recovery retries the full reconciliation.
+
+- Linux and macOS Emergency recovery now reconcile helper-owned state when invoked:
+  Linux removes stale product-owned nftables tables, route table 4242, policy rules,
+  resolver snapshots and system-proxy snapshots, while macOS reconciles PF/routes/DNS,
+  clears a stale `ordonnanz` PF anchor and matching loopback proxy settings, and flushes
+  the DNS cache. Linux helper teardown now reports nftables/route cleanup failures and
+  startup clears stale product-owned session artifacts instead of leaving the guard
+  table behind.
 
 - Windows TUN selects a physical hardware adapter instead of another VPN client's TUN
   adapter when choosing the uplink for server permits and endpoint DNS. The network map

@@ -10,6 +10,7 @@
     "test": "vitest run",
     "lint": "tsc --noEmit",
     "preview": "vite preview --port 4181 --strictPort",
+    "preview:layouts": "node preview/serve.ts",
     "test:all": "npm run typecheck && npm run test && npm run build"
   },
   "dependencies": {

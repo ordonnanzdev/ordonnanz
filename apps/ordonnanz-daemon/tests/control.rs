@@ -199,6 +199,7 @@ fn post_quantum_defaults_and_individual_tips_persist_and_restore() {
         .up(&UpRequest {
             profile: Some("work".into()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect_err("Require in Settings wins over Warn");
     assert!(error.to_string().contains("ORD3111"), "{error}");
@@ -317,6 +318,7 @@ fn served_control_socket_handles_lifecycle_routes_config_and_logs() {
         client.up(&UpRequest {
             profile: Some("missing".to_string()),
             wait: None,
+            ..UpRequest::default()
         }),
         "ENOENT",
         1,
@@ -325,6 +327,7 @@ fn served_control_socket_handles_lifecycle_routes_config_and_logs() {
         client.up(&UpRequest {
             profile: Some("bad".to_string()),
             wait: None,
+            ..UpRequest::default()
         }),
         "ECONFIG",
         78,
@@ -336,6 +339,7 @@ fn served_control_socket_handles_lifecycle_routes_config_and_logs() {
         .up(&UpRequest {
             profile: None,
             wait: None,
+            ..UpRequest::default()
         })
         .expect_err("two profiles require a name");
     assert_eq!(up.exit_code(), 64);
@@ -344,6 +348,7 @@ fn served_control_socket_handles_lifecycle_routes_config_and_logs() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up");
     assert_eq!(active.state, "active");
@@ -510,7 +515,10 @@ fn served_control_socket_handles_lifecycle_routes_config_and_logs() {
     assert_eq!(persisted["routing_logs"], serde_json::json!([]));
 
     let down = client
-        .down(&DownRequest { force: Some(true) })
+        .down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        })
         .expect("down");
     assert_eq!(down.state, "idle");
     assert_eq!(down.generation, 0);
@@ -533,12 +541,16 @@ fn rapid_cancel_and_parent_exit_leave_the_next_session_idle() {
             .up(&UpRequest {
                 profile: Some(name.to_string()),
                 wait: Some(false),
+                ..UpRequest::default()
             })
             .expect("start");
         assert_eq!(start.state, "starting");
         assert_eq!(start.profile.as_deref(), Some(name));
         let stopped = client
-            .down(&DownRequest { force: Some(true) })
+            .down(&DownRequest {
+                force: Some(true),
+                reconcile: None,
+            })
             .expect("cancel");
         assert_eq!(stopped.state, "idle");
         assert!(stopped.profile.is_none());
@@ -548,6 +560,7 @@ fn rapid_cancel_and_parent_exit_leave_the_next_session_idle() {
         .up(&UpRequest {
             profile: Some("work".into()),
             wait: Some(false),
+            ..UpRequest::default()
         })
         .expect("start before parent exit");
     drop(fixture.child.stdin.take());
@@ -579,6 +592,7 @@ fn served_daemon_nonblocking_up_reports_starting_and_completes_in_background() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(false),
+            ..UpRequest::default()
         })
         .expect("background up accepted");
     assert_eq!(starting.state, "starting");
@@ -617,6 +631,7 @@ fn served_daemon_nonblocking_up_reports_starting_and_completes_in_background() {
         client.up(&UpRequest {
             profile: Some("missing".to_string()),
             wait: Some(false),
+            ..UpRequest::default()
         }),
         "ENOENT",
         1,
@@ -624,7 +639,10 @@ fn served_daemon_nonblocking_up_reports_starting_and_completes_in_background() {
     assert_eq!(client.status().expect("still active").state, "active");
 
     let down = client
-        .down(&DownRequest { force: Some(true) })
+        .down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        })
         .expect("down after background up");
     assert_eq!(down.state, "idle");
 }
@@ -667,6 +685,7 @@ fn served_daemon_persists_and_recovers_profiles_runtime_events_metrics_and_subsc
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up");
     assert_eq!(active.state, "active");
@@ -778,7 +797,12 @@ fn served_daemon_persists_and_recovers_profiles_runtime_events_metrics_and_subsc
     assert_eq!(second_apply.generation, 2, "config generation persisted");
 
     // Down clears the active pointer and persists the idle status + exit reason.
-    let down = client.down(&DownRequest { force: None }).expect("down");
+    let down = client
+        .down(&DownRequest {
+            force: None,
+            reconcile: None,
+        })
+        .expect("down");
     assert_eq!(down.state, "idle");
     assert_eq!(down.profile, None);
     let _ = restarted.kill();
@@ -856,6 +880,7 @@ fn corrupt_state_and_missing_recovery_profile_fail_closed_with_backups() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: None,
+            ..UpRequest::default()
         })
         .expect("up");
     let _ = child.kill();
@@ -1691,12 +1716,16 @@ fn served_daemon_imports_base64_share_links_into_subscription_group_profiles() {
         .up(&UpRequest {
             profile: Some("vision-node".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("vision subscription profile starts");
     assert_eq!(active.state, "active");
     assert_eq!(active.profile.as_deref(), Some("vision-node"));
     let down = client
-        .down(&DownRequest { force: Some(true) })
+        .down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        })
         .expect("subscription profile disconnects");
     assert_eq!(down.state, "idle");
 
@@ -1736,7 +1765,8 @@ fn served_daemon_resolves_and_applies_bypass_profiles_and_network_map() {
         .to_string();
         state.paths.insert(
             "/rules.json".to_string(),
-            r#"{"rules":[{"domain_suffix":["example.ir"],"ip_cidr":["5.22.0.0/16"]}]}"#.to_string(),
+            r#"{"rules":[{"domain_suffix":["example.ir"]},{"ip_cidr":["5.22.0.0/16"]}]}"#
+                .to_string(),
         );
     }
     let fixture = start_daemon("bypass");
@@ -1931,7 +1961,8 @@ fn served_daemon_bypass_apply_reloads_active_routes_and_restores_them() {
         .to_string();
         state.paths.insert(
             "/rules.json".to_string(),
-            r#"{"rules":[{"domain_suffix":["example.ir"],"ip_cidr":["5.22.0.0/16"]}]}"#.to_string(),
+            r#"{"rules":[{"domain_suffix":["example.ir"]},{"ip_cidr":["5.22.0.0/16"]}]}"#
+                .to_string(),
         );
     }
     let mut fixture = start_daemon("bypass-runtime");
@@ -1940,6 +1971,7 @@ fn served_daemon_bypass_apply_reloads_active_routes_and_restores_them() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up");
     assert_eq!(active.state, "active");
@@ -2025,12 +2057,16 @@ fn served_daemon_bypass_apply_reloads_active_routes_and_restores_them() {
     assert_eq!(recovered.outbound, "direct", "{recovered:?}");
 
     client
-        .down(&DownRequest { force: Some(true) })
+        .down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        })
         .expect("down");
     let up_again = client
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up again");
     assert_eq!(up_again.state, "active");
@@ -2733,12 +2769,16 @@ fn served_daemon_remembers_last_connected_profile_across_restart() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up work");
     assert_eq!(active.state, "active");
     assert_eq!(active.last_profile.as_deref(), Some("work"));
     let down = client
-        .down(&DownRequest { force: Some(true) })
+        .down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        })
         .expect("down");
     assert_eq!(down.profile, None);
     assert_eq!(down.last_profile.as_deref(), Some("work"));
@@ -2759,6 +2799,7 @@ fn served_daemon_remembers_last_connected_profile_across_restart() {
         .up(&UpRequest {
             profile: None,
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up without profile uses remembered last profile");
     assert_eq!(up_default.profile.as_deref(), Some("work"));
@@ -2863,6 +2904,7 @@ fn served_daemon_streams_status_logs_events_traffic_and_connections() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up");
     assert_eq!(active.state, "active");
@@ -2892,7 +2934,10 @@ fn served_daemon_streams_status_logs_events_traffic_and_connections() {
     let action_client = client.clone();
     let actor = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(80));
-        let _ = action_client.down(&DownRequest { force: Some(true) });
+        let _ = action_client.down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        });
     });
     let mut saw_idle = false;
     for _ in 0..19 {
@@ -2917,8 +2962,12 @@ fn served_daemon_streams_status_logs_events_traffic_and_connections() {
         let _ = log_client.up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         });
-        let _ = log_client.down(&DownRequest { force: Some(true) });
+        let _ = log_client.down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        });
     });
     let mut messages = Vec::new();
     for _ in 0..4 {
@@ -2950,10 +2999,14 @@ fn served_daemon_streams_status_logs_events_traffic_and_connections() {
     let event_client = client.clone();
     let event_actor = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(80));
-        let _ = event_client.down(&DownRequest { force: None });
+        let _ = event_client.down(&DownRequest {
+            force: None,
+            reconcile: None,
+        });
         let _ = event_client.up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         });
     });
     let first_event: ordonnanz_control::daemon::EventEntry = event_stream
@@ -3207,6 +3260,7 @@ fn profile_url_test_dials_http_and_socks_upstreams() {
             .up(&UpRequest {
                 profile: Some(kind.into()),
                 wait: Some(true),
+                ..UpRequest::default()
             })
             .expect("connect profile");
         assert_eq!(active.state, "active");
@@ -3238,7 +3292,10 @@ fn profile_url_test_dials_http_and_socks_upstreams() {
         assert!(line.starts_with("HTTP/1.1 204"));
         server.join().expect("upstream completed");
         client
-            .down(&DownRequest { force: Some(true) })
+            .down(&DownRequest {
+                force: Some(true),
+                reconcile: None,
+            })
             .expect("disconnect profile");
     }
 }
@@ -3342,6 +3399,7 @@ fn profile_url_test_uses_the_named_outbound_before_and_after_connecting() {
         .up(&UpRequest {
             profile: Some("selected".into()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up");
     assert_ne!(check("missing").status, "pass");
@@ -3526,6 +3584,7 @@ fn served_daemon_runs_validates_and_cancels_network_test_jobs() {
         .up(&UpRequest {
             profile: Some("hang".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("activate hanging profile");
     assert_eq!(up.state, "active");
@@ -3627,6 +3686,7 @@ fn served_daemon_traces_routes_and_queries_the_dns_pipeline() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("activate work");
 
@@ -3852,6 +3912,7 @@ fn served_daemon_tunnel_lifecycle_fails_closed_without_a_reachable_helper() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect_err("helper unavailable");
     match error {
@@ -3887,7 +3948,10 @@ fn served_daemon_tunnel_lifecycle_fails_closed_without_a_reachable_helper() {
             .any(|entry| entry.level == "error" && entry.message.contains("failed to start"))
     );
     let down = client
-        .down(&DownRequest { force: Some(true) })
+        .down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        })
         .expect("down");
     assert_eq!(down.state, "idle");
     let _ = child.kill();
@@ -3921,6 +3985,7 @@ fn served_daemon_runs_local_mixed_proxy_in_system_proxy_mode() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up");
     let running = client.proxy_status().expect("proxy status");
@@ -4058,7 +4123,12 @@ fn served_daemon_runs_local_mixed_proxy_in_system_proxy_mode() {
         "system-proxy"
     );
 
-    let down = client.down(&DownRequest { force: None }).expect("down");
+    let down = client
+        .down(&DownRequest {
+            force: None,
+            reconcile: None,
+        })
+        .expect("down");
     assert_eq!(down.state, "idle");
     assert!(!client.proxy_status().expect("proxy status down").running);
     let routing = client.routing_logs(None).expect("routing logs after down");
@@ -4114,6 +4184,7 @@ fn served_daemon_counts_live_local_proxy_traffic_in_status_and_traffic() {
         .up(&UpRequest {
             profile: Some("direct".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up direct profile");
 
@@ -4217,7 +4288,10 @@ fn served_daemon_counts_live_local_proxy_traffic_in_status_and_traffic() {
     drop(stream);
     let _ = echo.join();
     client
-        .down(&DownRequest { force: Some(true) })
+        .down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        })
         .expect("down");
     let down_status = client.status().expect("status after down");
     assert!(down_status.post_quantum.is_none());
@@ -4271,6 +4345,7 @@ fn served_daemon_counts_live_local_proxy_traffic_in_status_and_traffic() {
         .up(&UpRequest {
             profile: Some("direct".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("reconnect direct profile");
     let fresh = client.status().expect("fresh session status");
@@ -4289,7 +4364,10 @@ fn served_daemon_counts_live_local_proxy_traffic_in_status_and_traffic() {
     assert_eq!(fresh_usage.lifetime_bytes_up, fresh.lifetime_bytes_up);
     assert_eq!(fresh_usage.profiles.len(), 1);
     client
-        .down(&DownRequest { force: Some(true) })
+        .down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        })
         .expect("final down");
 }
 
@@ -4325,6 +4403,7 @@ fn served_daemon_supports_composite_connection_modes() {
             .up(&UpRequest {
                 profile: Some("work".to_string()),
                 wait: Some(true),
+                ..UpRequest::default()
             })
             .unwrap_or_else(|error| panic!("up {mode}: {error:?}"));
         assert_eq!(up.state, "active", "mode {mode}");
@@ -4348,7 +4427,10 @@ fn served_daemon_supports_composite_connection_modes() {
             assert!(detail.contains("not enabled"), "{proxy:?}");
         }
         let down = client
-            .down(&DownRequest { force: Some(true) })
+            .down(&DownRequest {
+                force: Some(true),
+                reconcile: None,
+            })
             .expect("down");
         assert_eq!(down.state, "idle", "mode {mode}");
     }
@@ -4519,6 +4601,7 @@ fn served_daemon_serves_macos_network_extension_ipc_session_lifecycle() {
         client.up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         }),
         "ENOTSUP",
         4,
@@ -4883,7 +4966,10 @@ fn served_daemon_serves_macos_network_extension_ipc_session_lifecycle() {
     assert_eq!(ack2.kind, MessageKind::Ack);
     assert_eq!(client.status().expect("status").state, "active");
     client
-        .down(&DownRequest { force: Some(true) })
+        .down(&DownRequest {
+            force: Some(true),
+            reconcile: None,
+        })
         .expect("down closes NE session");
     let mut eof = [0_u8; 1];
     let read = second.read(&mut eof).expect("read after down");
@@ -4910,6 +4996,7 @@ fn served_daemon_sigterm_tears_down_active_session_and_removes_socket() {
         .up(&UpRequest {
             profile: Some("work".to_string()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("up work");
     assert_eq!(client.status().expect("status").state, "active");
@@ -5130,6 +5217,7 @@ fn connected_profile_tests_only_use_the_explicit_network_path() {
         .up(&UpRequest {
             profile: Some("active".into()),
             wait: Some(true),
+            ..UpRequest::default()
         })
         .expect("active");
     assert_eq!(connected.state, "active");

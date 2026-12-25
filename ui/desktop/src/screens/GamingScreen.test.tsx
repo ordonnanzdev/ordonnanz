@@ -10,6 +10,7 @@ import sources from "./gamingIconSources.json";
 import { GamingIcon } from "./GamingIcon";
 import { hasObservedHost } from "./GamingServices";
 import { gamingChoices } from "./GamingCombo";
+import { GamingPriorityOverview, priorityForTitle, prioritizedTitleIds } from "./GamingPriority";
 import { featuredTitle, gamingActivity, gamingPanelKeys, GamingScreen, timeService } from "./GamingScreen";
 
 const initial: GamingStatus = {
@@ -62,6 +63,15 @@ describe("Gaming", () => {
     </I18nProvider></ThemeProvider>);
     expect(html).not.toContain("Load missing lists");
     expect(html).not.toContain("Traffic preset");
+    expect(html).toContain("Priority overview");
+    expect(html).toContain("Preset information is not available from the current core");
+    expect(html).toContain('aria-label="Optimizer views"');
+    expect(html).toContain('aria-orientation="horizontal"');
+    expect(html).toMatch(/role="tab"[^>]*>.*?data-icon="gauge"/);
+    expect(html).toMatch(/role="tab"[^>]*>.*?data-icon="layers"/);
+    expect(html).toContain('class="optimizer-categories ui-segmented"');
+    expect(html).toContain('aria-label="Activity category"');
+    expect(html).not.toContain("Always prioritize");
     expect(html).toContain("Priority for this game");
   });
   it("separates app and web sockets while keeping one total for the title", () => {
@@ -199,7 +209,8 @@ describe("Gaming", () => {
     const rule = {title:"poe2",host:"game.example",category:"service",token:"next-game",subdomains:false,enabled:false};
     const render = (enabled:boolean) => renderToStaticMarkup(<ThemeProvider><I18nProvider>
       <GamingScreen initial={{...initial,active:false,domain_routes:[{...rule,enabled},
-        {...rule,title:"steam",host:"store.example",token:"next-store"}]}} platform="linux"/>
+        {...rule,title:"steam",host:"store.example",token:"next-store"}],
+        optimizer_direct_domains:[{host:"game.example",subdomains:false}]}} platform="linux"/>
     </I18nProvider></ThemeProvider>);
     const html = render(false);
     expect(html).toContain("No eligible address observed");
@@ -209,6 +220,9 @@ describe("Gaming", () => {
     expect(html).toContain("VPN by default");
     expect(html).not.toContain('role="dialog"');
     expect(html).not.toContain("Confirm for next TUN session");
+    expect(html).toContain("Direct domain rules are saved on this device and apply the next time TUN connects.");
+    expect(html).toContain("Removing a domain rule here returns it to normal routing");
+    expect(html).toContain("deleting its routing rule elsewhere is restored automatically");
     expect(render(true)).toContain("Remove domain rule");
   });
   it("keeps unseen sibling domains pending and respects DNS label boundaries", () => {
@@ -361,6 +375,140 @@ describe("Gaming", () => {
     </I18nProvider></ThemeProvider>);
     expect(html.includes("Windows Update")).toBe(platform === "windows");
     for (const text of ["Steam","Path of Exile 2","192.0.2.1:1234","eu-west-1","exit-a","26 ms","First reply"]) expect(html).toContain(text);
+  });
+  it("adds an always-prioritize switch above Include in Custom preset and a Priority overview tab", () => {
+    const titles: GamingStatus["titles"] = [
+      {id:"dropbox", name:"Dropbox", game:false, running:false, group:"downloads", service:"dropbox.example", region:""},
+      {id:"telegram", name:"Telegram", game:false, running:false, group:"communication", service:"telegram.example", region:""},
+    ];
+    const preferences = {
+      dropbox:{id:"dropbox", region:"", ping_ms:null, priority:false, always_priority:true},
+    };
+    const html = renderToStaticMarkup(<ThemeProvider><I18nProvider>
+      <GamingScreen initial={{...initial, profile:"balanced", titles, flows:[], preferences}} platform="linux"/>
+    </I18nProvider></ThemeProvider>);
+    const always = html.indexOf("Always prioritize this app");
+    const custom = html.indexOf("Include in Custom preset");
+    expect(always).toBeGreaterThan(-1);
+    expect(custom).toBeGreaterThan(always);
+    expect(html).toMatch(/Always prioritize this app<\/label>.*?aria-checked="true"/s);
+    expect(html).toContain("Traffic preset");
+    expect(html).toContain("Priority overview");
+    expect(html).toContain("Optimizer");
+  });
+  it("adds custom apps and offers destination rules from observed traffic", () => {
+    const title = {
+      id:"custom:AnyDesk", name:"AnyDesk", game:false, running:true,
+      service:"", region:"App rule", custom:true, native:true, process:"anydesk",
+      route:"observe" as const, rules:[{destination:"relay.example", route:"vpn" as const}],
+    };
+    const status: GamingStatus = {
+      ...initial, profile:"auto",
+      traffic_priority:{downloads:true, downloads_over_apps:false, video:true, media:true},
+      titles:[title],
+      flows:[{...initial.flows[0]!, title:title.id, priority:false}],
+      observed:{"custom:AnyDesk":[
+        {host:"api.anydesk.com", ip:"203.0.113.10", transport:"tcp", outbound:"proxy", bytes_up:10, bytes_down:20},
+        {host:null, ip:"198.51.100.7", transport:"udp", outbound:"proxy", bytes_up:5, bytes_down:9},
+      ]},
+    };
+    const html = renderToStaticMarkup(<ThemeProvider><I18nProvider>
+      <GamingScreen initial={status} platform="windows"/>
+    </I18nProvider></ThemeProvider>);
+    for (const label of [
+      "Other","Prioritize downloads","Prioritize downloads above apps",
+      "Prioritize video streaming","Prioritize media","detected traffic",
+      "Custom apps","Add app","App name","Executable name","Route for this app",
+      "Observed destinations","api.anydesk.com","198.51.100.7","Direct rule","VPN rule",
+      "Save app","Remove app","relay.example","Discover destinations",
+    ]) expect(html).toContain(label);
+    expect(html).not.toContain("Custom titles store notes only");
+  });
+  it("keeps always-prioritized apps in every preset while Custom stays a separate selection", () => {
+    const titles: GamingStatus["titles"] = [
+      {id:"telegram", name:"Telegram", game:false, running:false, group:"communication", service:"telegram.example", region:""},
+      {id:"codex", name:"Codex", game:false, running:false, group:"ai", service:"codex.example", region:""},
+      {id:"dropbox", name:"Dropbox", game:false, running:false, group:"downloads", service:"dropbox.example", region:""},
+      {id:"youtube", name:"YouTube", game:false, running:false, group:"streaming", service:"youtube.example", region:""},
+      {id:"poe2", name:"Path of Exile 2", game:true, running:false, group:"gaming", service:"game.example", region:""},
+    ];
+    const preferences = {
+      dropbox:{id:"dropbox", region:"", ping_ms:null, priority:false, always_priority:true},
+      youtube:{id:"youtube", region:"", ping_ms:null, priority:false, always_priority:true},
+      codex:{id:"codex", region:"", ping_ms:null, priority:true, always_priority:false},
+      poe2:{id:"poe2", region:"", ping_ms:null, priority:false, always_priority:false},
+    };
+    for (const profile of ["auto","balanced","gaming","developer","work","streaming","custom"] as const) {
+      expect(priorityForTitle(titles[2]!, profile, preferences)?.reasons).toContain("always");
+      expect(priorityForTitle(titles[3]!, profile, preferences)?.kind).toBe("media");
+      expect(priorityForTitle(titles[0]!, profile, preferences)?.reasons ?? []).toEqual(
+        ["auto","balanced","work"].includes(profile) ? ["preset"] : []);
+    }
+    expect(priorityForTitle(titles[1]!, "custom", preferences)?.reasons).toEqual(["custom"]);
+    expect(priorityForTitle(titles[1]!, "balanced", preferences)).toBeNull();
+    expect(priorityForTitle(titles[4]!, "balanced", preferences)).toBeNull();
+    expect(priorityForTitle(titles[4]!, "balanced", {})?.reasons).toEqual(["game"]);
+    expect(priorityForTitle({...titles[0]!, id:"custom:Note"}, "custom", preferences)).toBeNull();
+    expect([...prioritizedTitleIds(titles, "gaming", preferences)].sort()).toEqual(["dropbox","youtube"]);
+  });
+  it("shows a priority overview for each traffic preset and app category", () => {
+    const titles: GamingStatus["titles"] = [
+      {id:"telegram", name:"Telegram", game:false, running:false, group:"communication", service:"telegram.example", region:""},
+      {id:"codex", name:"Codex", game:false, running:false, group:"ai", service:"codex.example", region:""},
+      {id:"dropbox", name:"Dropbox", game:false, running:false, group:"downloads", service:"dropbox.example", region:""},
+      {id:"youtube", name:"YouTube", game:false, running:false, group:"streaming", service:"youtube.example", region:""},
+      {id:"poe2", name:"Path of Exile 2", game:true, running:false, group:"gaming", service:"game.example", region:""},
+    ];
+    const preferences = {
+      dropbox:{id:"dropbox", region:"", ping_ms:null, priority:false, always_priority:true},
+      youtube:{id:"youtube", region:"", ping_ms:null, priority:false, always_priority:true},
+    };
+    const html = renderToStaticMarkup(<ThemeProvider><I18nProvider>
+      <GamingPriorityOverview status={{...initial, profile:"streaming", titles, flows:[], preferences}}
+        titles={titles} profile="streaming"/>
+    </I18nProvider></ThemeProvider>);
+    for (const label of ["Priority overview","Current · Streaming","Always prioritize","Media startup",
+      "All categories","Communication","AI &amp; Agents","Downloads","Streaming","Gaming",
+      "No app priority in AI &amp; Agents for the Streaming preset.","Games keep their own priority switch. 1 game has game priority on."]) {
+      expect(html).toContain(label);
+    }
+    expect(html).toContain('aria-label="Traffic preset filter"');
+    expect(html).toContain('aria-label="App category filter"');
+    for (const preset of ["Auto","Balanced","Gaming","Developer","Work","Streaming","Custom"]) expect(html).toContain(preset);
+  });
+  it("lets users build a Custom Auto preset from chosen categories", () => {
+    const titles: GamingStatus["titles"] = [
+      {id:"telegram", name:"Telegram", game:false, running:false, group:"communication", service:"telegram.example", region:""},
+      {id:"youtube", name:"YouTube", game:false, running:false, group:"streaming", service:"youtube.example", region:""},
+      {id:"reddit", name:"Reddit", game:false, running:false, group:"social", service:"reddit.example", region:""},
+    ];
+    expect(priorityForTitle(titles[0]!, "custom_auto", {}, ["communication", "streaming"])?.kind).toBe("responsive");
+    expect(priorityForTitle(titles[1]!, "custom_auto", {}, ["communication", "streaming"])?.kind).toBe("media");
+    expect(priorityForTitle(titles[2]!, "custom_auto", {}, ["communication", "streaming"])).toBeNull();
+    expect([...prioritizedTitleIds(titles, "custom_auto", {}, ["communication", "streaming"])]).toEqual(["telegram","youtube"]);
+    const html = renderToStaticMarkup(<ThemeProvider><I18nProvider>
+      <GamingScreen initial={{...initial, profile:"custom_auto", auto_categories:["communication","streaming"], titles, flows:[]}} platform="linux"/>
+    </I18nProvider></ThemeProvider>);
+    for (const label of [
+      "Custom Auto","Custom Auto categories","Pick the categories your Custom Auto favors",
+      "Communication","Social","AI &amp; Agents","Development","Streaming","Downloads","Gaming",
+    ]) expect(html).toContain(label);
+    expect(html).toMatch(/aria-label="Custom Auto categories"[^>]*>.*?aria-pressed="true"[^>]*>Communication<\/button>/s);
+    expect(html).toMatch(/aria-label="Custom Auto categories"[^>]*>.*?aria-pressed="true"[^>]*>Streaming<\/button>/s);
+    expect(html).toMatch(/aria-label="Custom Auto categories"[^>]*>.*?aria-pressed="false"[^>]*>Social<\/button>/s);
+  });
+
+  it("filters the library to prioritized titles for the active preset", () => {
+    const titles: GamingStatus["titles"] = [
+      {...initial.titles[0], id:"telegram", group:"communication"},
+      {...initial.titles[0], id:"dropbox", group:"downloads"},
+      {...initial.titles[1], id:"poe2", group:"gaming"},
+    ];
+    const prioritized = new Set(["dropbox","poe2"]);
+    expect(filterLibrary(titles, {...defaultFilters, prioritized:true}, new Set(), new Set(), prioritized)
+      .map(t => t.id)).toEqual(["dropbox","poe2"]);
+    expect(filterLibrary(titles, {...defaultFilters, prioritized:true, group:"downloads"}, new Set(), new Set(), prioritized)
+      .map(t => t.id)).toEqual(["dropbox"]);
   });
   it("prefers an attributed game to a launcher or idle game", () => {
     expect(featuredTitle(initial)?.id).toBe("poe2");

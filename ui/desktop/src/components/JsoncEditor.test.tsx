@@ -1,6 +1,12 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { JsoncEditor, diagnosticCounts, insertIndent, lineCount } from "./JsoncEditor";
+import {
+  JsoncEditor,
+  diagnosticCounts,
+  insertIndent,
+  lineCount,
+  maskJsoncSecrets,
+} from "./JsoncEditor";
 
 describe("JSONC .ordn editor", () => {
   it("counts lines, inserts indentation and summarizes diagnostics", () => {
@@ -47,5 +53,23 @@ describe("JSONC .ordn editor", () => {
     expect(html).toContain("syntax error");
     expect(html).toContain("Comments survive formatting.");
     expect(html).toMatch(/<ol class="jsonc-editor__gutter"[^>]*><li>1<\/li><li>2<\/li><li>3<\/li><li>4<\/li><\/ol>/);
+  });
+
+  it("masks raw JSONC secrets by default with an explicit reveal control", () => {
+    expect(maskJsoncSecrets("{\n  \"password\": \"super-secret\"\n}")).toBe(
+      "•\n  ••••••••••• ••••••••••••••\n•",
+    );
+    const html = renderToStaticMarkup(
+      <JsoncEditor
+        label="Profile JSONC"
+        value={'{"password":"super-secret"}'}
+        onChange={() => undefined}
+        secret
+      />,
+    );
+    expect(html).toContain("Show JSONC secrets");
+    expect(html).toContain('aria-pressed="false"');
+    expect(html).not.toContain("super-secret");
+    expect(html).toContain("Raw JSONC is masked by default");
   });
 });
